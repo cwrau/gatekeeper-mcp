@@ -153,6 +153,8 @@ var (
 	osEnviron = os.Environ
 	// testProtocolArgs is appended after safeArgs; tests use it to allow the file transport.
 	testProtocolArgs []string
+	// testWalkHook, if set, is called for every refs/ entry after it passed the checks (tests only).
+	testWalkHook func(rel string)
 	// maxRefEntries bounds the refs/ walk; a var only so tests can lower it.
 	maxRefEntries = 200000
 	// baseMu serializes ShadowBase creation so no call sees it before its mode is fixed.
@@ -462,6 +464,9 @@ func checkRefsTree(commonDir string) error {
 		if r, rerr := filepath.Rel(commonDir, p); rerr == nil {
 			rel = r
 		}
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil // pruned concurrently (e.g. git branch -d removing an empty dir)
+		}
 		if err != nil {
 			return fmt.Errorf("%w: <commondir>/%q: %w", ErrInvalidRepo, rel, osCause(err))
 		}
@@ -471,6 +476,9 @@ func checkRefsTree(commonDir string) error {
 		}
 		if !realEntry(d.Type()) {
 			return fmt.Errorf("%w: <commondir>/%q is not a regular file or directory (%v)", ErrInvalidRepo, rel, d.Type())
+		}
+		if testWalkHook != nil {
+			testWalkHook(rel)
 		}
 		return nil
 	})
@@ -588,6 +596,9 @@ func writeConfig(ctx context.Context, shadow, base string, kv [][2]string) error
 		var out capped
 		cmd.Stdout, cmd.Stderr = &out, &out
 		if err := cmd.Run(); err != nil {
+			if cerr := ctx.Err(); cerr != nil {
+				return fmt.Errorf("write shadow config %s: %w (%w)", e[0], cerr, err)
+			}
 			return fmt.Errorf("write shadow config %s: %w: %s", e[0], err, strings.TrimSpace(out.String()))
 		}
 	}
@@ -596,7 +607,10 @@ func writeConfig(ctx context.Context, shadow, base string, kv [][2]string) error
 
 // SweepShadows removes leftover per-call shadow dirs (gk-* directories directly under base owned
 // by the current user and last modified more than olderThan ago). It never follows symlinks and
-// never touches other names. Call it at startup, before any Commit/Push/Fetch runs.
+// never touches other names. A dir ages by its mtime, which stops changing once the shadow is
+// populated, so olderThan must exceed the longest possible Commit/Push/Fetch duration (the caller's
+// context timeout). Nothing in this package calls it; the app must call it at startup, before
+// any Commit/Push/Fetch runs, with a safe value such as one hour.
 func SweepShadows(base string, olderThan time.Duration) error {
 	if olderThan <= 0 {
 		return fmt.Errorf("%w: olderThan must be positive", ErrInvalidArgument)
@@ -727,7 +741,7 @@ func (e *scrubbedError) Unwrap() []error { return e.causes }
 
 var sentinels = []error{
 	ErrInvalidArgument, ErrInvalidRepo, ErrInvalidHead, ErrDetachedHead, ErrShadowBase,
-	context.Canceled, context.DeadlineExceeded,
+	context.Canceled, context.DeadlineExceeded, exec.ErrNotFound,
 }
 
 func (sc scrubber) err(err error) error {

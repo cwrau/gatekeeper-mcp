@@ -2233,3 +2233,213 @@ func TestDirtySubmoduleHooksDoNotRun(t *testing.T) {
 	}
 	assertNoMarkers(t, markers)
 }
+
+// ---------------------------------------------------------------- context / not-found sentinels
+
+func allOps(c context.Context, r Runner, repo Repo) map[string]error {
+	_, cerr := Commit(c, r, repo, "feat: x", false)
+	_, perr := Push(c, r, repo, "/r", "main", false)
+	_, ferr := Fetch(c, r, repo, "/r", "fork")
+	return map[string]error{"commit": cerr, "push": perr, "fetch": ferr}
+}
+
+func TestRunnerSentinelsSurviveScrubbing(t *testing.T) {
+	isolateHome(t, "")
+	repo := plainRepo(t)
+	for _, sentinel := range []error{context.Canceled, context.DeadlineExceeded, exec.ErrNotFound} {
+		t.Run(sentinel.Error(), func(t *testing.T) {
+			f := &fakeRunner{err: fmt.Errorf("run git in %s (home %s, base %s): %w", repo.WorkTree, os.Getenv("HOME"), repo.ShadowBase, sentinel)}
+			for op, err := range allOps(ctx(t), f, repo) {
+				if !errors.Is(err, sentinel) {
+					t.Errorf("%s: errors.Is(%v) false for %v", op, sentinel, err)
+					continue
+				}
+				assertPathFree(t, err.Error())
+			}
+			assertNoShadows(t, repo.ShadowBase)
+		})
+	}
+}
+
+// sleepRunner runs a real process that outlives any short deadline.
+type sleepRunner struct{}
+
+func (sleepRunner) Run(ctx context.Context, dir string, env []string, _ string, _ ...string) (Result, error) {
+	return OSRunner{}.Run(ctx, dir, env, "sleep", "30")
+}
+
+func TestRealDeadlineIsDeadlineExceeded(t *testing.T) {
+	isolateHome(t, "")
+	repo := plainRepo(t)
+	for _, op := range []string{"commit", "push", "fetch"} {
+		t.Run(op, func(t *testing.T) {
+			c, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			start := time.Now()
+			var err error
+			switch op {
+			case "commit":
+				_, err = Commit(c, sleepRunner{}, repo, "feat: x", false)
+			case "push":
+				_, err = Push(c, sleepRunner{}, repo, "/r", "main", false)
+			default:
+				_, err = Fetch(c, sleepRunner{}, repo, "/r", "fork")
+			}
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("want DeadlineExceeded, got %v", err)
+			}
+			if time.Since(start) > 20*time.Second {
+				t.Fatal("deadline did not stop the process")
+			}
+			assertPathFree(t, err.Error())
+			assertNoShadows(t, repo.ShadowBase)
+		})
+	}
+}
+
+func TestDeadlineDuringShadowConfigWrite(t *testing.T) {
+	isolateHome(t, "")
+	repo := plainRepo(t)
+	fake := resolved(t, t.TempDir())
+	script(t, fake, "git", "exec sleep 30")
+	t.Setenv("PATH", fake+":"+os.Getenv("PATH"))
+	c, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	f := &fakeRunner{}
+	_, err := Commit(c, f, repo, "feat: x", false)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("want DeadlineExceeded, got %v", err)
+	}
+	assertPathFree(t, err.Error())
+	if f.count() != 0 {
+		t.Fatal("runner called")
+	}
+	assertNoShadows(t, repo.ShadowBase)
+}
+
+func TestGitMissingIsErrNotFound(t *testing.T) {
+	isolateHome(t, "")
+	repo := plainRepo(t)
+	t.Setenv("PATH", resolved(t, t.TempDir()))
+	for op, err := range allOps(ctx(t), OSRunner{}, repo) {
+		if !errors.Is(err, exec.ErrNotFound) {
+			t.Errorf("%s: want exec.ErrNotFound, got %v", op, err)
+			continue
+		}
+		assertPathFree(t, err.Error())
+	}
+	assertNoShadows(t, repo.ShadowBase)
+}
+
+// ---------------------------------------------------------------- walk robustness
+
+func TestRefsWalkSkipsConcurrentlyPrunedDir(t *testing.T) {
+	isolateHome(t, "")
+	repo := plainRepo(t)
+	gone := filepath.Join(repo.CommonDir, "refs", "heads", "gone")
+	mustWrite(t, filepath.Join(gone, "x"), strings.Repeat("a", 40)+"\n", 0o644)
+	var removed bool
+	testWalkHook = func(rel string) {
+		if rel == filepath.Join("refs", "heads", "gone") {
+			if err := os.RemoveAll(gone); err != nil {
+				t.Error(err)
+			}
+			removed = true
+		}
+	}
+	t.Cleanup(func() { testWalkHook = nil })
+	if _, err := Push(ctx(t), &fakeRunner{}, repo, "/r", "main", false); err != nil {
+		t.Fatalf("pruned dir mid-walk must be skipped: %v", err)
+	}
+	if !removed {
+		t.Fatal("hook never removed the dir")
+	}
+}
+
+func TestRefsWalkPermissionDeniedFailsClosed(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	isolateHome(t, "")
+	repo := plainRepo(t)
+	locked := filepath.Join(repo.CommonDir, "refs", "heads", "locked")
+	if err := os.Mkdir(locked, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chmod(locked, 0o755); err != nil {
+			t.Error(err)
+		}
+	})
+	f := &fakeRunner{}
+	_, err := Push(ctx(t), f, repo, "/r", "main", false)
+	if !errors.Is(err, ErrInvalidRepo) || !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("want ErrInvalidRepo + ErrPermission, got %v", err)
+	}
+	if !strings.Contains(err.Error(), `<commondir>/"refs/heads/locked"`) {
+		t.Fatalf("error does not name the dir: %v", err)
+	}
+	assertPathFree(t, err.Error())
+	if f.count() != 0 {
+		t.Fatal("runner called")
+	}
+}
+
+// ---------------------------------------------------------------- ownership / cleanup failure
+
+type fakeInfo struct {
+	fs.FileInfo
+	sys any
+}
+
+func (f fakeInfo) Sys() any { return f.sys }
+
+func TestOwnedByUs(t *testing.T) {
+	me := uint32(os.Getuid())
+	for _, tc := range []struct {
+		name string
+		sys  any
+		want bool
+	}{
+		{"own uid", &syscall.Stat_t{Uid: me}, true},
+		{"other uid", &syscall.Stat_t{Uid: me + 1}, false},
+		{"root", &syscall.Stat_t{Uid: 0}, me == 0},
+		{"no stat", nil, false},
+		{"wrong type", "x", false},
+	} {
+		if got := ownedByUs(fakeInfo{sys: tc.sys}); got != tc.want {
+			t.Errorf("%s: ownedByUs = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestShadowCleanupFailureReported(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	isolateHome(t, "")
+	repo := plainRepo(t)
+	var stuck string
+	f := &fakeRunner{inspect: func(c fakeCall) {
+		stuck = filepath.Join(envOne(t, c.env, "GIT_DIR"), "stuck")
+		mustWrite(t, filepath.Join(stuck, "f"), "x", 0o600)
+		if err := os.Chmod(stuck, 0o500); err != nil {
+			t.Error(err)
+		}
+	}}
+	t.Cleanup(func() {
+		if stuck != "" {
+			if err := os.Chmod(stuck, 0o700); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	res, err := Commit(ctx(t), f, repo, "feat: x", false)
+	if err == nil || !strings.Contains(err.Error(), "remove shadow git dir") || !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("want cleanup failure, got %v %+v", err, res)
+	}
+	assertPathFree(t, err.Error())
+}
