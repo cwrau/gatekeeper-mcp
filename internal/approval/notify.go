@@ -1,0 +1,42 @@
+package approval
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"strconv"
+)
+
+// Notification is what a Notifier delivers to the human. URL carries the
+// single-use approval secret and must never be logged or shown to the agent.
+type Notification struct {
+	Kind, ID, Summary, URL string
+	Tier                   int
+}
+
+type Notifier interface {
+	Notify(ctx context.Context, n Notification) error
+}
+
+// ExecNotifier runs Argv with the notification data in GATEKEEPER_* environment
+// variables. Nothing from the Notification ever reaches argv.
+type ExecNotifier struct{ Argv []string }
+
+func (e ExecNotifier) Notify(ctx context.Context, n Notification) error {
+	if len(e.Argv) == 0 {
+		return nil
+	}
+	cmd := exec.CommandContext(ctx, e.Argv[0], e.Argv[1:]...)
+	cmd.Env = append(os.Environ(),
+		"GATEKEEPER_KIND="+n.Kind,
+		"GATEKEEPER_APPROVAL_ID="+n.ID,
+		"GATEKEEPER_SUMMARY="+n.Summary,
+		"GATEKEEPER_TIER="+strconv.Itoa(n.Tier),
+		"GATEKEEPER_URL="+n.URL,
+	)
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("notifier %q: %w", e.Argv[0], err)
+	}
+	return nil
+}

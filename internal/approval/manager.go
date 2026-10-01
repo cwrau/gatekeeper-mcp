@@ -1,0 +1,333 @@
+package approval
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+	"unicode/utf8"
+)
+
+// DefaultTimeout replaces a zero or negative timeout passed to NewManager, so
+// a misconfiguration can never produce instantly expired approvals.
+const DefaultTimeout = 10 * time.Minute
+
+const (
+	notifyTimeout  = 30 * time.Second
+	maxFactRunes   = 60
+	maxKeyRunes    = 40
+	maxSummaryRune = 300
+)
+
+type Desc struct {
+	Tool  string            `json:"tool"`
+	Facts map[string]string `json:"facts"`
+}
+
+// Hash is a canonical, length-prefixed digest of the description. A nil and an
+// empty Facts map hash identically; keys are sorted.
+func (d Desc) Hash() string {
+	keys := make([]string, 0, len(d.Facts))
+	for k := range d.Facts {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	buf := []byte("gatekeeper-approval-desc-v1\x00")
+	put := func(s string) {
+		buf = binary.BigEndian.AppendUint64(buf, uint64(len(s)))
+		buf = append(buf, s...)
+	}
+	put(d.Tool)
+	buf = binary.BigEndian.AppendUint64(buf, uint64(len(keys)))
+	for _, k := range keys {
+		put(k)
+		put(d.Facts[k])
+	}
+	sum := sha256.Sum256(buf)
+	return hex.EncodeToString(sum[:])
+}
+
+type Outcome int
+
+const (
+	Approved Outcome = iota
+	Denied
+	TimedOut
+	Canceled
+)
+
+type Result struct {
+	Outcome Outcome
+	Channel string
+	Hash    string
+}
+
+type View struct {
+	ID        string
+	SessionID string
+	Desc      Desc
+	ExpiresAt time.Time
+}
+
+var ErrNotPending = errors.New("approval not pending")
+
+type pending struct {
+	id, secret, sessionID string
+	desc                  Desc
+	hash                  string
+	expires               time.Time
+	decided               bool
+	outcome               Outcome
+	channel               string
+	done                  chan struct{}
+}
+
+type Manager struct {
+	mu       sync.Mutex
+	timeout  time.Duration
+	baseURL  string
+	notifier Notifier
+	now      func() time.Time
+	byID     map[string]*pending
+	bySecret map[string]*pending
+}
+
+// NewManager returns a Manager whose approvals expire after timeout. A timeout
+// <= 0 is replaced by DefaultTimeout.
+func NewManager(timeout time.Duration, baseURL string, n Notifier) *Manager {
+	if timeout <= 0 {
+		timeout = DefaultTimeout
+	}
+	return &Manager{
+		timeout: timeout, baseURL: strings.TrimRight(baseURL, "/"), notifier: n, now: time.Now,
+		byID: map[string]*pending{}, bySecret: map[string]*pending{},
+	}
+}
+
+func randHex(n int) string {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(b)
+}
+
+func newUUID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(err)
+	}
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:])
+}
+
+type Handle struct {
+	ID string
+	m  *Manager
+	p  *pending
+}
+
+// Create registers a pending approval and notifies asynchronously; it never
+// blocks on the notifier. The URL secret goes only to the notifier.
+func (m *Manager) Create(sessionID string, tier int, desc Desc) *Handle {
+	p := &pending{
+		id: randHex(6), secret: newUUID(), sessionID: sessionID, desc: desc, hash: desc.Hash(),
+		done: make(chan struct{}),
+	}
+	m.mu.Lock()
+	now := m.now()
+	p.expires = now.Add(m.timeout)
+	m.sweepLocked(now)
+	m.byID[p.id] = p
+	m.bySecret[p.secret] = p
+	m.mu.Unlock()
+	if m.notifier != nil {
+		n := Notification{Kind: "approval", ID: p.id, Summary: Summarize(desc), URL: m.baseURL + "/a/" + p.secret, Tier: tier}
+		go m.notify(n, p.secret)
+	}
+	return &Handle{ID: p.id, m: m, p: p}
+}
+
+func (m *Manager) notify(n Notification, secret string) {
+	defer func() {
+		if r := recover(); r != nil {
+			// The panic value could embed the URL, so log only its type.
+			slog.Error("approval notifier panicked", "approval_id", n.ID, "panic_type", fmt.Sprintf("%T", r))
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), notifyTimeout)
+	defer cancel()
+	if err := m.notifier.Notify(ctx, n); err != nil {
+		msg := strings.ReplaceAll(err.Error(), n.URL, "[redacted]")
+		msg = strings.ReplaceAll(msg, secret, "[redacted]")
+		slog.Warn("approval notification failed", "approval_id", n.ID, "error", msg)
+	}
+}
+
+// sweepLocked expires and removes undecided entries past their deadline so a
+// caller that never calls Wait or Cancel cannot grow the maps forever.
+func (m *Manager) sweepLocked(now time.Time) {
+	for _, p := range m.byID {
+		if !p.decided && !now.Before(p.expires) {
+			m.finishLocked(p, TimedOut, "")
+			m.forgetLocked(p)
+		}
+	}
+}
+
+func (m *Manager) forgetLocked(p *pending) {
+	delete(m.byID, p.id)
+	delete(m.bySecret, p.secret)
+}
+
+func (m *Manager) finishLocked(p *pending, o Outcome, channel string) {
+	p.decided = true
+	p.outcome = o
+	p.channel = channel
+	close(p.done)
+}
+
+func cleanText(s string) string {
+	s = strings.ToValidUTF8(s, "�")
+	return strings.Map(func(r rune) rune {
+		if unicode.IsPrint(r) {
+			return r
+		}
+		return ' '
+	}, s)
+}
+
+func truncRunes(s string, n int) string {
+	if utf8.RuneCountInString(s) <= n {
+		return s
+	}
+	return string([]rune(s)[:n]) + "..."
+}
+
+func cleanKey(k string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '_', r == '.', r == '-':
+			return r
+		}
+		return '_'
+	}, k)
+}
+
+// Summarize renders a one-line, notification-safe summary. Fact values may be
+// attacker controlled, so control characters are replaced, values are quoted
+// (a value cannot fake another key=value pair) and lengths are capped on rune
+// boundaries.
+func Summarize(d Desc) string {
+	keys := make([]string, 0, len(d.Facts))
+	for k := range d.Facts {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	b.WriteString(truncRunes(cleanText(d.Tool), maxKeyRunes))
+	for _, k := range keys {
+		v := truncRunes(cleanText(d.Facts[k]), maxFactRunes)
+		b.WriteString(" " + truncRunes(cleanKey(k), maxKeyRunes) + "=" + strconv.Quote(v))
+	}
+	s := b.String()
+	if utf8.RuneCountInString(s) > maxSummaryRune {
+		return string([]rune(s)[:maxSummaryRune-3]) + "..."
+	}
+	return s
+}
+
+// Wait blocks until the approval is decided, expires or ctx ends, and always
+// returns the single outcome recorded for the approval. Safe to call repeatedly.
+func (h *Handle) Wait(ctx context.Context) Result {
+	t := time.NewTimer(h.p.expires.Sub(h.m.now()))
+	defer t.Stop()
+	fallback := Canceled
+	select {
+	case <-h.p.done:
+	case <-t.C:
+		fallback = TimedOut
+	case <-ctx.Done():
+	}
+	return h.m.settle(h.p, fallback)
+}
+
+func (h *Handle) Cancel() { h.m.settle(h.p, Canceled) }
+
+func (m *Manager) settle(p *pending, fallback Outcome) Result {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !p.decided {
+		m.finishLocked(p, fallback, "")
+	}
+	m.forgetLocked(p)
+	return Result{Outcome: p.outcome, Channel: p.channel, Hash: p.hash}
+}
+
+func (m *Manager) decideLocked(p *pending, approve bool, channel string) error {
+	if p == nil || p.decided {
+		return ErrNotPending
+	}
+	if !m.now().Before(p.expires) {
+		m.finishLocked(p, TimedOut, "")
+		m.forgetLocked(p)
+		return ErrNotPending
+	}
+	o := Denied
+	if approve {
+		o = Approved
+	}
+	m.finishLocked(p, o, channel)
+	m.forgetLocked(p)
+	return nil
+}
+
+func (m *Manager) DecideSecret(secret string, approve bool, channel string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.decideLocked(m.bySecret[secret], approve, channel)
+}
+
+func (m *Manager) DecideID(id string, approve bool, channel string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.decideLocked(m.byID[id], approve, channel)
+}
+
+func (m *Manager) view(p *pending) View {
+	return View{ID: p.id, SessionID: p.sessionID, Desc: p.desc, ExpiresAt: p.expires}
+}
+
+func (m *Manager) LookupSecret(secret string) (View, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := m.bySecret[secret]
+	if p == nil || p.decided || !m.now().Before(p.expires) {
+		return View{}, false
+	}
+	return m.view(p), true
+}
+
+func (m *Manager) PendingViews() []View {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []View
+	for _, p := range m.byID {
+		if !p.decided && m.now().Before(p.expires) {
+			out = append(out, m.view(p))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
