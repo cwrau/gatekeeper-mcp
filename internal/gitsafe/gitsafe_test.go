@@ -545,3 +545,54 @@ func TestHardDenyMatchesKeysWithNewlines(t *testing.T) {
 		}
 	}
 }
+
+func TestExtendedHardDenyIsUnoverridable(t *testing.T) {
+	keys := []string{
+		"hook.x.command", "hook.x.event", "extensions.partialclone", "extensions.refstorage",
+		"remote.o.promisor", "remote.o.partialclonefilter", "remote.o.push", "remote.o.mirror",
+		"remote.o.serveroption", "remote.pushdefault", "branch.main.pushremote", "bundle.x.uri",
+		"bundle.version", "fetch.bundleuri", "core.attributesfile", "core.excludesfile",
+		"core.sparsecheckout", "core.untrackedcache", "trace2.eventtarget", "push.pushoption",
+		"init.templatedir", "merge.tool", "mergetool.x.cmd", "difftool.x.cmd", "safe.directory",
+		"transfer.credentialsinurl", "credential.helper", "sendemail.smtpserver", "instaweb.browser",
+		"web.browser", "browser.x.cmd", "man.viewer", "help.format", "maintenance.auto", "gc.auto",
+		"fsck.skiplist",
+	}
+	for _, key := range keys {
+		for _, extra := range [][]string{nil, {"*"}, {key}} {
+			if err := CheckConfig([]Entry{{key, "x"}}, extra); err == nil {
+				t.Errorf("%q accepted with extra %v", key, extra)
+			}
+		}
+	}
+	// Denies are specific: the allowed extensions stay allowed.
+	for _, key := range []string{"extensions.worktreeconfig", "extensions.objectformat"} {
+		if err := CheckConfig([]Entry{{key, "x"}}, nil); err != nil {
+			t.Errorf("%q rejected: %v", key, err)
+		}
+	}
+}
+
+func TestNoDefaultAllowEntryIsDead(t *testing.T) {
+	for _, p := range defaultAllowPatterns {
+		key := strings.ReplaceAll(p, "*", "x")
+		if matchAny(hardDeny, key) {
+			t.Errorf("default allow %q (key %q) is matched by the hard deny table", p, key)
+		}
+		if !matchAny(defaultAllow, key) {
+			t.Errorf("default allow %q does not match its own key", p)
+		}
+		if err := CheckConfig([]Entry{{key, "x"}}, nil); err != nil {
+			t.Errorf("default allow %q rejected: %v", p, err)
+		}
+	}
+}
+
+func TestValidHeadRejectsDotDotOwner(t *testing.T) {
+	if ValidHead("a..b:x") == nil {
+		t.Fatal("owner with .. accepted")
+	}
+	if err := ValidHead("a.b:x"); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -1,6 +1,13 @@
 // Package gitsafe guards host-side git execution against a hostile shared repo:
 // it validates names that become git arguments and refuses repo config that can
 // make git run code or change where it connects.
+//
+// Limits. LoadRepoConfig snapshots the files, but any later git run reads the live,
+// sandbox-writable files, so callers must NOT run git against the verified directory; the executor
+// builds a private shadow GIT_DIR from the verified entries instead. O_NOFOLLOW only covers the
+// final path component, so callers must pass already-resolved gitDir and commonDir. Other files git
+// reads from an attacker-controlled gitdir (objects/info/alternates, info/attributes, commondir,
+// hooks) are not covered by this package.
 package gitsafe
 
 import (
@@ -56,7 +63,7 @@ func ValidHead(head string) error {
 	if !found {
 		return ValidRef(head)
 	}
-	if len(owner) > maxRemoteLen || !ownerRe.MatchString(owner) || strings.Contains(branch, ":") {
+	if len(owner) > maxRemoteLen || !ownerRe.MatchString(owner) || strings.Contains(owner, "..") || strings.Contains(branch, ":") {
 		return fmt.Errorf("invalid head %q", head)
 	}
 	return ValidRef(branch)
@@ -202,19 +209,25 @@ func matchAny(res []*regexp.Regexp, key string) bool {
 	return false
 }
 
-var hardDeny = compile([]string{
+var hardDenyPatterns = []string{
 	"core.sshcommand", "core.hookspath", "core.fsmonitor*", "core.pager", "core.editor",
 	"core.askpass", "core.gitproxy", "core.worktree", "core.alternaterefscommand",
-	"gpg.*", "user.signingkey", "credential.*", "include.*", "includeif.*", "url.*",
-	"remote.*.proxy", "remote.*.proxyauthmethod", "remote.*.pushurl",
-	"remote.*.receivepack", "remote.*.uploadpack", "remote.*.vcs",
-	"filter.*", "diff.*", "merge.*.driver", "mergetool.*", "difftool.*", "alias.*",
+	"core.attributesfile", "core.excludesfile", "core.sparsecheckout", "core.untrackedcache",
+	"extensions.partialclone", "extensions.refstorage",
+	"hook.*", "gpg.*", "user.signingkey", "credential.*", "include.*", "includeif.*", "url.*",
+	"remote.*.proxy", "remote.*.proxyauthmethod", "remote.*.pushurl", "remote.*.push", "remote.*.mirror",
+	"remote.*.receivepack", "remote.*.uploadpack", "remote.*.vcs", "remote.*.promisor",
+	"remote.*.partialclonefilter", "remote.*.serveroption", "remote.pushdefault", "branch.*.pushremote",
+	"bundle.*", "fetch.bundleuri", "push.pushoption", "init.templatedir", "trace2.*",
+	"filter.*", "diff.*", "merge.*.driver", "merge.tool", "mergetool.*", "difftool.*", "alias.*",
 	"protocol.*", "http.*", "submodule.*", "sequence.editor", "uploadpack.*", "receive.*",
-	"pager.*", "browser.*", "web.*", "man.*", "ssh.*", "trailer.*", "sendemail.*", "interactive.*",
-	"transfer.*", "safe.*", "maintenance.*", "gc.*",
-})
+	"pager.*", "browser.*", "web.*", "man.*", "help.*", "instaweb.*", "ssh.*", "trailer.*", "sendemail.*",
+	"interactive.*", "transfer.*", "safe.*", "maintenance.*", "gc.*", "fsck.*",
+}
 
-var defaultAllow = compile([]string{
+var hardDeny = compile(hardDenyPatterns)
+
+var defaultAllowPatterns = []string{
 	"core.repositoryformatversion", "core.filemode", "core.bare", "core.logallrefupdates",
 	"core.ignorecase", "core.precomposeunicode", "core.symlinks", "core.autocrlf", "core.eol",
 	"extensions.worktreeconfig", "extensions.objectformat",
@@ -223,15 +236,22 @@ var defaultAllow = compile([]string{
 	"remote.*.url", "remote.*.fetch", "remote.*.tagopt", "remote.*.prune",
 	"push.default", "push.autosetupremote", "pull.rebase", "pull.ff", "fetch.prune",
 	"rebase.autostash", "merge.ff", "init.defaultbranch",
-})
+}
 
-// hasControl reports keys git can never produce; they could dodge `$`-anchored patterns (trailing newline).
+var defaultAllow = compile(defaultAllowPatterns)
+
+// hasControl reports keys git can never produce. Without this, a key with a trailing newline
+// matched no hard-deny glob (the glob's `$` anchor means end of text) yet still matched an extraAllow `*`.
 func hasControl(s string) bool {
 	return strings.ContainsFunc(s, func(r rune) bool { return r < 0x20 || r == 0x7f })
 }
 
 // CheckConfig fails closed: every key must match the default allowlist or
 // extraAllow (case-insensitive globs), and a hard-deny match always wins.
+//
+// It validates keys only. Values of allowed keys are not checked: remote.*.url values must be passed
+// through remote.Parse by the caller, and callers must always give git an explicit URL and refspec
+// instead of relying on remote names, push.default or branch.*.remote.
 func CheckConfig(entries []Entry, extraAllow []string) error {
 	extra := compile(extraAllow)
 	var bad []string
