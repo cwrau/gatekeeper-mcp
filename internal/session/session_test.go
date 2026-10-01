@@ -122,7 +122,7 @@ func TestRevokePersisted(t *testing.T) {
 
 func TestTokenNotStoredInPlaintextEnhanced(t *testing.T) {
 	s, p := newStore(t)
-	_, tok, err := s.Register("a", "", pm, 0)
+	sess, tok, err := s.Register("a", "", pm, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +144,10 @@ func TestTokenNotStoredInPlaintextEnhanced(t *testing.T) {
 		t.Fatalf("perm = %v", fi.Mode().Perm())
 	}
 
-	_, _ = s.Revoke(fi.Name())
+	ok, err := s.Revoke(sess.ID)
+	if !ok || err != nil {
+		t.Fatal("revoke failed:", err)
+	}
 	fi, err = os.Stat(p)
 	if err != nil {
 		t.Fatal(err)
@@ -177,6 +180,9 @@ func TestCorruptJSONFailsOpen(t *testing.T) {
 }
 
 func TestRegisterRollbackOnPersistFailure(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("skipping: running as root")
+	}
 	p := filepath.Join(t.TempDir(), "state", "sessions.json")
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		t.Fatal(err)
@@ -187,19 +193,22 @@ func TestRegisterRollbackOnPersistFailure(t *testing.T) {
 	}
 	dir := filepath.Dir(p)
 	if err := os.Chmod(dir, 0o500); err != nil {
-		if os.Getuid() == 0 {
-			t.Skip("skipping: running as root")
-		}
 		t.Fatal(err)
 	}
-	defer os.Chmod(dir, 0o700)
+	defer func() {
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}()
 
 	_, _, err = s.Register("a", "", pm, 0)
 	if err == nil {
 		t.Fatal("register should have failed with read-only dir")
 	}
 
-	os.Chmod(dir, 0o700)
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	list := s.List()
 	if len(list) > 0 {
 		t.Fatal("register did not roll back on persist failure")
@@ -207,6 +216,9 @@ func TestRegisterRollbackOnPersistFailure(t *testing.T) {
 }
 
 func TestRevokeErrorKeepsSessionValid(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("skipping: running as root")
+	}
 	p := filepath.Join(t.TempDir(), "state", "sessions.json")
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		t.Fatal(err)
@@ -219,19 +231,22 @@ func TestRevokeErrorKeepsSessionValid(t *testing.T) {
 
 	dir := filepath.Dir(p)
 	if err := os.Chmod(dir, 0o500); err != nil {
-		if os.Getuid() == 0 {
-			t.Skip("skipping: running as root")
-		}
 		t.Fatal(err)
 	}
-	defer os.Chmod(dir, 0o700)
+	defer func() {
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}()
 
 	ok, err := s.Revoke(sess.ID)
 	if ok || err == nil {
 		t.Fatal("revoke should return (false, err) on persist failure")
 	}
 
-	os.Chmod(dir, 0o700)
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 
 	if _, ok := s.Lookup(tok); !ok {
 		t.Fatal("session should still be valid in memory after revoke failure")
