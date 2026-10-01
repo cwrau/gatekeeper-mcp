@@ -859,3 +859,111 @@ func TestNilNotifierIsFine(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestWaitPinnedToApprovalExpiry(t *testing.T) {
+	const timeout = 300 * time.Millisecond
+	m := NewManager(timeout, "https://g", nil)
+	h := m.Create("s", 2, desc())
+	time.Sleep(200 * time.Millisecond)
+	begin := time.Now()
+	res := h.Wait(context.Background())
+	took := time.Since(begin)
+	if res.Outcome != TimedOut {
+		t.Fatalf("res = %+v", res)
+	}
+	// Remaining time is ~100ms; a fresh full timeout would take ~300ms.
+	if took > 220*time.Millisecond {
+		t.Fatalf("Wait took %v after a 200ms head start, want ~100ms (pinned to original expiry)", took)
+	}
+}
+
+func TestFactsAreCopiedOnCreateAndView(t *testing.T) {
+	fn := &fakeNotifier{}
+	m := NewManager(time.Minute, "https://g", fn)
+	facts := map[string]string{"branch": "x", "repo": "/r", "gone": "y"}
+	orig := Desc{Tool: "git_push", Facts: facts}
+	wantHash, wantSummary := orig.Hash(), Summarize(orig)
+	h := m.Create("s", 2, orig)
+	secret := secretOf(t, fn.last(t), "https://g")
+
+	facts["branch"] = "EVIL"
+	facts["added"] = "z"
+	delete(facts, "gone")
+
+	check := func(when string, v View) {
+		t.Helper()
+		if v.Desc.Hash() != wantHash || Summarize(v.Desc) != wantSummary {
+			t.Fatalf("%s: view facts changed: %+v", when, v.Desc.Facts)
+		}
+	}
+	views := m.PendingViews()
+	if len(views) != 1 {
+		t.Fatalf("views = %+v", views)
+	}
+	check("PendingViews", views[0])
+	v, ok := m.LookupSecret(secret)
+	if !ok {
+		t.Fatal("lookup failed")
+	}
+	check("LookupSecret", v)
+	if got := fn.last(t).Summary; got != wantSummary {
+		t.Fatalf("notification summary %q != %q", got, wantSummary)
+	}
+
+	// Mutating a returned view must not touch the internal state.
+	v.Desc.Facts["branch"] = "EVIL2"
+	delete(v.Desc.Facts, "repo")
+	views[0].Desc.Facts["extra"] = "q"
+	again, _ := m.LookupSecret(secret)
+	check("after view mutation (lookup)", again)
+	check("after view mutation (pending)", m.PendingViews()[0])
+	h.Cancel()
+	if res := h.Wait(context.Background()); res.Hash != wantHash {
+		t.Fatalf("result hash %q != %q", res.Hash, wantHash)
+	}
+}
+
+func TestNilFactsNormalizedInView(t *testing.T) {
+	m := NewManager(time.Minute, "https://g", nil)
+	m.Create("s", 2, Desc{Tool: "t"})
+	v := m.PendingViews()[0]
+	if v.Desc.Facts == nil {
+		t.Fatal("nil Facts not normalized to empty")
+	}
+	if v.Desc.Hash() != (Desc{Tool: "t"}).Hash() {
+		t.Fatal("hash changed by normalization")
+	}
+}
+
+func TestFactsMutationRaceWithReaders(t *testing.T) {
+	m := NewManager(time.Minute, "https://g", nil)
+	facts := map[string]string{"a": "1"}
+	m.Create("s", 2, Desc{Tool: "t", Facts: facts})
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			facts[fmt.Sprintf("k%d", i%10)] = "v"
+			delete(facts, fmt.Sprintf("k%d", (i+5)%10))
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 2000 {
+			for _, v := range m.PendingViews() {
+				_ = v.Desc.Hash()
+				_ = Summarize(v.Desc)
+			}
+		}
+	}()
+	time.Sleep(50 * time.Millisecond)
+	close(stop)
+	wg.Wait()
+}

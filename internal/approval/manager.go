@@ -114,6 +114,15 @@ func NewManager(timeout time.Duration, baseURL string, n Notifier) *Manager {
 	}
 }
 
+// cloneFacts copies facts so neither callers nor View readers share the internal map; nil becomes empty.
+func cloneFacts(f map[string]string) map[string]string {
+	out := make(map[string]string, len(f))
+	for k, v := range f {
+		out[k] = v
+	}
+	return out
+}
+
 func randHex(n int) string {
 	b := make([]byte, n)
 	if _, err := rand.Read(b); err != nil {
@@ -141,6 +150,7 @@ type Handle struct {
 // Create registers a pending approval and notifies asynchronously; it never
 // blocks on the notifier. The URL secret goes only to the notifier.
 func (m *Manager) Create(sessionID string, tier int, desc Desc) *Handle {
+	desc.Facts = cloneFacts(desc.Facts)
 	p := &pending{
 		id: randHex(6), secret: newUUID(), sessionID: sessionID, desc: desc, hash: desc.Hash(),
 		done: make(chan struct{}),
@@ -199,7 +209,7 @@ func (m *Manager) finishLocked(p *pending, o Outcome, channel string) {
 }
 
 func cleanText(s string) string {
-	s = strings.ToValidUTF8(s, "�")
+	// Ranging over invalid UTF-8 yields U+FFFD, so the output is always valid.
 	return strings.Map(func(r rune) rune {
 		if unicode.IsPrint(r) {
 			return r
@@ -229,6 +239,7 @@ func cleanKey(k string) string {
 // attacker controlled, so control characters are replaced, values are quoted
 // (a value cannot fake another key=value pair) and lengths are capped on rune
 // boundaries.
+// The Tool token is sanitized but not quoted, so it must be host-defined.
 func Summarize(d Desc) string {
 	keys := make([]string, 0, len(d.Facts))
 	for k := range d.Facts {
@@ -306,7 +317,9 @@ func (m *Manager) DecideID(id string, approve bool, channel string) error {
 }
 
 func (m *Manager) view(p *pending) View {
-	return View{ID: p.id, SessionID: p.sessionID, Desc: p.desc, ExpiresAt: p.expires}
+	d := p.desc
+	d.Facts = cloneFacts(d.Facts)
+	return View{ID: p.id, SessionID: p.sessionID, Desc: d, ExpiresAt: p.expires}
 }
 
 func (m *Manager) LookupSecret(secret string) (View, bool) {
