@@ -13,6 +13,7 @@ sessions_path: /home/me/.local/state/gatekeeper/sessions.json
 notify_command:
   - agent-notification
 remotes:
+  # Setting protected_branches on a remote replaces the main/master default.
   - host: github.com
     path: cwrau/*
     role: fork
@@ -21,6 +22,7 @@ remotes:
     path: example-upstream-org/*
     role: upstream
     forge: github
+  # '*/*' does not match GitLab subgroup paths (a/b/c); add '*/*/*' for those.
   # A non-default port is part of the host: gitlab.example.com:2222
   - host: gitlab.example.com
     path: '*/*'

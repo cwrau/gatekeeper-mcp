@@ -64,6 +64,8 @@ type Action struct {
 	Protected, Force, ForkExists bool
 }
 
+// Decision is the outcome of Evaluate. Its zero value is Tier0, the most
+// permissive tier: callers must never construct a bare Decision as a default.
 type Decision struct {
 	Tier   Tier
 	Reason string
@@ -103,14 +105,18 @@ type Match struct {
 	ForkExists *bool  `yaml:"fork_exists"`
 }
 
-// Rule maps a tool plus optional match conditions to a tier. Tier is a
-// pointer so that a missing tier is detectable (the zero Tier is Tier0, the
-// most permissive); Load rejects rules without one.
+// Rule maps a tool plus optional match conditions to a tier. Tier is a pointer
+// because the zero Tier is Tier0, the most permissive: a missing tier must
+// not silently allow, so it has to be detectable. Load rejects rules without
+// one; build values in Go with TierPtr.
 type Rule struct {
 	Tool  string `yaml:"tool"`
 	Match Match  `yaml:"match"`
 	Tier  *Tier  `yaml:"tier"`
 }
+
+// TierPtr returns a pointer to t, for building Rule values.
+func TierPtr(t Tier) *Tier { return &t }
 
 type Profile struct {
 	Rules []Rule `yaml:"rules"`
@@ -181,17 +187,18 @@ func Load(file string) (*Config, error) {
 	return &c, nil
 }
 
-// splitListen parses host:port and requires a usable numeric port.
-func splitListen(name, addr string) (string, string, error) {
+// splitListen parses host:port and returns the host and the integer port, so
+// callers compare ports numerically (08788 and 8788 are the same port).
+func splitListen(name, addr string) (string, uint16, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
-		return "", "", fmt.Errorf("%s: %w", name, err)
+		return "", 0, fmt.Errorf("%s: %w", name, err)
 	}
 	n, err := strconv.ParseUint(port, 10, 16)
 	if err != nil || n == 0 {
-		return "", "", fmt.Errorf("%s: port must be a number between 1 and 65535, got %q", name, port)
+		return "", 0, fmt.Errorf("%s: port must be a number between 1 and 65535, got %q", name, port)
 	}
-	return host, port, nil
+	return host, uint16(n), nil
 }
 
 func isLoopbackHost(host string) bool {
@@ -309,8 +316,10 @@ func (c *Config) validate() error {
 		if r.Path == "" || !isPrintableASCII(r.Path) {
 			return fmt.Errorf("remotes[%d] %s: path is required and must be printable ASCII", i, r.Host)
 		}
-		if _, err := path.Match(r.Path, ""); err != nil {
-			return fmt.Errorf("remotes[%d] %s: invalid path pattern %q: %w", i, r.Host, r.Path, err)
+		// Only * and ? plus literals: path.Match character classes and escapes
+		// can match across "/", which would defeat the one-segment rule of *.
+		if strings.ContainsAny(r.Path, "[]\\") {
+			return fmt.Errorf("remotes[%d] %s: path pattern %q: [, ] and \\ are not allowed (only * and ?)", i, r.Host, r.Path)
 		}
 		if r.Role != "fork" && r.Role != "upstream" {
 			return fmt.Errorf("remotes[%d] %s/%s: role must be fork or upstream", i, r.Host, r.Path)

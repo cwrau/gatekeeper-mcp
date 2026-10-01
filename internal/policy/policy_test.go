@@ -567,3 +567,42 @@ func TestExampleConfigLoads(t *testing.T) {
 		t.Fatalf("example protected push: got %v, want 2", got)
 	}
 }
+
+func TestTierPtr(t *testing.T) {
+	for _, tier := range []Tier{Deny, Tier0, Tier1, Tier2} {
+		p := TierPtr(tier)
+		if p == nil || *p != tier {
+			t.Fatalf("TierPtr(%v) = %v", tier, p)
+		}
+	}
+	if TierPtr(Tier1) == TierPtr(Tier1) {
+		t.Fatal("TierPtr must return distinct pointers")
+	}
+	c := &Config{Rules: []Rule{{Tool: "git_commit", Tier: TierPtr(Tier1)}}}
+	if got := c.Evaluate(Action{Tool: "git_commit"}).Tier; got != Tier1 {
+		t.Fatalf("hand-built rule: got %v, want 1", got)
+	}
+}
+
+func TestListenPortsCompareNumerically(t *testing.T) {
+	loadErr(t, withListen("0.0.0.0:8788", "127.0.0.1:08788"), "different")
+	loadErr(t, withListen("0.0.0.0:08788", "127.0.0.1:8788"), "different")
+	loadErr(t, withListen("127.0.0.1:008788", "127.0.0.1:8788"), "different")
+	load(t, withListen("172.17.0.1:08787", "127.0.0.1:8788"))
+}
+
+func TestRemotePathGlobRejectsClassesAndEscapes(t *testing.T) {
+	for _, p := range []string{`'cwrau[^a]*'`, `'[a-z]/x'`, `'a]'`, `'a\*'`, `'cwrau\/x'`} {
+		y := header + "remotes:\n  - host: github.com\n    path: " + p + "\n    role: fork\n    forge: github\n"
+		loadErr(t, y, "not allowed")
+	}
+	// * and ? still work and stay within one segment.
+	y := header + "remotes:\n  - host: github.com\n    path: 'cwr?u/pro*'\n    role: fork\n    forge: github\n"
+	c := load(t, y)
+	if _, ok := c.MatchRemote(remote.Info{Host: "github.com", Path: "cwrau/project"}); !ok {
+		t.Fatal("? and * pattern did not match")
+	}
+	if _, ok := c.MatchRemote(remote.Info{Host: "github.com", Path: "cwr/u/project"}); ok {
+		t.Fatal("? crossed a separator")
+	}
+}
