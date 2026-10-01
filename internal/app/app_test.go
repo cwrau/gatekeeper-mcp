@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -428,3 +429,32 @@ func TestAlertsAreBoundedAndStopAtShutdown(t *testing.T) {
 type notifierFunc func(context.Context, approval.Notification) error
 
 func (f notifierFunc) Notify(ctx context.Context, n approval.Notification) error { return f(ctx, n) }
+
+func TestLoopbackBindAddrNeverResolves(t *testing.T) {
+	for in, want := range map[string]string{
+		"localhost:8788": "127.0.0.1:8788", "LocalHost:1": "127.0.0.1:1", "127.0.0.2:5": "127.0.0.2:5", "[::1]:9": "[::1]:9",
+	} {
+		if got, err := loopbackBindAddr(in); err != nil || got != want {
+			t.Fatalf("loopbackBindAddr(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"localhost.evil:1", "0.0.0.0:1", "[::]:1", "ip6-localhost:1", "x"} {
+		if got, err := loopbackBindAddr(in); err == nil {
+			t.Fatalf("loopbackBindAddr(%q) = %q", in, got)
+		}
+	}
+}
+
+func TestServerSettings(t *testing.T) {
+	base := func(net.Listener) context.Context { return context.Background() }
+	m := mcpServer(http.NotFoundHandler(), base)
+	if m.WriteTimeout != 0 || m.ReadTimeout != 0 || m.ReadHeaderTimeout != 10*time.Second ||
+		m.IdleTimeout != 60*time.Second || m.MaxHeaderBytes != 16<<10 || m.ErrorLog == nil || m.BaseContext == nil {
+		t.Fatalf("mcp server = %+v", m)
+	}
+	a := approvalServer(http.NotFoundHandler(), base)
+	if a.ReadHeaderTimeout != 10*time.Second || a.ReadTimeout != 15*time.Second || a.WriteTimeout != 30*time.Second ||
+		a.IdleTimeout != 60*time.Second || a.MaxHeaderBytes != 8<<10 || a.ErrorLog == nil || a.BaseContext == nil {
+		t.Fatalf("approval server = %+v", a)
+	}
+}

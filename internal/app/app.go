@@ -183,26 +183,8 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	reqCtx, cancelRequests := context.WithCancel(context.Background())
 	defer cancelRequests()
 	base := func(net.Listener) context.Context { return reqCtx }
-	mcpSrv := &http.Server{
-		Handler:           mcpserver.Handler(deps, a.sessions),
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       60 * time.Second,
-		// A tool call may block for the whole approval timeout.
-		WriteTimeout:   0,
-		MaxHeaderBytes: 16 << 10,
-		ErrorLog:       serverLog("mcp"),
-		BaseContext:    base,
-	}
-	apprSrv := &http.Server{
-		Handler:           a.mgr.PageHandler(approval.NewRateLimiter(cfg.Approval.RateLimit, pageWindow), cfg.Approval.ClientIPHeader),
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      30 * time.Second,
-		IdleTimeout:       60 * time.Second,
-		MaxHeaderBytes:    8 << 10,
-		ErrorLog:          serverLog("approval"),
-		BaseContext:       base,
-	}
+	mcpSrv := mcpServer(mcpserver.Handler(deps, a.sessions), base)
+	apprSrv := approvalServer(a.mgr.PageHandler(approval.NewRateLimiter(cfg.Approval.RateLimit, pageWindow), cfg.Approval.ClientIPHeader), base)
 	adminSrv := (&admin.API{
 		Sessions: a.sessions, Approvals: a.mgr,
 		ForbiddenRoots: []string{
@@ -245,6 +227,33 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	return errors.Join(serveErr, shutdownErr)
 }
 
+// mcpServer has no write timeout and no read timeout: a tool call may block
+// for the whole approval timeout, and a read deadline firing meanwhile would
+// cancel the request.
+func mcpServer(h http.Handler, base func(net.Listener) context.Context) *http.Server {
+	return &http.Server{
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    16 << 10,
+		ErrorLog:          serverLog("mcp"),
+		BaseContext:       base,
+	}
+}
+
+func approvalServer(h http.Handler, base func(net.Listener) context.Context) *http.Server {
+	return &http.Server{
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    8 << 10,
+		ErrorLog:          serverLog("approval"),
+		BaseContext:       base,
+	}
+}
+
 // shutdown stops all servers concurrently, forcing those that do not finish in time.
 func shutdown(servers []*http.Server) error {
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
@@ -268,17 +277,11 @@ func shutdown(servers []*http.Server) error {
 // 127.0.0.1 explicitly, never through name resolution, and the bound address
 // is re-checked to be loopback.
 func listenLoopback(addr string) (net.Listener, error) {
-	host, port, err := net.SplitHostPort(addr)
+	bind, err := loopbackBindAddr(addr)
 	if err != nil {
 		return nil, err
 	}
-	if strings.EqualFold(host, "localhost") {
-		host = "127.0.0.1"
-	}
-	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
-		return nil, fmt.Errorf("%q is not a loopback address", addr)
-	}
-	ln, err := net.Listen("tcp", net.JoinHostPort(host, port))
+	ln, err := net.Listen("tcp", bind)
 	if err != nil {
 		return nil, err
 	}
@@ -286,6 +289,22 @@ func listenLoopback(addr string) (net.Listener, error) {
 		return nil, errors.Join(fmt.Errorf("bound %s, which is not loopback", ln.Addr()), ln.Close())
 	}
 	return ln, nil
+}
+
+// loopbackBindAddr maps localhost to 127.0.0.1 and refuses anything but a
+// loopback IP literal.
+func loopbackBindAddr(addr string) (string, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", err
+	}
+	if strings.EqualFold(host, "localhost") {
+		host = "127.0.0.1"
+	}
+	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+		return "", fmt.Errorf("%q is not a loopback address", addr)
+	}
+	return net.JoinHostPort(host, port), nil
 }
 
 // serverLog is the http.Server error log. net/http error lines can carry
