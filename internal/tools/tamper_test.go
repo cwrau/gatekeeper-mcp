@@ -305,3 +305,24 @@ func TestRejectReasonIsBoundedForAgentAndAudit(t *testing.T) {
 		t.Fatal("tip was not resolved")
 	}
 }
+
+// The reason given to OnTamper is bounded like the audit copy and identical to it.
+func TestOnTamperReasonIsBounded(t *testing.T) {
+	f := newFixture(t)
+	c := f.deps.begin(f.sess, "git_fetch")
+	huge := fmt.Errorf("%w: %s", gitexec.ErrTampered, strings.Repeat("é", 5000))
+	agent := errors.New("agent error")
+	if err := c.checkTamper(map[string]string{"k": "v"}, huge, agent); err != agent {
+		t.Fatalf("err = %v", err)
+	}
+	reasons := f.tamperReasons()
+	if len(reasons) != 1 {
+		t.Fatalf("OnTamper calls = %d", len(reasons))
+	}
+	if n := utf8.RuneCountInString(reasons[0]); n > 500 || !strings.HasPrefix(reasons[0], "git_fetch: ") {
+		t.Fatalf("reason has %d runes: %.60q", n, reasons[0])
+	}
+	if r := f.lastRecord(t, "git_fetch"); r.Decision != "tamper-detected" || r.Error != reasons[0] {
+		t.Fatalf("audit = %+v", r)
+	}
+}

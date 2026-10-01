@@ -1717,14 +1717,28 @@ func (b *barrierRunner) Run(ctx context.Context, _ string, env []string, _ strin
 	}
 }
 
+// reposSharingBase returns n distinct repos with one ShadowBase (calls on one repo serialize).
+func reposSharingBase(t *testing.T, n int) []Repo {
+	t.Helper()
+	repos := make([]Repo, n)
+	for i := range repos {
+		repos[i] = plainRepo(t)
+		repos[i].ShadowBase = repos[0].ShadowBase
+	}
+	return repos
+}
+
+// Different repos run concurrently (all n are in the runner at once) with distinct shadows.
 func TestConcurrentCallsUseDistinctShadows(t *testing.T) {
 	isolateHome(t, "")
-	repo := plainRepo(t)
 	const n = 8
+	repos := reposSharingBase(t, n)
+	repo := repos[0]
 	b := &barrierRunner{arrived: make(chan string, n), release: make(chan struct{})}
 	c := ctx(t)
 	errs := make(chan error, n)
 	for i := range n {
+		repo := repos[i]
 		go func() {
 			var err error
 			switch i % 3 {
@@ -2151,14 +2165,16 @@ func TestProductionRefusesNonNetworkTransports(t *testing.T) {
 
 func TestConcurrentFirstUseOfShadowBase(t *testing.T) {
 	isolateHome(t, "")
-	repo := plainRepo(t)
+	const n = 32
+	repos := reposSharingBase(t, n)
+	repo := repos[0]
 	old := syscall.Umask(0o277)
 	t.Cleanup(func() { syscall.Umask(old) })
 	c := ctx(t)
-	const n = 32
 	start := make(chan struct{})
 	errs := make(chan error, n)
-	for range n {
+	for i := range n {
+		repo := repos[i]
 		go func() {
 			<-start
 			_, err := Push(c, &fakeRunner{}, repo, "/r", "main", fakeSHA, nil)

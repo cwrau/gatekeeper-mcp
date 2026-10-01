@@ -269,8 +269,6 @@ type identityMutation struct {
 	apply func(repo Repo, other Repo) error
 	// commitOnly mutations touch something only commit records (the index).
 	commitOnly bool
-	// beforeOnly mutations are legitimate once git ran (commit rewrites the index itself).
-	beforeOnly bool
 }
 
 func renameAndRecreateDir(p string) error {
@@ -306,19 +304,25 @@ var identityMutations = []identityMutation{
 		}
 		return os.Symlink(filepath.Join(other.CommonDir, "refs"), p)
 	}},
-	{name: "packed-refs appears", apply: func(repo, _ Repo) error {
-		return os.WriteFile(filepath.Join(repo.CommonDir, "packed-refs"), []byte("# pack-refs with: peeled\n"), 0o644)
+	{name: "work tree replaced by another directory", apply: func(repo, _ Repo) error {
+		return renameAndRecreateDir(repo.WorkTree)
 	}},
-	{name: "index replaced by another regular file", commitOnly: true, beforeOnly: true, apply: func(repo, _ Repo) error {
-		p := filepath.Join(repo.GitDir, "index")
-		data, err := os.ReadFile(p)
-		if err != nil {
-			return err
-		}
+	{name: "git dir replaced by another directory", apply: func(repo, _ Repo) error {
+		return renameAndRecreateDir(repo.GitDir)
+	}},
+	{name: "objects replaced by a symlink", apply: func(repo, other Repo) error {
+		p := filepath.Join(repo.CommonDir, "objects")
 		if err := os.Rename(p, p+".orig"); err != nil {
 			return err
 		}
-		return os.WriteFile(p, data, 0o644)
+		return os.Symlink(filepath.Join(other.CommonDir, "objects"), p)
+	}},
+	{name: "packed-refs replaced by a symlink", apply: func(repo, other Repo) error {
+		target := filepath.Join(other.CommonDir, "packed-refs")
+		if err := os.WriteFile(target, []byte("# pack-refs with: peeled\n"), 0o644); err != nil {
+			return err
+		}
+		return os.Symlink(target, filepath.Join(repo.CommonDir, "packed-refs"))
 	}},
 	{name: "index replaced by a symlink", commitOnly: true, apply: func(repo, other Repo) error {
 		p := filepath.Join(repo.GitDir, "index")
@@ -333,7 +337,7 @@ func TestIdentityChangeIsTampering(t *testing.T) {
 	for _, op := range []string{"commit", "fetch"} {
 		for _, point := range []string{checkBeforeExec, checkAfterExit} {
 			for _, m := range identityMutations {
-				if (m.commitOnly && op != "commit") || (m.beforeOnly && point != checkBeforeExec) {
+				if m.commitOnly && op != "commit" {
 					continue
 				}
 				t.Run(op+"/"+point+"/"+m.name, func(t *testing.T) {

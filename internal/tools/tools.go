@@ -62,7 +62,7 @@ var (
 // AllRoots, if set, returns the mapped host roots of every session; the shadow
 // directory must not be reachable from any of them (nil: only the caller's roots).
 // OnTamper, if set, is called once per detected repository tampering with a
-// reason free of host paths.
+// reason free of host paths and at most 500 runes long (gate.BoundReason).
 type Deps struct {
 	Gate     *gate.Gate
 	Policy   func() *policy.Config
@@ -365,7 +365,7 @@ func (c *call) checkTamper(facts map[string]string, err, agentErr error) error {
 	if !errors.Is(err, gitexec.ErrTampered) {
 		return agentErr
 	}
-	reason := c.tool + ": " + containerizeIn(c.sess, c.wt, err.Error())
+	reason := gate.BoundReason(c.tool + ": " + containerizeIn(c.sess, c.wt, err.Error()))
 	aerr := c.d.Gate.Tamper(c.sess, c.tool, facts, reason)
 	if c.d.OnTamper != nil {
 		c.d.OnTamper(c.sess, reason)

@@ -890,7 +890,7 @@ func TestTamperIsAuditedAndAlerted(t *testing.T) {
 		t.Fatalf("records = %+v", recs)
 	}
 	r := recs[0]
-	want := boundReason(long)
+	want := BoundReason(long)
 	if r.Phase != "alert" || r.Decision != "tamper-detected" || r.SessionID != "s1" || r.SessionLabel != "lab" ||
 		r.Tool != "git_commit" || r.Facts["repo"] != "/h/p" || r.Error != want || r.RequestID == "" || len([]rune(want)) != maxReasonRunes {
 		t.Fatalf("record = %+v", r)
@@ -943,5 +943,44 @@ func TestPendingRoomIsNonBinding(t *testing.T) {
 	}
 	if len(e.notif.byKind("approval")) != 0 || len(e.records(t)) != 0 {
 		t.Fatal("PendingRoom notified or audited")
+	}
+}
+
+// infoOrAlertNotifier blocks info notifications until their context ends and records alerts.
+type infoOrAlertNotifier struct {
+	blockingNotifier
+	mem memNotifier
+}
+
+func (n *infoOrAlertNotifier) Notify(ctx context.Context, x approval.Notification) error {
+	if x.Kind == "info" {
+		return n.blockingNotifier.Notify(ctx, x)
+	}
+	return n.mem.Notify(ctx, x)
+}
+
+// Tier 1 notification spam cannot starve alerts: they have their own slots.
+func TestAlertsGetThroughWhileInfoSlotsAreFull(t *testing.T) {
+	e := newEnv(t, policy.Tier1, time.Second)
+	n := &infoOrAlertNotifier{}
+	e.g.Notifier = n
+	t.Cleanup(e.g.Close)
+	for range maxInfoInFlight {
+		if _, err := e.g.Do(context.Background(), req(ok)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for n.started.Load() < maxInfoInFlight && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if s := n.started.Load(); s != maxInfoInFlight {
+		t.Fatalf("info notifications in flight = %d, want %d", s, maxInfoInFlight)
+	}
+	if err := e.g.Tamper(session.Session{ID: "s1", Label: "lab"}, "t", nil, "swap"); err != nil {
+		t.Fatal(err)
+	}
+	if a := n.mem.waitFor(t, "alert"); !strings.Contains(a.Summary, "swap") {
+		t.Fatalf("alert = %+v", a)
 	}
 }

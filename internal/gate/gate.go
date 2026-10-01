@@ -129,8 +129,8 @@ func (g *Gate) write(rec audit.Record) error {
 	return nil
 }
 
-// boundReason cuts s to at most maxReasonRunes runes.
-func boundReason(s string) string {
+// BoundReason cuts s to at most 500 runes, the bound Reject and Tamper apply to reasons.
+func BoundReason(s string) string {
 	if utf8.RuneCountInString(s) <= maxReasonRunes {
 		return s
 	}
@@ -142,7 +142,7 @@ func boundReason(s string) string {
 // unsafe repo, failed four-eyes check) and returns the error for the agent.
 // The reason is cut to maxReasonRunes runes in both.
 func (g *Gate) Reject(sess session.Session, tool string, facts map[string]string, reason string) error {
-	reason = boundReason(reason)
+	reason = BoundReason(reason)
 	err := fmt.Errorf("%w: %s", ErrRejected, reason)
 	id, idErr := newRequestID()
 	if idErr != nil {
@@ -159,7 +159,7 @@ func (g *Gate) Reject(sess session.Session, tool string, facts map[string]string
 // "tamper-detected", reason cut to maxReasonRunes runes) and sends an "alert"
 // notification in the background.
 func (g *Gate) Tamper(sess session.Session, tool string, facts map[string]string, reason string) error {
-	reason = boundReason(reason)
+	reason = BoundReason(reason)
 	id, err := newRequestID()
 	if err != nil {
 		return err
