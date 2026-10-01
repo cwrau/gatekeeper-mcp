@@ -12,8 +12,8 @@
 // and after it exits, and a swap in place only while git runs can still make
 // host git operate on another repository the host user can reach (see the
 // gitexec package doc). A detected change (gitexec.ErrTampered) is audited as
-// "tamper-detected", raises an "alert" notification and calls Deps.OnTamper,
-// which is meant to revoke the session.
+// "tamper-detected" and calls Deps.OnTamper, which is meant to revoke the
+// session and alert the human; without OnTamper the gate sends the "alert".
 package tools
 
 import (
@@ -62,7 +62,8 @@ var (
 // AllRoots, if set, returns the mapped host roots of every session; the shadow
 // directory must not be reachable from any of them (nil: only the caller's roots).
 // OnTamper, if set, is called once per detected repository tampering with a
-// reason free of host paths and at most 500 runes long (gate.BoundReason).
+// reason free of host paths and at most 500 runes long (gate.BoundReason); it
+// must alert the human itself (the gate's alert is then suppressed).
 type Deps struct {
 	Gate     *gate.Gate
 	Policy   func() *policy.Config
@@ -398,9 +399,13 @@ func (c *call) checkTamper(facts map[string]string, err, agentErr error) error {
 		return agentErr
 	}
 	reason := gate.BoundReason(c.tool + ": " + containerizeIn(c.sess, c.wt, err.Error()))
-	aerr := c.d.Gate.Tamper(c.sess, c.tool, facts, reason)
+	var aerr error
 	if c.d.OnTamper != nil {
+		// OnTamper alerts the human itself; one alert per tampering.
+		aerr = c.d.Gate.RecordTamper(c.sess, c.tool, facts, reason)
 		c.d.OnTamper(c.sess, reason)
+	} else {
+		aerr = c.d.Gate.Tamper(c.sess, c.tool, facts, reason)
 	}
 	if aerr != nil {
 		return errors.Join(agentErr, toAgentIn(c.sess, c.wt, aerr))
@@ -711,7 +716,7 @@ var agentSentinels = []error{
 	context.Canceled, context.DeadlineExceeded, errInput, errShadowReachable, pathmap.ErrOutside,
 	gate.ErrDenied, gate.ErrRejected, gate.ErrTooManyPending, gate.ErrApprovalDenied, gate.ErrApprovalTimeout,
 	gate.ErrApprovalCancel, gate.ErrStateChanged, gate.ErrAudit, gate.ErrExitCode,
-	gate.ErrBadConfig, gitexec.ErrInvalidArgument, gitexec.ErrInvalidRepo, gitexec.ErrInvalidHead, gitexec.ErrDetachedHead,
+	gate.ErrBadConfig, gate.ErrInactive, gitexec.ErrInvalidArgument, gitexec.ErrInvalidRepo, gitexec.ErrInvalidHead, gitexec.ErrDetachedHead,
 	gitexec.ErrShadowBase, gitexec.ErrUnknownBranch, gitexec.ErrRemote, gitexec.ErrTampered,
 }
 

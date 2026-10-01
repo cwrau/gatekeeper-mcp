@@ -1077,3 +1077,96 @@ func TestRunTimeoutBoundsHungAction(t *testing.T) {
 		t.Fatalf("decisions = %s", got)
 	}
 }
+
+func TestInactiveSessionIsRefusedBeforeAnything(t *testing.T) {
+	for _, tier := range []policy.Tier{policy.Tier0, policy.Tier1, policy.Tier2} {
+		e := newEnv(t, tier, time.Minute)
+		e.g.Active = func(id string) bool { return id != "s1" }
+		n, run := runCounter()
+		_, err := e.g.Do(context.Background(), req(run))
+		if !errors.Is(err, ErrInactive) || n.Load() != 0 {
+			t.Fatalf("tier %v: err = %v, ran %d", tier, err, n.Load())
+		}
+		recs := e.records(t)
+		if decisions(recs) != "decision:denied" || recs[0].Error != ErrInactive.Error() {
+			t.Fatalf("tier %v: records = %+v", tier, recs)
+		}
+		if v := e.mgr.PendingViews(); len(v) != 0 {
+			t.Fatalf("tier %v: pending = %+v", tier, v)
+		}
+		// Another session is unaffected.
+		if tier != policy.Tier2 {
+			if _, err := e.g.Do(context.Background(), reqFor("s2", ok)); err != nil {
+				t.Fatalf("tier %v: other session: %v", tier, err)
+			}
+		}
+	}
+}
+
+// The session is revoked after the first check but before the reservation.
+func TestRevokeBeforeReserveLeavesNoApproval(t *testing.T) {
+	e := newEnv(t, policy.Tier2, 5*time.Second)
+	var calls atomic.Int32
+	e.g.Active = func(string) bool { return calls.Add(1) == 1 }
+	n, run := runCounter()
+	_, err := e.g.Do(context.Background(), req(run))
+	if !errors.Is(err, ErrInactive) || n.Load() != 0 || calls.Load() != 2 {
+		t.Fatalf("err = %v, ran %d, Active calls %d", err, n.Load(), calls.Load())
+	}
+	if v := e.mgr.PendingViews(); len(v) != 0 {
+		t.Fatalf("pending = %+v", v)
+	}
+	if recs := e.records(t); decisions(recs) != "decision:denied" || recs[0].Error != ErrInactive.Error() {
+		t.Fatalf("records = %+v", recs)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if a := e.notif.byKind("approval"); len(a) != 0 {
+		t.Fatalf("notified: %+v", a)
+	}
+}
+
+func TestRevokeDuringApprovalWaitRefusesTheApprovedAction(t *testing.T) {
+	e := newEnv(t, policy.Tier2, 5*time.Second)
+	var active atomic.Bool
+	active.Store(true)
+	e.g.Active = func(string) bool { return active.Load() }
+	n, run := runCounter()
+	done := make(chan error, 1)
+	go func() {
+		_, err := e.g.Do(context.Background(), req(run))
+		done <- err
+	}()
+	note := e.notif.waitFor(t, "approval")
+	active.Store(false)
+	if err := e.mgr.DecideID(note.ID, true, "admin-cli"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrInactive) {
+			t.Fatalf("err = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Do did not return")
+	}
+	if n.Load() != 0 {
+		t.Fatal("approved action of a revoked session ran")
+	}
+	if recs := e.records(t); decisions(recs) != "decision:pending-approval,decision:session-revoked" {
+		t.Fatalf("decisions = %s", decisions(recs))
+	}
+}
+
+func TestRecordTamperDoesNotAlert(t *testing.T) {
+	e := newEnv(t, policy.Tier0, time.Second)
+	if err := e.g.RecordTamper(session.Session{ID: "s1", Label: "lab"}, "git_commit", nil, "why"); err != nil {
+		t.Fatal(err)
+	}
+	if recs := e.records(t); len(recs) != 1 || recs[0].Decision != "tamper-detected" || recs[0].Error != "why" {
+		t.Fatalf("records = %+v", recs)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if a := e.notif.byKind("alert"); len(a) != 0 {
+		t.Fatalf("alerts = %+v", a)
+	}
+}

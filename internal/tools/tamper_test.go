@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/cwrau/gatekeeper-mcp/internal/approval"
@@ -325,4 +326,39 @@ func TestOnTamperReasonIsBounded(t *testing.T) {
 	if r := f.lastRecord(t, "git_fetch"); r.Decision != "tamper-detected" || r.Error != reasons[0] {
 		t.Fatalf("audit = %+v", r)
 	}
+}
+
+// Without OnTamper the gate's own alert is the only one the human gets.
+func TestTamperWithoutOnTamperAlertsViaTheGate(t *testing.T) {
+	f := newFixture(t)
+	f.deps.OnTamper = nil
+	f.commitOnBranch(t, "main")
+	f.stageFile(t, "staged")
+	other, _ := otherRepo(t, "main")
+	fired := 0
+	var hookErr error
+	t.Cleanup(gitexec.SetCheckHookForTesting(func(p string) {
+		if p == "before-exec" && fired == 0 {
+			fired++
+			hookErr = swapGit(f, other)
+		}
+	}))
+	_, err := f.deps.GitCommit(bg(), f.sess, CommitInput{RepoPath: "/workspace", Message: "feat: x"})
+	if hookErr != nil || fired != 1 || !errors.Is(err, gitexec.ErrTampered) {
+		t.Fatalf("hook %d %v, err = %v", fired, hookErr, err)
+	}
+	r := f.lastRecord(t, "git_commit")
+	if r.Decision != "tamper-detected" {
+		t.Fatalf("audit = %+v", r)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for len(f.notif.byKind("alert")) < 1 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(20 * time.Millisecond)
+	alerts := f.notif.byKind("alert")
+	if len(alerts) != 1 || alerts[0].ID != r.RequestID || !strings.Contains(alerts[0].Summary, r.Error) || alerts[0].URL != "" {
+		t.Fatalf("alerts = %+v", alerts)
+	}
+	f.assertPathFree(t, alerts[0].Summary)
 }

@@ -1112,10 +1112,107 @@ func TestCancelSessionCancelsOnlyThatSessionsPending(t *testing.T) {
 	if got := m.CancelSession("sA"); got != 0 {
 		t.Fatalf("second CancelSession = %d, want 0", got)
 	}
-	if r := a2.Wait(context.Background()); r.Outcome != Canceled || r.Channel != "session-revoked" {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if r := a2.Wait(ctx); r.Outcome != Canceled || r.Channel != "session-revoked" {
 		t.Fatalf("reserved approval = %+v, want Canceled via session-revoked", r)
 	}
 	if err := m.DecideID(b.ID, true, "x"); err != nil {
 		t.Fatalf("other session's approval: %v", err)
+	}
+}
+
+func TestReserveAfterCancelSessionIsCanceled(t *testing.T) {
+	n := &fakeNotifier{}
+	m := NewManager(time.Minute, "https://g", n)
+	m.CancelSession("sA")
+	h := m.Create("sA", 2, desc())
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if r := h.Wait(ctx); r.Outcome != Canceled || r.Channel != "session-revoked" {
+		t.Fatalf("result = %+v", r)
+	}
+	if v := m.PendingViews(); len(v) != 0 {
+		t.Fatalf("pending = %+v", v)
+	}
+	if err := m.DecideID(h.ID, true, "x"); !errors.Is(err, ErrNotPending) {
+		t.Fatalf("DecideID = %v", err)
+	}
+	// Other sessions still work.
+	other := m.Create("sB", 2, desc())
+	if err := m.DecideID(other.ID, true, "x"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for _, x := range n.list {
+		if x.ID == h.ID {
+			t.Fatalf("revoked session's approval was announced: %+v", x)
+		}
+	}
+}
+
+type blockingNotifier struct {
+	honorCtx bool
+	started  chan struct{}
+	release  chan struct{}
+	ctxErr   chan error
+}
+
+func (b *blockingNotifier) Notify(ctx context.Context, _ Notification) error {
+	b.started <- struct{}{}
+	if b.honorCtx {
+		<-ctx.Done()
+		b.ctxErr <- ctx.Err()
+		return ctx.Err()
+	}
+	<-b.release
+	return nil
+}
+
+func TestCloseCancelsAndAwaitsNotifiers(t *testing.T) {
+	b := &blockingNotifier{honorCtx: true, started: make(chan struct{}, 1), ctxErr: make(chan error, 1)}
+	m := NewManager(time.Minute, "https://g", b)
+	m.Create("s", 2, desc())
+	<-b.started
+	start := time.Now()
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("Close took %v", d)
+	}
+	select {
+	case err := <-b.ctxErr:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("notifier ctx = %v", err)
+		}
+	default:
+		t.Fatal("Close returned before the notifier finished")
+	}
+	h := m.Create("s", 2, desc()) // dropped, still decidable
+	select {
+	case <-b.started:
+		t.Fatal("notified after Close")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if err := m.DecideID(h.ID, false, "x"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCloseWaitIsBounded(t *testing.T) {
+	prev := closeWait
+	closeWait = 100 * time.Millisecond
+	t.Cleanup(func() { closeWait = prev })
+	b := &blockingNotifier{started: make(chan struct{}, 1), release: make(chan struct{})}
+	m := NewManager(time.Minute, "https://g", b)
+	m.Create("s", 2, desc())
+	<-b.started
+	err := m.Close()
+	close(b.release)
+	if err == nil || !strings.Contains(err.Error(), "still running") {
+		t.Fatalf("Close = %v", err)
 	}
 }

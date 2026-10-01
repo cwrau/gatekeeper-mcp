@@ -50,6 +50,7 @@ var (
 	ErrAudit           = errors.New("audit log unavailable, refusing")
 	ErrExitCode        = errors.New("command failed")
 	ErrBadConfig       = errors.New("invalid gate configuration")
+	ErrInactive        = errors.New("session is no longer active")
 )
 
 type Output struct {
@@ -80,6 +81,11 @@ type Request struct {
 // and cancelled by Close, so a client disconnect cannot abort a started action
 // and the audit result reflects what happened. Close also stops pending tier 1
 // notifications.
+//
+// Active, if set, reports whether a session is still registered and unexpired.
+// A request of an inactive session is refused before anything is reserved, and
+// a tier 2 action is refused after its approval when its session was revoked
+// meanwhile. Nil means every session is active (tests).
 type Gate struct {
 	Policy               func() *policy.Config
 	Approval             *approval.Manager
@@ -88,6 +94,7 @@ type Gate struct {
 	MaxPendingPerSession int
 	MaxPendingGlobal     int
 	RunTimeout           time.Duration
+	Active               func(sessionID string) bool
 
 	mu sync.Mutex // held across the pending-cap check and approval.Reserve
 
@@ -167,6 +174,15 @@ func (g *Gate) Reject(sess session.Session, tool string, facts map[string]string
 // "tamper-detected", reason cut to maxReasonRunes runes) and sends an "alert"
 // notification in the background.
 func (g *Gate) Tamper(sess session.Session, tool string, facts map[string]string, reason string) error {
+	return g.tamper(sess, tool, facts, reason, true)
+}
+
+// RecordTamper is Tamper without the alert, for callers that alert themselves.
+func (g *Gate) RecordTamper(sess session.Session, tool string, facts map[string]string, reason string) error {
+	return g.tamper(sess, tool, facts, reason, false)
+}
+
+func (g *Gate) tamper(sess session.Session, tool string, facts map[string]string, reason string, alert bool) error {
 	reason = BoundReason(reason)
 	id, err := newRequestID()
 	if err != nil {
@@ -176,7 +192,7 @@ func (g *Gate) Tamper(sess session.Session, tool string, facts map[string]string
 		RequestID: id, Phase: "alert", SessionID: sess.ID, SessionLabel: sess.Label,
 		Tool: tool, Facts: facts, Decision: "tamper-detected", Error: reason,
 	})
-	if g.Notifier != nil {
+	if alert && g.Notifier != nil {
 		g.init()
 		g.startNotify(g.alertSem, approval.Notification{
 			Kind: "alert", ID: id, Summary: fmt.Sprintf("possible tampering in session %q (%s): %s", sess.Label, tool, reason),
@@ -246,9 +262,11 @@ func (g *Gate) caps() (perSession, global int, err error) {
 	return perSession, global, nil
 }
 
-// reserveApproval registers (without notifying) the approval unless a pending
-// cap is hit. The cap check and Reserve happen under one lock, so concurrent
-// requests cannot both see room for one more.
+func (g *Gate) active(sessionID string) bool { return g.Active == nil || g.Active(sessionID) }
+
+// reserveApproval registers (without notifying) the approval unless the
+// session is inactive or a pending cap is hit. The checks and Reserve happen
+// under one lock, so concurrent requests cannot both see room for one more.
 func (g *Gate) reserveApproval(r Request) (*approval.Handle, error) {
 	if g.Approval == nil {
 		return nil, errors.New("no approval manager configured")
@@ -259,6 +277,9 @@ func (g *Gate) reserveApproval(r Request) (*approval.Handle, error) {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if !g.active(r.Session.ID) {
+		return nil, ErrInactive
+	}
 	if err := capErr(g.Approval.PendingViews(), r.Session.ID, perSession, global); err != nil {
 		return nil, err
 	}
@@ -277,6 +298,10 @@ func (g *Gate) Do(ctx context.Context, r Request) (Output, error) {
 	if dec.Tier == policy.Deny {
 		rec.Decision, rec.Error = "denied", dec.Reason
 		return Output{}, errors.Join(fmt.Errorf("%w: %s", ErrDenied, dec.Reason), g.write(rec))
+	}
+	if !g.active(r.Session.ID) {
+		rec.Decision, rec.Error = "denied", ErrInactive.Error()
+		return Output{}, errors.Join(ErrInactive, g.write(rec))
 	}
 
 	var h *approval.Handle
@@ -348,6 +373,11 @@ func (g *Gate) awaitApproval(ctx context.Context, r Request, id, tier string, h 
 	if stateErr != nil {
 		done.Decision, done.Error = "state-changed", stateErr.Error()
 		return errors.Join(stateErr, g.write(done))
+	}
+	// The session may have been revoked while the human decided.
+	if !g.active(r.Session.ID) {
+		done.Decision, done.Error = "session-revoked", ErrInactive.Error()
+		return errors.Join(ErrInactive, g.write(done))
 	}
 	return g.write(done)
 }

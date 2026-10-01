@@ -252,3 +252,33 @@ func TestRevokeErrorKeepsSessionValid(t *testing.T) {
 		t.Fatal("session should still be valid in memory after revoke failure")
 	}
 }
+
+func TestActive(t *testing.T) {
+	s, _ := newStore(t)
+	now := time.Now()
+	s.now = func() time.Time { return now }
+	forever, _, err := s.Register("a", "", pm, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	short, _, err := s.Register("b", "", pm, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s.Active(forever.ID) || !s.Active(short.ID) {
+		t.Fatal("fresh sessions inactive")
+	}
+	if s.Active("") || s.Active("nope") {
+		t.Fatal("unknown session active")
+	}
+	s.now = func() time.Time { return now.Add(time.Minute) }
+	if s.Active(short.ID) || !s.Active(forever.ID) {
+		t.Fatal("expiry not applied")
+	}
+	if ok, err := s.Revoke(forever.ID); !ok || err != nil {
+		t.Fatalf("Revoke = %v, %v", ok, err)
+	}
+	if s.Active(forever.ID) {
+		t.Fatal("revoked session active")
+	}
+}

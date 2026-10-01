@@ -102,7 +102,18 @@ type Manager struct {
 	now      func() time.Time
 	byID     map[string]*pending
 	bySecret map[string]*pending
+	// revoked holds every session id passed to CancelSession (one entry per
+	// revoked session for the process lifetime).
+	revoked map[string]bool
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+	closed bool
 }
+
+// closeWait bounds how long Close waits for running notifiers.
+var closeWait = 5 * time.Second
 
 // NewManager returns a Manager whose approvals expire after timeout. A timeout
 // <= 0 is replaced by DefaultTimeout.
@@ -110,9 +121,11 @@ func NewManager(timeout time.Duration, baseURL string, n Notifier) *Manager {
 	if timeout <= 0 {
 		timeout = DefaultTimeout
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Manager{
 		timeout: timeout, baseURL: strings.TrimRight(baseURL, "/"), notifier: n, now: time.Now,
-		byID: map[string]*pending{}, bySecret: map[string]*pending{},
+		byID: map[string]*pending{}, bySecret: map[string]*pending{}, revoked: map[string]bool{},
+		ctx: ctx, cancel: cancel,
 	}
 }
 
@@ -158,6 +171,8 @@ func (m *Manager) Create(sessionID string, tier int, desc Desc) *Handle {
 
 // Reserve registers a pending approval without notifying anyone: it counts in
 // PendingViews, can be decided and its TTL starts now. Announce sends the notification.
+// For a session passed to CancelSession before, the handle is already canceled
+// (channel "session-revoked") and never registered.
 func (m *Manager) Reserve(sessionID string, tier int, desc Desc) *Handle {
 	desc.Facts = cloneFacts(desc.Facts)
 	p := &pending{
@@ -167,6 +182,11 @@ func (m *Manager) Reserve(sessionID string, tier int, desc Desc) *Handle {
 	m.mu.Lock()
 	now := m.now()
 	p.expires = now.Add(m.timeout)
+	if m.revoked[sessionID] {
+		m.finishLocked(p, Canceled, revokedChannel)
+		m.mu.Unlock()
+		return &Handle{ID: p.id, m: m, p: p}
+	}
 	m.sweepLocked(now)
 	m.byID[p.id] = p
 	m.bySecret[p.secret] = p
@@ -185,21 +205,47 @@ func (h *Handle) Announce() {
 		return
 	}
 	p.announced = true
+	if m.notifier == nil {
+		m.mu.Unlock()
+		return
+	}
+	if m.closed {
+		m.mu.Unlock()
+		slog.Warn("approval notification dropped: manager closed", "approval_id", p.id)
+		return
+	}
+	m.wg.Add(1)
 	m.mu.Unlock()
-	if m.notifier != nil {
-		n := Notification{Kind: "approval", ID: p.id, Summary: Summarize(p.desc), URL: m.baseURL + "/a/" + p.secret, Tier: p.tier}
-		go m.notify(n, p.secret)
+	n := Notification{Kind: "approval", ID: p.id, Summary: Summarize(p.desc), URL: m.baseURL + "/a/" + p.secret, Tier: p.tier}
+	go m.notify(n, p.secret)
+}
+
+// Close cancels running notifiers, drops later notifications and waits up to
+// closeWait for the notifiers to return. Approvals stay decidable.
+func (m *Manager) Close() error {
+	m.mu.Lock()
+	m.closed = true
+	m.mu.Unlock()
+	m.cancel()
+	done := make(chan struct{})
+	go func() { m.wg.Wait(); close(done) }()
+	select {
+	case <-done:
+		return nil
+	case <-time.After(closeWait):
+		return fmt.Errorf("approval notifiers still running after %s", closeWait)
 	}
 }
 
 func (m *Manager) notify(n Notification, secret string) {
+	defer m.wg.Done()
 	defer func() {
 		if r := recover(); r != nil {
 			// The panic value could embed the URL, so log only its type.
 			slog.Error("approval notifier panicked", "approval_id", n.ID, "panic_type", fmt.Sprintf("%T", r))
 		}
 	}()
-	ctx, cancel := context.WithTimeout(context.Background(), notifyTimeout)
+	ctx, cancel := context.WithTimeout(m.ctx, notifyTimeout)
 	defer cancel()
 	if err := m.notifier.Notify(ctx, n); err != nil {
 		msg := strings.ReplaceAll(err.Error(), n.URL, "[redacted]")
@@ -339,16 +385,20 @@ func (m *Manager) DecideID(id string, approve bool, channel string) error {
 	return m.decideLocked(m.byID[id], approve, channel)
 }
 
+const revokedChannel = "session-revoked"
+
 // CancelSession cancels every undecided approval of sessionID (channel
-// "session-revoked"), so nothing a revoked session asked for can still be
-// approved. It returns how many were canceled.
+// "session-revoked") and makes later Reserve calls for it return canceled
+// handles, so nothing a revoked session asks for can still be approved. It
+// returns how many existing approvals were canceled.
 func (m *Manager) CancelSession(sessionID string) int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.revoked[sessionID] = true
 	n := 0
 	for _, p := range m.byID {
 		if p.sessionID == sessionID && !p.decided {
-			m.finishLocked(p, Canceled, "session-revoked")
+			m.finishLocked(p, Canceled, revokedChannel)
 			m.forgetLocked(p)
 			n++
 		}

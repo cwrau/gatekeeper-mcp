@@ -522,8 +522,9 @@ func (f *fixture) toolRecords(t *testing.T, tool string) []audit.Record {
 
 // assertTamperHandled checks that exactly one tampering of tool was handled since
 // OnTamper had been called `before` times: the last audit record of tool is the
-// tamper-detected alert, one alert notification was delivered, OnTamper ran once
-// for this session, and nothing of it names a host path.
+// tamper-detected alert, OnTamper ran once for this session, the gate sent no
+// alert of its own (OnTamper is set and alerts itself), and nothing of it names
+// a host path.
 func (f *fixture) assertTamperHandled(t *testing.T, tool string, before int) {
 	t.Helper()
 	reasons := f.tamperReasons()
@@ -539,16 +540,8 @@ func (f *fixture) assertTamperHandled(t *testing.T, tool string, before int) {
 	if r.Phase != "alert" || r.Decision != "tamper-detected" || r.SessionID != f.sess.ID || r.Error != reason {
 		t.Fatalf("tamper audit = %+v", r)
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for len(f.notif.byKind("alert")) < before+1 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	time.Sleep(20 * time.Millisecond) // a duplicate alert would show up by now
-	alerts := f.notif.byKind("alert")
-	if len(alerts) != before+1 {
-		t.Fatalf("alerts = %+v, want %d", alerts, before+1)
-	}
-	if a := alerts[before]; a.ID != r.RequestID || !strings.Contains(a.Summary, reason) || a.URL != "" {
-		t.Fatalf("alert = %+v", a)
+	time.Sleep(20 * time.Millisecond) // a gate alert would show up by now
+	if alerts := f.notif.byKind("alert"); len(alerts) != 0 {
+		t.Fatalf("gate alerted although OnTamper is set: %+v", alerts)
 	}
 }

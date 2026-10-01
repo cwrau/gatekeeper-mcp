@@ -122,6 +122,14 @@ func (s *Store) Lookup(token string) (Session, bool) {
 	return found, true
 }
 
+// Active reports whether id is a registered, unexpired session.
+func (s *Store) Active(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sess, ok := s.sessions[id]
+	return ok && (sess.ExpiresAt == nil || s.now().Before(*sess.ExpiresAt))
+}
+
 func (s *Store) Revoke(id string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
