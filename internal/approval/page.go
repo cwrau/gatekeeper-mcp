@@ -421,6 +421,10 @@ func renderHTML(s string, multiline bool) template.HTML {
 	return template.HTML(b.String())
 }
 
+// Invisible reports runes that unicode.IsPrint accepts but that render as
+// nothing; other displays of untrusted text (the CLI) escape them too.
+func Invisible(r rune) bool { return invisible(r) }
+
 // invisible reports default-ignorable runes that unicode.IsPrint lets through
 // but that render as nothing (fillers, braille blank, joiners, variation
 // selectors). Emoji presentation selectors therefore show as markers too.

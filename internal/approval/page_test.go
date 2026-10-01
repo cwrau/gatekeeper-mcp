@@ -1256,3 +1256,16 @@ func TestIdentifiersAreSanitized(t *testing.T) {
 		t.Error("raw RLO in page")
 	}
 }
+
+func TestInvisibleExported(t *testing.T) {
+	for _, r := range []rune{0x3164, 0x2800, 0xFE0F, 0x180B} {
+		if !Invisible(r) {
+			t.Fatalf("Invisible(%U) = false", r)
+		}
+	}
+	for _, r := range []rune{'a', ' ', 'ä', 0x4E2D} {
+		if Invisible(r) {
+			t.Fatalf("Invisible(%U) = true", r)
+		}
+	}
+}

@@ -1,0 +1,411 @@
+// Package cli implements the gatekeeper command line: the serve command and
+// the admin commands that talk to a running server over its unix socket.
+// Results are pretty-printed JSON on stdout; errors go to stderr.
+package cli
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"path/filepath"
+	"strings"
+	"unicode"
+	"unicode/utf16"
+
+	"github.com/cwrau/gatekeeper-mcp/internal/admin"
+	"github.com/cwrau/gatekeeper-mcp/internal/approval"
+	"github.com/cwrau/gatekeeper-mcp/internal/session"
+)
+
+// Exit codes.
+const (
+	ExitOK    = 0
+	ExitError = 1
+	ExitUsage = 2
+)
+
+const maxIDLen = 64
+
+// Client is the part of admin.Client the CLI uses.
+type Client interface {
+	Register(admin.RegisterRequest) (admin.RegisterResponse, error)
+	Sessions() ([]admin.SessionView, error)
+	Revoke(id string) error
+	Pending() ([]admin.PendingView, error)
+	Decide(id string, approve bool) error
+}
+
+// Env is everything the CLI touches outside its arguments.
+type Env struct {
+	Stdin          io.Reader
+	Stdout, Stderr io.Writer
+	Getenv         func(string) string
+	// StdinIsTTY reports whether Stdin is an interactive terminal.
+	StdinIsTTY func() bool
+	// Dial returns a client for the admin socket at the given path.
+	Dial func(socket string) Client
+	// Serve runs the server until it is stopped.
+	Serve func(configPath string) error
+}
+
+const usageText = `usage:
+  gatekeeper serve -config FILE
+  gatekeeper session register [-socket S] -label L [-profile P] [-expires 24h] -map CONTAINER=HOST [-map ...]
+  gatekeeper session list [-socket S]
+  gatekeeper session revoke [-socket S] ID
+  gatekeeper pending [-socket S]
+  gatekeeper approve [-socket S] [-yes] ID
+  gatekeeper deny [-socket S] [-yes] ID
+
+The admin socket is -socket, else $GATEKEEPER_SOCKET, else
+$XDG_RUNTIME_DIR/gatekeeper/admin.sock. approve and deny print the pending
+action to stderr and ask for confirmation on the terminal unless -yes is given.`
+
+var errUsage = errors.New("usage")
+
+func usageErr(format string, a ...any) error {
+	return fmt.Errorf("%w: %s", errUsage, fmt.Sprintf(format, a...))
+}
+
+// Run executes args (without the program name) and returns the exit code.
+func Run(args []string, env Env) int {
+	err := run(args, env)
+	switch {
+	case err == nil:
+		return ExitOK
+	case errors.Is(err, errUsage):
+		if msg := strings.TrimPrefix(err.Error(), errUsage.Error()); msg != "" {
+			fmt.Fprintln(env.Stderr, "gatekeeper"+msg)
+		}
+		fmt.Fprintln(env.Stderr, usageText)
+		return ExitUsage
+	default:
+		fmt.Fprintln(env.Stderr, "gatekeeper:", err)
+		return ExitError
+	}
+}
+
+func run(args []string, env Env) error {
+	if len(args) == 0 {
+		return errUsage
+	}
+	cmd, rest := args[0], args[1:]
+	switch cmd {
+	case "serve":
+		return serve(rest, env)
+	case "session":
+		if len(rest) == 0 {
+			return usageErr("session: missing subcommand")
+		}
+		switch rest[0] {
+		case "register":
+			return register(rest[1:], env)
+		case "list":
+			return list(rest[1:], env)
+		case "revoke":
+			return revoke(rest[1:], env)
+		}
+		return usageErr("session: unknown subcommand %q", rest[0])
+	case "pending":
+		return pending(rest, env)
+	case "approve":
+		return decide(rest, env, true)
+	case "deny":
+		return decide(rest, env, false)
+	case "help", "-h", "-help", "--help":
+		return errUsage
+	}
+	return usageErr("unknown command %q", cmd)
+}
+
+func newFlags(name string) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	return fs
+}
+
+// parse parses flags and positionals in any order and returns the positionals.
+func parse(fs *flag.FlagSet, args []string) ([]string, error) {
+	var pos []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			return nil, usageErr("%s: %v", fs.Name(), err)
+		}
+		args = fs.Args()
+		if len(args) == 0 {
+			return pos, nil
+		}
+		pos = append(pos, args[0])
+		args = args[1:]
+	}
+}
+
+func serve(args []string, env Env) error {
+	fs := newFlags("serve")
+	cfg := fs.String("config", "", "config file")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 0 || *cfg == "" {
+		return usageErr("serve: -config FILE is required and nothing else")
+	}
+	return env.Serve(*cfg)
+}
+
+// SocketPath resolves the admin socket: flag, else $GATEKEEPER_SOCKET, else
+// $XDG_RUNTIME_DIR/gatekeeper/admin.sock. The result is always absolute.
+func SocketPath(flagValue string, getenv func(string) string) (string, error) {
+	p, from := flagValue, "-socket"
+	if p == "" {
+		p, from = getenv("GATEKEEPER_SOCKET"), "$GATEKEEPER_SOCKET"
+	}
+	if p == "" {
+		dir := getenv("XDG_RUNTIME_DIR")
+		if dir == "" {
+			return "", errors.New("no admin socket: pass -socket or set GATEKEEPER_SOCKET or XDG_RUNTIME_DIR")
+		}
+		p, from = filepath.Join(dir, "gatekeeper", "admin.sock"), "$XDG_RUNTIME_DIR"
+	}
+	if !filepath.IsAbs(p) {
+		return "", fmt.Errorf("admin socket from %s must be an absolute path, got %q", from, p)
+	}
+	return filepath.Clean(p), nil
+}
+
+// adminFlags adds -socket to fs; the returned func resolves it and dials.
+func adminFlags(fs *flag.FlagSet, env Env) func() (Client, error) {
+	sock := fs.String("socket", "", "admin socket path")
+	return func() (Client, error) {
+		p, err := SocketPath(*sock, env.Getenv)
+		if err != nil {
+			return nil, err
+		}
+		return env.Dial(p), nil
+	}
+}
+
+func validID(id string) bool {
+	if id == "" || len(id) > maxIDLen {
+		return false
+	}
+	for _, c := range id {
+		if !('0' <= c && c <= '9' || 'a' <= c && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// oneID requires exactly one positional: a lowercase hex id.
+func oneID(cmd string, pos []string) (string, error) {
+	if len(pos) != 1 {
+		return "", usageErr("%s: exactly one ID is required", cmd)
+	}
+	if !validID(pos[0]) {
+		return "", usageErr("%s: invalid ID %q (lowercase hex, at most %d characters)", cmd, pos[0], maxIDLen)
+	}
+	return pos[0], nil
+}
+
+type mapFlags []session.PathPair
+
+func (m *mapFlags) String() string { return "" }
+
+func (m *mapFlags) Set(v string) error {
+	c, h, ok := strings.Cut(v, "=")
+	if !ok || c == "" || h == "" {
+		return errors.New("must be CONTAINER=HOST")
+	}
+	*m = append(*m, session.PathPair{Container: c, Host: h})
+	return nil
+}
+
+func register(args []string, env Env) error {
+	fs := newFlags("session register")
+	dial := adminFlags(fs, env)
+	label := fs.String("label", "", "session label")
+	profile := fs.String("profile", "", "policy profile")
+	expires := fs.String("expires", "", "token lifetime, e.g. 24h (default: never)")
+	var maps mapFlags
+	fs.Var(&maps, "map", "CONTAINER=HOST path pair (repeatable)")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 0 || *label == "" || len(maps) == 0 {
+		return usageErr("session register: -label and at least one -map are required, no positional arguments")
+	}
+	c, err := dial()
+	if err != nil {
+		return err
+	}
+	resp, err := c.Register(admin.RegisterRequest{Label: *label, Profile: *profile, PathMap: maps, ExpiresIn: *expires})
+	if err != nil {
+		return err
+	}
+	// The token appears exactly once: in this response on stdout.
+	return writeJSON(env.Stdout, resp)
+}
+
+func list(args []string, env Env) error {
+	fs := newFlags("session list")
+	dial := adminFlags(fs, env)
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 0 {
+		return usageErr("session list takes no arguments")
+	}
+	c, err := dial()
+	if err != nil {
+		return err
+	}
+	l, err := c.Sessions()
+	if err != nil {
+		return err
+	}
+	return writeJSON(env.Stdout, l)
+}
+
+func revoke(args []string, env Env) error {
+	fs := newFlags("session revoke")
+	dial := adminFlags(fs, env)
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	id, err := oneID("session revoke", pos)
+	if err != nil {
+		return err
+	}
+	c, err := dial()
+	if err != nil {
+		return err
+	}
+	if err := c.Revoke(id); err != nil {
+		return err
+	}
+	return writeJSON(env.Stdout, map[string]string{"id": id, "status": "revoked"})
+}
+
+func pending(args []string, env Env) error {
+	fs := newFlags("pending")
+	dial := adminFlags(fs, env)
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 0 {
+		return usageErr("pending takes no arguments")
+	}
+	c, err := dial()
+	if err != nil {
+		return err
+	}
+	l, err := c.Pending()
+	if err != nil {
+		return err
+	}
+	return writeJSON(env.Stdout, l)
+}
+
+// decide shows the full pending action on stderr and asks before deciding.
+func decide(args []string, env Env, approve bool) error {
+	verb, past := "deny", "denied"
+	if approve {
+		verb, past = "approve", "approved"
+	}
+	fs := newFlags(verb)
+	dial := adminFlags(fs, env)
+	yes := fs.Bool("yes", false, "do not ask for confirmation")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	id, err := oneID(verb, pos)
+	if err != nil {
+		return err
+	}
+	c, err := dial()
+	if err != nil {
+		return err
+	}
+	all, err := c.Pending()
+	if err != nil {
+		return err
+	}
+	var found *admin.PendingView
+	for i := range all {
+		if all[i].ID == id {
+			found = &all[i]
+		}
+	}
+	if found == nil {
+		return fmt.Errorf("no pending approval %s", id)
+	}
+	fmt.Fprintf(env.Stderr, "Pending approval %s:\n", id)
+	if err := writeJSON(env.Stderr, found); err != nil {
+		return err
+	}
+	if !*yes {
+		if env.StdinIsTTY == nil || !env.StdinIsTTY() {
+			return fmt.Errorf("refusing to %s without a terminal to confirm on; pass -yes after reading the action above", verb)
+		}
+		fmt.Fprintf(env.Stderr, "%s? [y/N] ", strings.ToUpper(verb[:1])+verb[1:])
+		line, err := bufio.NewReader(env.Stdin).ReadString('\n')
+		if err != nil && !errors.Is(err, io.EOF) {
+			return fmt.Errorf("read confirmation: %w", err)
+		}
+		switch strings.ToLower(strings.TrimSpace(line)) {
+		case "y", "yes":
+		default:
+			return fmt.Errorf("aborted, approval %s not %s", id, past)
+		}
+	}
+	if err := c.Decide(id, approve); err != nil {
+		return err
+	}
+	return writeJSON(env.Stdout, map[string]string{"id": id, "status": past})
+}
+
+// writeJSON writes v as indented JSON in which every rune that is not
+// printable or renders invisibly (bidi controls, zero-width and filler
+// characters) is \u-escaped, so untrusted facts cannot disguise themselves on
+// a terminal. The escaping keeps the JSON equivalent.
+func writeJSON(w io.Writer, v any) error {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(v); err != nil {
+		return err
+	}
+	_, err := io.WriteString(w, displaySafe(buf.String()))
+	return err
+}
+
+// displaySafe escapes runes for writeJSON. encoding/json has already escaped
+// ASCII control characters, and outside string literals JSON is plain ASCII,
+// so every rune escaped here sits inside a string literal.
+func displaySafe(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r == '\n' || (r >= 0x20 && r < 0x7f):
+			b.WriteRune(r)
+		case r >= 0x80 && unicode.IsPrint(r) && !approval.Invisible(r):
+			b.WriteRune(r)
+		case r > 0xFFFF:
+			hi, lo := utf16.EncodeRune(r)
+			fmt.Fprintf(&b, `\u%04x\u%04x`, hi, lo)
+		default:
+			fmt.Fprintf(&b, `\u%04x`, r)
+		}
+	}
+	return b.String()
+}

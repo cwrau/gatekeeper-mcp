@@ -1,0 +1,371 @@
+package cli
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/cwrau/gatekeeper-mcp/internal/admin"
+	"github.com/cwrau/gatekeeper-mcp/internal/session"
+)
+
+const (
+	sessID  = "0123456789abcdef"
+	apprID  = "a1b2c3d4e5f6"
+	tokenV  = "tok-9f8e7d6c5b4a39281706f5e4d3c2b1a0"
+	sockEnv = "/run/user/1000/gk/env.sock"
+)
+
+type fakeClient struct {
+	socket   string
+	calls    []string
+	register admin.RegisterRequest
+	pending  []admin.PendingView
+	err      error
+}
+
+func (f *fakeClient) Register(r admin.RegisterRequest) (admin.RegisterResponse, error) {
+	f.calls = append(f.calls, "register")
+	f.register = r
+	return admin.RegisterResponse{ID: sessID, Token: tokenV}, f.err
+}
+
+func (f *fakeClient) Sessions() ([]admin.SessionView, error) {
+	f.calls = append(f.calls, "sessions")
+	return []admin.SessionView{{ID: sessID, Label: "lab", PathMap: []session.PathPair{{Container: "/w", Host: "/h"}}}}, f.err
+}
+
+func (f *fakeClient) Revoke(id string) error {
+	f.calls = append(f.calls, "revoke "+id)
+	return f.err
+}
+
+func (f *fakeClient) Pending() ([]admin.PendingView, error) {
+	f.calls = append(f.calls, "pending")
+	return f.pending, f.err
+}
+
+func (f *fakeClient) Decide(id string, approve bool) error {
+	if approve {
+		f.calls = append(f.calls, "approve "+id)
+	} else {
+		f.calls = append(f.calls, "deny "+id)
+	}
+	return f.err
+}
+
+type harness struct {
+	client         *fakeClient
+	stdout, stderr bytes.Buffer
+	stdin          string
+	tty            bool
+	env            map[string]string
+	served         []string
+	serveErr       error
+}
+
+func newHarness() *harness {
+	return &harness{client: &fakeClient{}, env: map[string]string{"XDG_RUNTIME_DIR": "/run/user/1000"}}
+}
+
+func (h *harness) run(args ...string) int {
+	return Run(args, Env{
+		Stdin: strings.NewReader(h.stdin), Stdout: &h.stdout, Stderr: &h.stderr,
+		Getenv:     func(k string) string { return h.env[k] },
+		StdinIsTTY: func() bool { return h.tty },
+		Dial: func(socket string) Client {
+			h.client.socket = socket
+			return h.client
+		},
+		Serve: func(cfg string) error {
+			h.served = append(h.served, cfg)
+			return h.serveErr
+		},
+	})
+}
+
+func decodeStdout(t *testing.T, h *harness, v any) {
+	t.Helper()
+	dec := json.NewDecoder(&h.stdout)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		t.Fatalf("stdout is not the expected JSON: %v", err)
+	}
+}
+
+func TestUsageErrorsExitTwo(t *testing.T) {
+	for _, args := range [][]string{
+		{},
+		{"bogus"},
+		{"help"},
+		{"session"},
+		{"session", "bogus"},
+		{"serve"},
+		{"serve", "-config"},
+		{"serve", "-config", "c.yaml", "extra"},
+		{"serve", "-nope"},
+		{"session", "register", "-label", "x"},
+		{"session", "register", "-map", "/w=/h"},
+		{"session", "register", "-label", "x", "-map", "nomap"},
+		{"session", "register", "-label", "x", "-map", "/w=/h", "extra"},
+		{"session", "list", "extra"},
+		{"session", "revoke"},
+		{"session", "revoke", "a", "b"},
+		{"session", "revoke", "../x"},
+		{"session", "revoke", "ABCDEF"},
+		{"session", "revoke", strings.Repeat("a", 65)},
+		{"pending", "x"},
+		{"approve"},
+		{"approve", "a1", "b2"},
+		{"approve", "a1/../b"},
+		{"deny", ""},
+		{"deny", "-yes"},
+	} {
+		h := newHarness()
+		if got := h.run(args...); got != ExitUsage {
+			t.Fatalf("%q: exit %d, want %d (stderr %q)", args, got, ExitUsage, h.stderr.String())
+		}
+		if !strings.Contains(h.stderr.String(), "usage:\n  gatekeeper serve -config FILE") {
+			t.Fatalf("%q: no usage on stderr: %q", args, h.stderr.String())
+		}
+		if h.stdout.Len() != 0 || len(h.client.calls) != 0 || len(h.served) != 0 {
+			t.Fatalf("%q: did something: stdout %q calls %q served %q", args, h.stdout.String(), h.client.calls, h.served)
+		}
+	}
+}
+
+func TestSocketResolution(t *testing.T) {
+	for _, tc := range []struct {
+		name, flag string
+		env        map[string]string
+		want, err  string
+	}{
+		{"flag wins", "/tmp/f.sock", map[string]string{"GATEKEEPER_SOCKET": sockEnv, "XDG_RUNTIME_DIR": "/run/user/1"}, "/tmp/f.sock", ""},
+		{"env next", "", map[string]string{"GATEKEEPER_SOCKET": sockEnv, "XDG_RUNTIME_DIR": "/run/user/1"}, sockEnv, ""},
+		{"xdg default", "", map[string]string{"XDG_RUNTIME_DIR": "/run/user/1"}, "/run/user/1/gatekeeper/admin.sock", ""},
+		{"cleaned", "/tmp//a/../f.sock", nil, "/tmp/f.sock", ""},
+		{"nothing", "", nil, "", "no admin socket"},
+		{"relative flag", "f.sock", nil, "", "-socket must be an absolute path"},
+		{"relative env", "", map[string]string{"GATEKEEPER_SOCKET": "gk.sock"}, "", "$GATEKEEPER_SOCKET must be an absolute path"},
+		{"relative xdg", "", map[string]string{"XDG_RUNTIME_DIR": "run"}, "", "$XDG_RUNTIME_DIR must be an absolute path"},
+	} {
+		got, err := SocketPath(tc.flag, func(k string) string { return tc.env[k] })
+		if tc.err != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.err) || got != "" {
+				t.Fatalf("%s: SocketPath = %q, %v; want error %q", tc.name, got, err, tc.err)
+			}
+			continue
+		}
+		if err != nil || got != tc.want {
+			t.Fatalf("%s: SocketPath = %q, %v; want %q", tc.name, got, err, tc.want)
+		}
+	}
+	// The command uses it: no XDG_RUNTIME_DIR and nothing else is an error, not a relative socket.
+	h := newHarness()
+	h.env = nil
+	if got := h.run("pending"); got != ExitError || !strings.Contains(h.stderr.String(), "no admin socket") || h.client.socket != "" {
+		t.Fatalf("exit %d, stderr %q, dialed %q", got, h.stderr.String(), h.client.socket)
+	}
+	h = newHarness()
+	if got := h.run("session", "list", "-socket", "/tmp/x.sock"); got != ExitOK || h.client.socket != "/tmp/x.sock" {
+		t.Fatalf("exit %d, dialed %q", got, h.client.socket)
+	}
+}
+
+func TestServe(t *testing.T) {
+	h := newHarness()
+	if got := h.run("serve", "-config", "/etc/gk.yaml"); got != ExitOK || !reflect.DeepEqual(h.served, []string{"/etc/gk.yaml"}) {
+		t.Fatalf("exit %d, served %q", got, h.served)
+	}
+	h = newHarness()
+	h.serveErr = errors.New("listen mcp: address already in use")
+	if got := h.run("serve", "-config", "/etc/gk.yaml"); got != ExitError || !strings.Contains(h.stderr.String(), "gatekeeper: listen mcp: address already in use") {
+		t.Fatalf("exit %d, stderr %q", got, h.stderr.String())
+	}
+}
+
+func TestRegisterPrintsTokenOnlyOnStdout(t *testing.T) {
+	h := newHarness()
+	got := h.run("session", "register", "-label", "my box", "-profile", "strict", "-expires", "24h",
+		"-map", "/workspace=/home/me/proj", "-map", "/wt=/home/me/proj-worktrees/a")
+	if got != ExitOK {
+		t.Fatalf("exit %d, stderr %q", got, h.stderr.String())
+	}
+	want := admin.RegisterRequest{Label: "my box", Profile: "strict", ExpiresIn: "24h", PathMap: []session.PathPair{
+		{Container: "/workspace", Host: "/home/me/proj"}, {Container: "/wt", Host: "/home/me/proj-worktrees/a"},
+	}}
+	if !reflect.DeepEqual(h.client.register, want) {
+		t.Fatalf("request = %+v", h.client.register)
+	}
+	raw := h.stdout.String()
+	if !strings.HasPrefix(raw, "{\n  \"id\": \""+sessID+"\",\n  \"token\": \""+tokenV+"\"\n}\n") {
+		t.Fatalf("stdout not pretty JSON: %q", raw)
+	}
+	var resp admin.RegisterResponse
+	decodeStdout(t, h, &resp)
+	if resp.Token != tokenV || resp.ID != sessID {
+		t.Fatalf("response = %+v", resp)
+	}
+	if strings.Contains(h.stderr.String(), tokenV) {
+		t.Fatalf("token on stderr: %q", h.stderr.String())
+	}
+	if h.client.socket != "/run/user/1000/gatekeeper/admin.sock" {
+		t.Fatalf("socket = %q", h.client.socket)
+	}
+}
+
+func TestListRevokePendingOutput(t *testing.T) {
+	h := newHarness()
+	if got := h.run("session", "list"); got != ExitOK {
+		t.Fatalf("exit %d", got)
+	}
+	var sessions []admin.SessionView
+	decodeStdout(t, h, &sessions)
+	if len(sessions) != 1 || sessions[0].ID != sessID {
+		t.Fatalf("sessions = %+v", sessions)
+	}
+
+	h = newHarness()
+	if got := h.run("session", "revoke", sessID); got != ExitOK || !reflect.DeepEqual(h.client.calls, []string{"revoke " + sessID}) {
+		t.Fatalf("exit %d, calls %q", got, h.client.calls)
+	}
+	var st map[string]string
+	decodeStdout(t, h, &st)
+	if !reflect.DeepEqual(st, map[string]string{"id": sessID, "status": "revoked"}) {
+		t.Fatalf("revoke output = %v", st)
+	}
+
+	h = newHarness()
+	h.client.pending = []admin.PendingView{{ID: apprID, SessionID: sessID, Tool: "git_push",
+		Facts: map[string]string{"branch": "main", "message": strings.Repeat("long fact ", 500)}, ExpiresAt: time.Unix(0, 0).UTC()}}
+	if got := h.run("pending"); got != ExitOK {
+		t.Fatalf("exit %d", got)
+	}
+	var pend []admin.PendingView
+	decodeStdout(t, h, &pend)
+	if !reflect.DeepEqual(pend, h.client.pending) {
+		t.Fatalf("pending output lost data (facts must be printed in full): %+v", pend)
+	}
+}
+
+func TestAdminErrorsExitOne(t *testing.T) {
+	h := newHarness()
+	h.client.err = &admin.Error{Status: 404, Message: "no such session"}
+	if got := h.run("session", "revoke", sessID); got != ExitError {
+		t.Fatalf("exit %d", got)
+	}
+	if h.stderr.String() != "gatekeeper: admin API: no such session (HTTP 404)\n" || h.stdout.Len() != 0 {
+		t.Fatalf("stderr %q stdout %q", h.stderr.String(), h.stdout.String())
+	}
+}
+
+func pendingHarness() *harness {
+	h := newHarness()
+	h.client.pending = []admin.PendingView{
+		{ID: "ffffffffffff", Tool: "pr_merge", Facts: map[string]string{"number": "9"}},
+		{ID: apprID, SessionID: sessID, Tool: "git_push", Facts: map[string]string{
+			"branch": "main", "commit": "1111111111111111111111111111111111111111", "url": "github.com/cwrau/proj",
+		}},
+	}
+	return h
+}
+
+func TestDecidePromptFlow(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		args  []string
+		tty   bool
+		stdin string
+		exit  int
+		calls []string
+		err   string
+	}{
+		{"approve yes on tty", []string{"approve", apprID}, true, "y\n", ExitOK, []string{"pending", "approve " + apprID}, ""},
+		{"approve YES on tty", []string{"approve", apprID}, true, " YES \n", ExitOK, []string{"pending", "approve " + apprID}, ""},
+		{"deny yes on tty", []string{"deny", apprID}, true, "yes\n", ExitOK, []string{"pending", "deny " + apprID}, ""},
+		{"approve declined", []string{"approve", apprID}, true, "n\n", ExitError, []string{"pending"}, "aborted, approval " + apprID + " not approved"},
+		{"approve empty answer", []string{"approve", apprID}, true, "\n", ExitError, []string{"pending"}, "aborted"},
+		{"approve eof", []string{"approve", apprID}, true, "", ExitError, []string{"pending"}, "aborted"},
+		{"approve no tty", []string{"approve", apprID}, false, "y\n", ExitError, []string{"pending"}, "refusing to approve without a terminal"},
+		{"deny no tty", []string{"deny", apprID}, false, "y\n", ExitError, []string{"pending"}, "refusing to deny without a terminal"},
+		{"approve -yes no tty", []string{"approve", "-yes", apprID}, false, "", ExitOK, []string{"pending", "approve " + apprID}, ""},
+		{"approve id -yes", []string{"approve", apprID, "-yes"}, false, "", ExitOK, []string{"pending", "approve " + apprID}, ""},
+		{"unknown id", []string{"approve", "-yes", "abcabcabcabc"}, true, "y\n", ExitError, []string{"pending"}, "no pending approval abcabcabcabc"},
+	} {
+		h := pendingHarness()
+		h.tty, h.stdin = tc.tty, tc.stdin
+		got := h.run(tc.args...)
+		if got != tc.exit || !reflect.DeepEqual(h.client.calls, tc.calls) {
+			t.Fatalf("%s: exit %d calls %q, want %d %q (stderr %q)", tc.name, got, h.client.calls, tc.exit, tc.calls, h.stderr.String())
+		}
+		errOut := h.stderr.String()
+		if tc.err != "" && !strings.Contains(errOut, tc.err) {
+			t.Fatalf("%s: stderr %q lacks %q", tc.name, errOut, tc.err)
+		}
+		if tc.name == "unknown id" {
+			continue
+		}
+		// The full action is shown before any decision, the other entry is not.
+		for _, want := range []string{"Pending approval " + apprID, `"commit": "1111111111111111111111111111111111111111"`, `"url": "github.com/cwrau/proj"`, `"tool": "git_push"`} {
+			if !strings.Contains(errOut, want) {
+				t.Fatalf("%s: stderr %q lacks %q", tc.name, errOut, want)
+			}
+		}
+		if strings.Contains(errOut, "pr_merge") {
+			t.Fatalf("%s: showed another approval: %q", tc.name, errOut)
+		}
+		prompted := strings.Contains(errOut, "? [y/N] ")
+		if wantPrompt := tc.tty && !strings.Contains(strings.Join(tc.args, " "), "-yes"); prompted != wantPrompt {
+			t.Fatalf("%s: prompted=%v, want %v", tc.name, prompted, wantPrompt)
+		}
+		if tc.exit == ExitOK {
+			var st map[string]string
+			decodeStdout(t, h, &st)
+			status := "approved"
+			if tc.args[0] == "deny" {
+				status = "denied"
+			}
+			if !reflect.DeepEqual(st, map[string]string{"id": apprID, "status": status}) {
+				t.Fatalf("%s: stdout %v", tc.name, st)
+			}
+		} else if h.stdout.Len() != 0 {
+			t.Fatalf("%s: stdout %q on failure", tc.name, h.stdout.String())
+		}
+	}
+}
+
+func TestOutputEscapesDisguisingRunes(t *testing.T) {
+	facts := map[string]string{
+		"branch":  "main\u202etxt.exe",
+		"message": "a\u200bb\u3164c\x1b[2Jd\U000E0041e\u2028f",
+		"plain":   "Grüße 中文 ✓",
+	}
+	h := newHarness()
+	h.client.pending = []admin.PendingView{{ID: apprID, Tool: "git_push", Facts: facts}}
+	if got := h.run("pending"); got != ExitOK {
+		t.Fatalf("exit %d", got)
+	}
+	raw := h.stdout.String()
+	for _, r := range []string{"\u202e", "\u200b", "\u3164", "\x1b", "\U000E0041", "\u2028"} {
+		if strings.Contains(raw, r) {
+			t.Fatalf("raw %q in output %q", r, raw)
+		}
+	}
+	for _, esc := range []string{"\\u202e", "\\u200b", "\\u3164", "\\u001b", "\\udb40\\udc41", "\\u2028"} {
+		if !strings.Contains(raw, esc) {
+			t.Fatalf("missing escape %s in %q", esc, raw)
+		}
+	}
+	if !strings.Contains(raw, "Grüße 中文 ✓") {
+		t.Fatalf("printable text was escaped: %q", raw)
+	}
+	var back []admin.PendingView
+	decodeStdout(t, h, &back)
+	if len(back) != 1 || !reflect.DeepEqual(back[0].Facts, facts) {
+		t.Fatalf("escaping changed the data: %+v", back)
+	}
+}
