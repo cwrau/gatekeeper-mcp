@@ -24,10 +24,10 @@ A push sends the commit that the branch pointed to when the request was checked,
 
 An integrator, for example a sandbox manager plugin, must:
 
-1. Register each sandbox session: `gatekeeper session register -label NAME -map /workspace=/home/me/proj [-map ...] [-expires 24h]`. The JSON on stdout holds the session `id` and its `token`. The token is shown exactly once, and the server stores only its SHA-256. Host paths are resolved through symlinks at registration time. They must be existing directories, must not be `/`, and must neither be nor contain the directories that hold the admin socket, the session store or the audit log. A linked worktree needs both the worktree and the main repository mapped, because its common git dir lives in the main repository.
+1. Register each sandbox session: `gatekeeper session register -label NAME -map /workspace=/home/me/proj [-map ...] [-expires 24h]`. The JSON on stdout holds the session `id` and its `token`. The token is shown exactly once, and the server stores only its SHA-256. Host paths are resolved through symlinks at registration time. They must be existing directories, must not be `/`, and must neither be nor contain the directories that hold the admin socket, the session store, the audit log or the config file, nor the host user's `~/.gitconfig`, `~/.ssh` or the `git`, `gh` and `glab-cli` config directories. That check is a guard rail, not a complete list (see step 3). A linked worktree needs both the worktree and the main repository mapped, because its common git dir lives in the main repository.
 2. Inject the token into the sandbox and configure the MCP client to send `Authorization: Bearer <token>` to `listen.mcp`. Every request is authenticated. A request that carries an `Origin` header is refused (403).
-3. Mount every mapped repository live and read-write, so the sandbox's `.git` is the same set of files as the host checkout. Never mount the admin socket's directory, the state directories or any of their ancestors.
-4. Revoke the session when the sandbox goes away: `gatekeeper session revoke ID`. Revocation also cancels the session's pending approvals.
+3. Mount every mapped repository live and read-write, so the sandbox's `.git` is the same set of files as the host checkout. Never expose any of these to the sandbox read-write (and the credentials not at all): the gatekeeper config file and its directory, `~/.gitconfig`, `~/.config/git`, `~/.ssh`, `~/.config/gh`, `~/.config/glab-cli`, any other credential store (gpg, password managers, cloud CLIs), `$HOME` itself, the admin socket's directory and the state directories, or any ancestor of them. A sandbox that can write the host's git, ssh or forge config, or the gatekeeper's policy, gets host code execution or credentials.
+4. Revoke the session when the sandbox goes away: `gatekeeper session revoke ID`. Revocation cancels the session's pending approvals, and a request of the session that is still in flight is refused before it can ask for approval and again before an approved action runs.
 
 A tier 2 call blocks until it is decided or `approval.timeout` (default 10 minutes) passes. Set the MCP client's tool-call timeout above that, for example `MCP_TOOL_TIMEOUT=900000` (milliseconds) for Claude Code.
 
@@ -36,11 +36,11 @@ A tier 2 call blocks until it is decided or `approval.timeout` (default 10 minut
 For a tier 2 action the server runs `notify_command`. The command gets no arguments from the request. The data is passed in the environment: `GATEKEEPER_KIND` (`approval`, `info` or `alert`), `GATEKEEPER_APPROVAL_ID`, `GATEKEEPER_SUMMARY` (sanitized and truncated), `GATEKEEPER_TIER` and `GATEKEEPER_URL` (approvals only). The rest of the server's environment is passed through as well. Approve in either of two ways:
 
 - Approval page: `GATEKEEPER_URL` is `<approval.base_url>/a/<uuid>`. The URL works once and expires with the approval. `GET` shows the complete action, with every invisible, bidi or control character rendered as a visible marker such as `⟦U+202E⟧`. Only `POST` decides. Unknown, used and expired URLs return the same 404.
-- Admin CLI: `gatekeeper pending` lists every pending action in full. `gatekeeper approve ID` and `gatekeeper deny ID` first print the complete pending action to stderr, then ask `Approve? [y/N]` on the terminal. Without a terminal they refuse unless `-yes` is given. All CLI output is pretty-printed JSON. Untrusted invisible and bidi characters appear as `\u` escapes.
+- Admin CLI: `gatekeeper pending` lists every pending action in full. `gatekeeper approve ID` and `gatekeeper deny ID` first print the complete pending action to stderr, then ask `Approve? [y/N]` (or `Deny? [y/N]`). The prompt needs both stdin and stderr to be terminals (checked with the `TCGETS` ioctl on Linux; elsewhere any character device counts); otherwise they refuse unless `-yes` is given. The answer is at most 16 bytes. All CLI output is pretty-printed JSON. Untrusted invisible and bidi characters appear as `\u` escapes.
 
 The admin socket defaults to `-socket`, then `$GATEKEEPER_SOCKET`, then `$XDG_RUNTIME_DIR/gatekeeper/admin.sock`. It is never a relative path.
 
-A tier 1 action sends an `info` notification after it ran. Detected repository tampering sends `alert` notifications, revokes the session and cancels its pending approvals.
+A tier 1 action sends an `info` notification after it ran. Detected repository tampering revokes the session, cancels its pending approvals and sends one `alert` notification (no approval id) naming the revoked session.
 
 ## Deployment
 
@@ -63,7 +63,7 @@ The unit deliberately has no `[Install]` section. Wiring it into boot (a `Wanted
 - `audit_path`, `sessions_path` and `listen.admin_socket` must be absolute and clean. Missing directories are created with mode 0700. An existing audit or socket directory must not be accessible to group or others, and the socket directory must be owned by the server's user. The audit log and session store files are mode 0600.
 - The server sets its own HTTP timeouts. The MCP listener has no write timeout, because a call can wait for approval. Header read timeout is 10 s and idle timeout 60 s. The approval page has 10 s header, 15 s read, 30 s write and 60 s idle timeouts. Nothing logs requests or headers.
 - `SIGHUP` reloads the config file. Rules, remotes, profiles and `repo_config_allow` apply to the next call. Listener addresses, the state paths, `notify_command` and the `approval` settings need a restart; the server logs which of them changed. An invalid file keeps the running config.
-- `SIGINT`/`SIGTERM` shut down: pending approvals are canceled, running actions are canceled, and the admin socket is removed.
+- `SIGINT`/`SIGTERM` shut down: the listeners stop accepting, waiting approvals are canceled, running actions get a 10 s grace period and are then canceled, in-flight handlers and notifiers are awaited (bounded), the audit log is closed last and the admin socket is removed. A shutdown can take up to about 25 s.
 - At startup and then hourly, stale per-call shadow git directories older than one hour are removed.
 
 ## Security notes
@@ -72,7 +72,7 @@ The unit deliberately has no `[Install]` section. Wiring it into boot (a `Wanted
 - Hooks never run on the host. Run pre-commit and similar checks inside the sandbox before calling `git_commit`.
 - The shadow directories live in `<parent of the mapped root>/.gatekeeper-shadow`. That keeps them in the same tree as the repository, so the host's `includeIf "gitdir:..."` identity and signing rules still apply. The directory must be writable by the host user and must not be inside any session's mapped root, or calls for that root are refused. Map the repository directory itself, not its parent.
 - Approval facts are bounded. Titles over 256 characters and texts or facts over 16 KiB are rejected rather than truncated, so the approver always sees everything.
-- Errors returned to the agent carry container paths only. Audit records keep host paths. The audit log (JSON Lines) never contains tokens or approval URLs. Every action is recorded in two phases: a `decision` record before it runs, and if that record cannot be written the action is refused; then a `result` record afterwards.
+- Errors and git output returned to the agent have every host path under a mapped root (or `~`) rewritten to its container path, and every other absolute path replaced by `<host path>`. A path token ends at whitespace, so the part after a space of an unmapped host path that contains spaces can still reach the agent. Audit records keep host paths. The audit log (JSON Lines) never contains tokens or approval URLs. Every action is recorded in two phases: a `decision` record before it runs, and if that record cannot be written the action is refused; then a `result` record afterwards.
 - Tier 2 approvals are capped at 3 pending per session and 20 overall.
 
 ## Residual risks
@@ -91,4 +91,4 @@ The unit deliberately has no `[Install]` section. Wiring it into boot (a `Wanted
 - The MCP listener has no rate limit for failed authentication. Tokens are 256-bit random values. Limit connections with a firewall or connection cap if the listener is exposed beyond the sandbox bridge.
 - After approval, an action runs to completion even if the agent disconnects, bounded by 10 minutes. The result is then only in the audit log. Shutting down during a remote merge can record `failed` for a merge that did land. Killing the process mid-action leaves a `decision` record without a `result`. The audit log is not fsynced.
 - For a tier 2 force push, the remote tip is looked up with the host's credentials (`git ls-remote`, read only) before the human decides.
-- `notify_command` gets the server's full environment. On timeout only its direct child process is killed.
+- `notify_command` gets the server's full environment. On timeout or shutdown only its direct child process is killed; processes it started can outlive the server.
