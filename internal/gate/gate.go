@@ -30,6 +30,8 @@ const (
 
 const (
 	notifyTimeout = 30 * time.Second
+	// DefaultRunTimeout bounds one action once it is cleared to run.
+	DefaultRunTimeout = 10 * time.Minute
 	// maxInfoInFlight bounds concurrent tier 1 notifications (and, separately, alerts); more are
 	// dropped (and logged).
 	maxInfoInFlight = 8
@@ -51,9 +53,9 @@ var (
 )
 
 type Output struct {
-	ExitCode int    `json:"exit_code"`
-	Stdout   string `json:"stdout"`
-	Stderr   string `json:"stderr"`
+	ExitCode int    `json:"exit_code" jsonschema:"process exit code of the action"`
+	Stdout   string `json:"stdout" jsonschema:"standard output of the action"`
+	Stderr   string `json:"stderr" jsonschema:"standard error of the action"`
 }
 
 // Request is one tool action. Desc is what a human approves; for tier 2,
@@ -72,7 +74,12 @@ type Request struct {
 
 // Gate needs Policy, Approval and Audit; Notifier is optional (tier 1 info
 // notifications). Zero caps mean the defaults; negative caps refuse every tier 2
-// request. Close stops pending tier 1 notifications.
+// request. The approval wait and Verify follow the caller's context; once an
+// action is cleared to run it no longer does: it runs on a context detached
+// from the caller's cancellation, bounded by RunTimeout (zero: DefaultRunTimeout)
+// and cancelled by Close, so a client disconnect cannot abort a started action
+// and the audit result reflects what happened. Close also stops pending tier 1
+// notifications.
 type Gate struct {
 	Policy               func() *policy.Config
 	Approval             *approval.Manager
@@ -80,6 +87,7 @@ type Gate struct {
 	Audit                *audit.Log
 	MaxPendingPerSession int
 	MaxPendingGlobal     int
+	RunTimeout           time.Duration
 
 	mu sync.Mutex // held across the pending-cap check and approval.Reserve
 
@@ -348,8 +356,16 @@ func (g *Gate) run(ctx context.Context, r Request, id string, dec policy.Decisio
 	if r.Run == nil {
 		return Output{}, errors.New("request has no action")
 	}
+	g.init()
+	timeout := g.RunTimeout
+	if timeout <= 0 {
+		timeout = DefaultRunTimeout
+	}
+	runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	defer cancel()
+	defer context.AfterFunc(g.ctx, cancel)()
 	start := time.Now()
-	out, err := r.Run(ctx)
+	out, err := r.Run(runCtx)
 	ms := time.Since(start).Milliseconds()
 	if err == nil && out.ExitCode != 0 {
 		err = fmt.Errorf("%w: exit %d: %s", ErrExitCode, out.ExitCode, strings.TrimSpace(out.Stderr))

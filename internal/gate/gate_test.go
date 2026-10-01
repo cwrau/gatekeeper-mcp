@@ -984,3 +984,96 @@ func TestAlertsGetThroughWhileInfoSlotsAreFull(t *testing.T) {
 		t.Fatalf("alert = %+v", a)
 	}
 }
+
+func TestApprovedActionSurvivesCallerCancel(t *testing.T) {
+	e := newEnv(t, policy.Tier2, 5*time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	started, release := make(chan context.Context, 1), make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		_, err := e.g.Do(ctx, req(func(rc context.Context) (Output, error) {
+			started <- rc
+			<-release
+			return Output{Stdout: "done"}, rc.Err()
+		}))
+		done <- err
+	}()
+	n := e.notif.waitFor(t, "approval")
+	if err := e.mgr.DecideID(n.ID, true, "admin-cli"); err != nil {
+		t.Fatal(err)
+	}
+	var rc context.Context
+	select {
+	case rc = <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("action did not start")
+	}
+	cancel() // the client disconnects while the approved action runs
+	time.Sleep(50 * time.Millisecond)
+	if err := rc.Err(); err != nil {
+		t.Fatalf("started action was cancelled with the caller: %v", err)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("Do = %v", err)
+	}
+	if got := decisions(e.records(t)); got != "decision:pending-approval,decision:approved,result:executed" {
+		t.Fatalf("decisions = %s", got)
+	}
+	if v := e.mgr.PendingViews(); len(v) != 0 {
+		t.Fatalf("pending = %+v", v)
+	}
+}
+
+func TestCloseCancelsRunningAction(t *testing.T) {
+	e := newEnv(t, policy.Tier0, time.Second)
+	started := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		_, err := e.g.Do(context.Background(), req(func(rc context.Context) (Output, error) {
+			close(started)
+			<-rc.Done()
+			return Output{}, rc.Err()
+		}))
+		done <- err
+	}()
+	<-started
+	e.g.Close()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Do = %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not cancel the running action")
+	}
+	if got := decisions(e.records(t)); got != "decision:allowed,result:failed" {
+		t.Fatalf("decisions = %s", got)
+	}
+}
+
+func TestRunTimeoutBoundsHungAction(t *testing.T) {
+	e := newEnv(t, policy.Tier0, time.Second)
+	e.g.RunTimeout = 50 * time.Millisecond
+	done := make(chan error, 1)
+	go func() {
+		_, err := e.g.Do(context.Background(), req(func(rc context.Context) (Output, error) {
+			<-rc.Done()
+			return Output{}, rc.Err()
+		}))
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Do = %v, want DeadlineExceeded", err)
+		}
+	case <-time.After(5 * time.Second):
+		e.g.Close() // release the hung action
+		t.Fatal("RunTimeout did not bound the action")
+	}
+	if got := decisions(e.records(t)); got != "decision:allowed,result:failed" {
+		t.Fatalf("decisions = %s", got)
+	}
+}
