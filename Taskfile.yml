@@ -1,0 +1,16 @@
+version: 3
+
+tasks:
+  build:
+    cmds:
+      - go build -o bin/gatekeeper ./cmd/gatekeeper
+  vet:
+    cmds:
+      - go vet ./...
+  test:
+    cmds:
+      - go test ./...
+  ci:
+    cmds:
+      - task: vet
+      - task: test
