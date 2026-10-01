@@ -5,7 +5,9 @@ package audit
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -48,44 +50,52 @@ type Log struct {
 func Open(path string) (*Log, error) {
 	dirPath := filepath.Dir(path)
 
-	// Check if the final directory already exists
-	st, _ := os.Stat(dirPath)
-	finalDirExisted := st != nil
+	// Use Lstat to walk upward and find which ancestors don't exist yet.
+	// This allows us to chmod only the newly created directories, never touching pre-existing ones.
+	// TOCTOU note: A race between this Lstat walk and MkdirAll is accepted; the log directory is operator-owned.
+	var toCreate []string // Directories we will create (bottom-up from dirPath)
+	current := dirPath
+	for {
+		if _, err := os.Lstat(current); err == nil {
+			// This directory exists; stop here (don't traverse further)
+			break
+		} else if errors.Is(err, os.ErrNotExist) {
+			// Doesn't exist; add to list of dirs to create
+			toCreate = append(toCreate, current)
+		} else {
+			// Some other Lstat error (permission, etc.); report it
+			return nil, fmt.Errorf("audit: lstat %q: %w", current, err)
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			// Reached root
+			break
+		}
+		current = parent
+	}
 
 	// Create all parent directories
 	if err := os.MkdirAll(dirPath, 0o700); err != nil {
 		return nil, err
 	}
 
-	// If final directory existed, verify it's not group/world accessible
-	if finalDirExisted {
+	// If the final directory existed, validate its permissions
+	if len(toCreate) == 0 || toCreate[len(toCreate)-1] != dirPath {
+		// Final directory was pre-existing; check it's not group/world accessible
 		st, err := os.Stat(dirPath)
 		if err != nil {
 			return nil, err
 		}
-		if st.Mode().Perm() != 0o700 {
-			return nil, fmt.Errorf("audit log directory %q is group/world accessible: %v", dirPath, st.Mode().Perm())
+		if st.Mode().Perm()&0o077 != 0 {
+			return nil, fmt.Errorf("audit log directory %q is accessible by group or others", dirPath)
 		}
 	} else {
-		// We created the final directory via MkdirAll.
-		// Chmod it to 0o700 (umask-independent).
-		// Also chmod parent directories we created to ensure they're 0o700.
-		current := dirPath
-		for {
-			if err := os.Chmod(current, 0o700); err != nil {
-				return nil, fmt.Errorf("chmod audit directory %q: %w", current, err)
+		// We created the final directory. Chmod only the newly created directories to 0o700.
+		// Walk through toCreate (which are in bottom-up order, so we reverse to go top-down)
+		for i := len(toCreate) - 1; i >= 0; i-- {
+			if err := os.Chmod(toCreate[i], 0o700); err != nil {
+				return nil, fmt.Errorf("chmod audit directory %q: %w", toCreate[i], err)
 			}
-			parent := filepath.Dir(current)
-			if parent == current {
-				// Reached root
-				break
-			}
-			// Try to chmod parent; if it fails, stop
-			if err := os.Chmod(parent, 0o700); err != nil {
-				// Parent might not be accessible; stop here
-				break
-			}
-			current = parent
 		}
 	}
 
@@ -105,11 +115,6 @@ func Open(path string) (*Log, error) {
 }
 
 func (l *Log) Write(r Record) error {
-	// Check if poisoned
-	if l.poisErr != nil {
-		return l.poisErr
-	}
-
 	// Normalize time to UTC
 	if r.Time.IsZero() {
 		r.Time = time.Now().UTC()
@@ -126,7 +131,7 @@ func (l *Log) Write(r Record) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	// Check again after lock (in case another goroutine poisoned it)
+	// Check if poisoned (after lock acquisition to avoid race)
 	if l.poisErr != nil {
 		return l.poisErr
 	}
@@ -143,6 +148,7 @@ func (l *Log) Write(r Record) error {
 	n, err := l.w.Write(line)
 	if err != nil || n != len(line) {
 		// Write failed or partial. Try to truncate back to pre-write state.
+		// (Single-writer assumption: only one Write holds the lock at a time.)
 		truncErr := l.w.Truncate(sizeBefore)
 		if truncErr != nil {
 			// Truncate failed; poison the log
@@ -150,6 +156,10 @@ func (l *Log) Write(r Record) error {
 			return l.poisErr
 		}
 		// Truncate succeeded, return the original write error
+		if err == nil && n != len(line) {
+			// Short write with no error; wrap as io.ErrShortWrite
+			return fmt.Errorf("audit: write failed: %w", io.ErrShortWrite)
+		}
 		return fmt.Errorf("audit: write failed: %w", err)
 	}
 

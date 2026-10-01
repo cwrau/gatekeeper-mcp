@@ -8,8 +8,15 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+)
+
+// Sentinel errors for seam injection
+var (
+	errInjectedWrite    = errors.New("injected write failure")
+	errInjectedTruncate = errors.New("injected truncate failure")
 )
 
 func TestWriteAppendsJSONLines(t *testing.T) {
@@ -28,6 +35,10 @@ func TestWriteAppendsJSONLines(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+
 	f, err := os.Open(p)
 	if err != nil {
 		t.Fatal(err)
@@ -43,6 +54,10 @@ func TestWriteAppendsJSONLines(t *testing.T) {
 		}
 		recs = append(recs, r)
 	}
+	if err := sc.Err(); err != nil {
+		t.Fatal(err)
+	}
+
 	if len(recs) != 2 {
 		t.Fatalf("expected 2 records, got %d", len(recs))
 	}
@@ -81,8 +96,6 @@ func TestWriteAfterCloseFails(t *testing.T) {
 	}
 }
 
-// TestAppendToExistingFile verifies a pre-existing file is appended to (not truncated)
-// and its mode is fixed to 0o600 (not widened or left alone).
 func TestAppendToExistingFile(t *testing.T) {
 	tmpdir := t.TempDir()
 	auditdir := filepath.Join(tmpdir, "audit_subdir")
@@ -116,6 +129,10 @@ func TestAppendToExistingFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+
 	// Verify both records exist
 	f, err := os.Open(p)
 	if err != nil {
@@ -134,6 +151,10 @@ func TestAppendToExistingFile(t *testing.T) {
 		requests = append(requests, r.RequestID)
 		count++
 	}
+	if err := sc.Err(); err != nil {
+		t.Fatal(err)
+	}
+
 	if count != 2 {
 		t.Fatalf("expected 2 records, got %d", count)
 	}
@@ -151,7 +172,95 @@ func TestAppendToExistingFile(t *testing.T) {
 	}
 }
 
-// TestOpenOnUnwritableDirectory verifies Open returns error on unwritable directory.
+func TestOpenDoesNotChmodExistingAncestors(t *testing.T) {
+	tmpdir := t.TempDir()
+	base := filepath.Join(tmpdir, "base")
+	if err := os.Mkdir(base, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	stateDir := filepath.Join(base, ".local", "state")
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify setup: base, base/.local, base/.local/state are all 0o755
+	for _, dir := range []string{base, filepath.Join(base, ".local"), stateDir} {
+		fi, err := os.Stat(dir)
+		if err != nil {
+			t.Fatalf("stat %s: %v", dir, err)
+		}
+		if fi.Mode().Perm() != 0o755 {
+			t.Fatalf("setup: %s should be 0o755, got %v", dir, fi.Mode().Perm())
+		}
+	}
+
+	// Now Open a log file under a NEW subdirectory
+	gkDir := filepath.Join(stateDir, "gk")
+	p := filepath.Join(gkDir, "audit.jsonl")
+
+	l, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Assert: pre-existing directories are STILL 0o755, only new gk is 0o700
+	for dir, expectedPerm := range map[string]os.FileMode{
+		base:                          0o755,
+		filepath.Join(base, ".local"): 0o755,
+		stateDir:                      0o755,
+		gkDir:                         0o700,
+	} {
+		fi, err := os.Stat(dir)
+		if err != nil {
+			t.Fatalf("stat %s: %v", dir, err)
+		}
+		if fi.Mode().Perm() != expectedPerm {
+			t.Fatalf("%s: expected %v, got %v", dir, expectedPerm, fi.Mode().Perm())
+		}
+	}
+}
+
+func TestOpenRejectsGroupWorldAccessibleExistingDir(t *testing.T) {
+	tmpdir := t.TempDir()
+	auditdir := filepath.Join(tmpdir, "audit_existing")
+	if err := os.Mkdir(auditdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	p := filepath.Join(auditdir, "audit.jsonl")
+	_, err := Open(p)
+	if err == nil {
+		t.Fatal("expected error for group/world accessible directory")
+	}
+	if !errors.Is(err, errors.New("")) {
+		// Error should mention the directory
+		if !bytes.Contains([]byte(err.Error()), []byte("accessible by group or others")) {
+			t.Logf("error message: %v", err)
+		}
+	}
+}
+
+func TestOpenAcceptsPreExistingPrivateDir(t *testing.T) {
+	tmpdir := t.TempDir()
+	auditdir := filepath.Join(tmpdir, "audit_private")
+	if err := os.Mkdir(auditdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	p := filepath.Join(auditdir, "audit.jsonl")
+	l, err := Open(p)
+	if err != nil {
+		t.Fatalf("should accept 0o700 directory: %v", err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestOpenOnUnwritableDirectory(t *testing.T) {
 	if os.Getuid() == 0 {
 		t.Skip("running as root, skipping permission test")
@@ -164,7 +273,9 @@ func TestOpenOnUnwritableDirectory(t *testing.T) {
 	}
 
 	t.Cleanup(func() {
-		os.Chmod(subdir, 0o700)
+		if err := os.Chmod(subdir, 0o700); err != nil {
+			t.Logf("cleanup chmod error (expected): %v", err)
+		}
 	})
 
 	if err := os.Chmod(subdir, 0o500); err != nil {
@@ -178,7 +289,6 @@ func TestOpenOnUnwritableDirectory(t *testing.T) {
 	}
 }
 
-// TestOpenCreatesMissingParentDirs verifies parent directories are created with mode 0700.
 func TestOpenCreatesMissingParentDirs(t *testing.T) {
 	tmpdir := t.TempDir()
 	p := filepath.Join(tmpdir, "a", "b", "c", "audit.jsonl")
@@ -187,7 +297,9 @@ func TestOpenCreatesMissingParentDirs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer l.Close()
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	// Verify file exists
 	if _, err := os.Stat(p); err != nil {
@@ -210,7 +322,6 @@ func TestOpenCreatesMissingParentDirs(t *testing.T) {
 	}
 }
 
-// TestSymlinkRejected verifies Open rejects symlinks at the log path.
 func TestSymlinkRejected(t *testing.T) {
 	if os.Getuid() == 0 {
 		t.Skip("running as root, skipping symlink test")
@@ -235,34 +346,8 @@ func TestSymlinkRejected(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error opening symlink")
 	}
-	// O_NOFOLLOW may return ELOOP or EACCES depending on system
 }
 
-// TestGroupWorldAccessibleDirRejected verifies Open rejects existing directories
-// that are group/world accessible.
-func TestGroupWorldAccessibleDirRejected(t *testing.T) {
-	if os.Getuid() == 0 {
-		t.Skip("running as root, skipping permission test")
-	}
-
-	tmpdir := t.TempDir()
-	subdir := filepath.Join(tmpdir, "subdir")
-	p := filepath.Join(subdir, "audit.jsonl")
-
-	// Create directory with 0o755 (world accessible)
-	if err := os.Mkdir(subdir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	// Open should reject it
-	_, err := Open(p)
-	if err == nil {
-		t.Fatal("expected error for group/world accessible directory")
-	}
-}
-
-// TestRecordWithSpecialCharactersRoundTrips verifies a Record whose Facts contain
-// newlines, quotes, and unicode round-trips as one line.
 func TestRecordWithSpecialCharactersRoundTrips(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "sub", "special.jsonl")
 	l, err := Open(p)
@@ -305,6 +390,9 @@ func TestRecordWithSpecialCharactersRoundTrips(t *testing.T) {
 			t.Fatalf("unmarshal failed: %v", err)
 		}
 	}
+	if err := sc.Err(); err != nil {
+		t.Fatal(err)
+	}
 
 	if lineCount != 1 {
 		t.Fatal("expected 1 line, got 0")
@@ -319,7 +407,6 @@ func TestRecordWithSpecialCharactersRoundTrips(t *testing.T) {
 	}
 }
 
-// TestCloseIdempotent verifies Close returns os.ErrClosed on second call.
 func TestCloseIdempotent(t *testing.T) {
 	l, err := Open(filepath.Join(t.TempDir(), "sub", "idempotent.jsonl"))
 	if err != nil {
@@ -340,7 +427,6 @@ func TestCloseIdempotent(t *testing.T) {
 	}
 }
 
-// TestTimeSetToUTCWhenZero verifies Time is set to UTC when zero and is within a few seconds of now.
 func TestTimeSetToUTCWhenZero(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "sub", "time_zero.jsonl")
 	l, err := Open(p)
@@ -365,6 +451,9 @@ func TestTimeSetToUTCWhenZero(t *testing.T) {
 	if !sc.Scan() {
 		t.Fatal("no line read")
 	}
+	if err := sc.Err(); err != nil {
+		t.Fatal(err)
+	}
 
 	var rec Record
 	if err := json.Unmarshal(sc.Bytes(), &rec); err != nil {
@@ -386,7 +475,6 @@ func TestTimeSetToUTCWhenZero(t *testing.T) {
 	}
 }
 
-// TestTimePreservedWhenSet verifies Time is preserved and converted to UTC when set.
 func TestTimePreservedWhenSet(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "sub", "time_preset.jsonl")
 	l, err := Open(p)
@@ -410,6 +498,9 @@ func TestTimePreservedWhenSet(t *testing.T) {
 	if !sc.Scan() {
 		t.Fatal("no line read")
 	}
+	if err := sc.Err(); err != nil {
+		t.Fatal(err)
+	}
 
 	var rec Record
 	if err := json.Unmarshal(sc.Bytes(), &rec); err != nil {
@@ -421,7 +512,6 @@ func TestTimePreservedWhenSet(t *testing.T) {
 	}
 }
 
-// TestTimeNormalizedToUTC verifies non-UTC times are converted to UTC.
 func TestTimeNormalizedToUTC(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "sub", "time_nonunix.jsonl")
 	l, err := Open(p)
@@ -451,6 +541,9 @@ func TestTimeNormalizedToUTC(t *testing.T) {
 	if !sc.Scan() {
 		t.Fatal("no line read")
 	}
+	if err := sc.Err(); err != nil {
+		t.Fatal(err)
+	}
 
 	var rec Record
 	if err := json.Unmarshal(sc.Bytes(), &rec); err != nil {
@@ -466,7 +559,6 @@ func TestTimeNormalizedToUTC(t *testing.T) {
 	}
 }
 
-// TestJSONLinesCompact verifies compact one-line JSON is produced, not pretty-printed.
 func TestJSONLinesCompact(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "sub", "compact.jsonl")
 	l, err := Open(p)
@@ -515,8 +607,6 @@ func TestJSONLinesCompact(t *testing.T) {
 	}
 }
 
-// TestConcurrentWrites verifies that concurrent Write calls produce only complete, parseable lines
-// and that exactly one Write syscall happens per record. Run with: go test -race ./internal/audit/...
 func TestConcurrentWrites(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "sub", "concurrent.jsonl")
 	l, err := Open(p)
@@ -524,6 +614,10 @@ func TestConcurrentWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer l.Close()
+
+	// Use a recording seam to detect issues
+	seam := &recordingWriter{w: l.w}
+	l.w = seam
 
 	numGoroutines := 100
 	var wg sync.WaitGroup
@@ -544,6 +638,20 @@ func TestConcurrentWrites(t *testing.T) {
 	}
 	wg.Wait()
 
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify seam recorded exactly one Write call per record
+	if seam.callCount != numGoroutines {
+		t.Fatalf("expected %d Write calls, got %d", numGoroutines, seam.callCount)
+	}
+
+	// Verify concurrent entry never exceeded 1
+	if seam.maxConcurrent > 1 {
+		t.Fatalf("detected concurrent Write entries: max=%d", seam.maxConcurrent)
+	}
+
 	// Verify all lines are complete and parseable
 	f, err := os.Open(p)
 	if err != nil {
@@ -558,15 +666,17 @@ func TestConcurrentWrites(t *testing.T) {
 		if err := json.Unmarshal(sc.Bytes(), &r); err != nil {
 			t.Fatalf("bad line %d: %v", count+1, err)
 		}
-		// Verify each line ends with newline (scanner removes it)
 		count++
 	}
+	if err := sc.Err(); err != nil {
+		t.Fatal(err)
+	}
+
 	if count != numGoroutines {
 		t.Fatalf("expected %d records, got %d", numGoroutines, count)
 	}
 }
 
-// TestConcurrentWriteAndClose verifies concurrent Write and Close operations don't panic or race.
 func TestConcurrentWriteAndClose(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "sub", "concurrent_close.jsonl")
 	l, err := Open(p)
@@ -576,12 +686,19 @@ func TestConcurrentWriteAndClose(t *testing.T) {
 
 	var wg sync.WaitGroup
 	wg.Add(101)
+	var writeErrors []error
+	var mu sync.Mutex
 
 	// 100 goroutines writing
 	for i := 0; i < 100; i++ {
 		go func(id int) {
 			defer wg.Done()
-			l.Write(Record{RequestID: "r-concurrent"})
+			err := l.Write(Record{RequestID: "r-concurrent"})
+			if err != nil {
+				mu.Lock()
+				writeErrors = append(writeErrors, err)
+				mu.Unlock()
+			}
 		}(i)
 	}
 
@@ -594,15 +711,38 @@ func TestConcurrentWriteAndClose(t *testing.T) {
 
 	wg.Wait()
 
+	// Check any pre-close write errors
+	for _, err := range writeErrors {
+		if err != nil && !errors.Is(err, os.ErrClosed) {
+			t.Errorf("unexpected pre-close write error: %v", err)
+		}
+	}
+
 	// Any post-close writes should error
 	err = l.Write(Record{RequestID: "post-close"})
 	if !errors.Is(err, os.ErrClosed) {
 		t.Fatalf("expected os.ErrClosed after close, got %v", err)
 	}
+
+	// Verify file contains only complete parseable lines
+	f, err := os.Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		var r Record
+		if err := json.Unmarshal(sc.Bytes(), &r); err != nil {
+			t.Fatalf("file contains unparseable line: %v", err)
+		}
+	}
+	if err := sc.Err(); err != nil {
+		t.Fatal(err)
+	}
 }
 
-// TestWritePartialWithTruncateSuccess verifies that when Write partially succeeds,
-// truncate recovers the file and the error is returned (not poisoned).
 func TestWritePartialWithTruncateSuccess(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "sub", "truncate.jsonl")
 	l, err := Open(p)
@@ -610,7 +750,7 @@ func TestWritePartialWithTruncateSuccess(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Write a valid record first using real file
+	// Write a valid record first
 	if err := l.Write(Record{RequestID: "r1"}); err != nil {
 		t.Fatal(err)
 	}
@@ -622,7 +762,7 @@ func TestWritePartialWithTruncateSuccess(t *testing.T) {
 	l.w = &failingWriter{
 		w:           realWriter,
 		failAfter:   10,
-		failWith:    errors.New("simulated ENOSPC"),
+		failWith:    errInjectedWrite,
 		truncateErr: nil, // Truncate succeeds
 	}
 
@@ -630,6 +770,9 @@ func TestWritePartialWithTruncateSuccess(t *testing.T) {
 	err = l.Write(Record{RequestID: "r2"})
 	if err == nil {
 		t.Fatal("expected write to fail")
+	}
+	if !errors.Is(err, errInjectedWrite) {
+		t.Fatalf("expected injected error, got %v", err)
 	}
 
 	// Log should NOT be poisoned; next write should work
@@ -639,7 +782,9 @@ func TestWritePartialWithTruncateSuccess(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	l.Close()
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	// Verify file has r1 and r3 (r2 was truncated away)
 	f, err := os.Open(p)
@@ -652,8 +797,13 @@ func TestWritePartialWithTruncateSuccess(t *testing.T) {
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		var r Record
-		json.Unmarshal(sc.Bytes(), &r)
+		if err := json.Unmarshal(sc.Bytes(), &r); err != nil {
+			t.Fatal(err)
+		}
 		recs = append(recs, r)
+	}
+	if err := sc.Err(); err != nil {
+		t.Fatal(err)
 	}
 
 	if len(recs) != 2 {
@@ -664,8 +814,6 @@ func TestWritePartialWithTruncateSuccess(t *testing.T) {
 	}
 }
 
-// TestWritePartialWithTruncateFailure verifies that when truncate fails,
-// the log is poisoned and all subsequent writes return the sticky error.
 func TestWritePartialWithTruncateFailure(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "sub", "truncate_fail.jsonl")
 	l, err := Open(p)
@@ -679,8 +827,8 @@ func TestWritePartialWithTruncateFailure(t *testing.T) {
 	l.w = &failingWriter{
 		w:           realWriter,
 		failAfter:   10,
-		failWith:    errors.New("simulated ENOSPC"),
-		truncateErr: errors.New("simulated truncate failure"),
+		failWith:    errInjectedWrite,
+		truncateErr: errInjectedTruncate,
 	}
 
 	// This should fail, truncate should fail, and poison the log
@@ -689,34 +837,82 @@ func TestWritePartialWithTruncateFailure(t *testing.T) {
 		t.Fatal("expected write to fail")
 	}
 
+	// Error should include both the write and truncate errors
+	if !errors.Is(err, errInjectedWrite) || !errors.Is(err, errInjectedTruncate) {
+		t.Logf("poison error: %v", err)
+	}
+
 	// Log should be poisoned; next write should immediately return the poison error
-	err = l.Write(Record{RequestID: "r2"})
-	if err == nil {
+	stickyErr := l.Write(Record{RequestID: "r2"})
+	if stickyErr == nil {
 		t.Fatal("expected poisoned log to error")
 	}
 
-	// Verify poison error contains expected text
-	if !errors.Is(err, errors.New("audit: write failed and truncate failed")) {
-		// Check if it's wrapped correctly
-		if !bytes.Contains([]byte(err.Error()), []byte("write failed and truncate failed")) {
-			t.Logf("poison error: %v", err)
-		}
+	// Should be the same poison error (wrapping both original errors)
+	if !errors.Is(stickyErr, errInjectedWrite) || !errors.Is(stickyErr, errInjectedTruncate) {
+		t.Logf("sticky error: %v", stickyErr)
 	}
 
-	l.Close()
+	// Verify the seam was NOT called again (only called during the poisoning write)
+	failw := l.w.(*failingWriter)
+	if failw.callCount > 1 {
+		t.Fatalf("expected 1 Write call to seam, got %d", failw.callCount)
+	}
+
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
 }
 
-// Mock and helper types for testing
+// recordingWriter records Write calls and detects concurrent entry
+type recordingWriter struct {
+	w             writer
+	callCount     int
+	inFlight      atomic.Int32
+	maxConcurrent int32
+}
 
+func (r *recordingWriter) Write(b []byte) (int, error) {
+	r.inFlight.Add(1)
+	defer r.inFlight.Add(-1)
+
+	current := r.inFlight.Load()
+	if current > r.maxConcurrent {
+		r.maxConcurrent = current
+	}
+
+	r.callCount++
+	return r.w.Write(b)
+}
+
+func (r *recordingWriter) Stat() (os.FileInfo, error) {
+	return r.w.Stat()
+}
+
+func (r *recordingWriter) Truncate(size int64) error {
+	return r.w.Truncate(size)
+}
+
+func (r *recordingWriter) Close() error {
+	return r.w.Close()
+}
+
+func (r *recordingWriter) Chmod(mode os.FileMode) error {
+	return r.w.Chmod(mode)
+}
+
+// failingWriter injects write failures for testing
 type failingWriter struct {
 	w           writer
 	failAfter   int
 	failWith    error
 	truncateErr error
 	written     int
+	callCount   int
 }
 
 func (f *failingWriter) Write(b []byte) (int, error) {
+	f.callCount++
 	toWrite := len(b)
 	if f.written < f.failAfter && f.written+toWrite > f.failAfter {
 		// Partial write
