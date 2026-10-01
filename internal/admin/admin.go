@@ -8,7 +8,9 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -63,6 +65,9 @@ type PendingView struct {
 type API struct {
 	Sessions  *session.Store
 	Approvals *approval.Manager
+	// ForbiddenRoots are directories (the socket directory, the session store directory, ...) that
+	// no registered host path may equal or contain.
+	ForbiddenRoots []string
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -82,6 +87,12 @@ func fail(w http.ResponseWriter, code int, msg string) {
 
 func hasControl(s string) bool {
 	return strings.IndexFunc(s, unicode.IsControl) >= 0
+}
+
+// unprintable reports any rune other than a plain space that is not printable, which covers
+// control, format (zero-width, bidi), line and paragraph separator and exotic space runes.
+func unprintable(s string) bool {
+	return strings.IndexFunc(s, func(r rune) bool { return r != ' ' && !unicode.IsPrint(r) }) >= 0
 }
 
 func validProfile(p string) bool {
@@ -109,55 +120,82 @@ func validatePath(field, p string) string {
 	return ""
 }
 
-// validateRegister returns the parsed expiry or a fixed, input-free message.
-func validateRegister(req RegisterRequest) (time.Duration, string) {
+// validateRegister returns the parsed expiry and the path map with symlink-resolved host paths,
+// or a fixed, input-free message.
+func (a *API) validateRegister(req RegisterRequest) (time.Duration, []session.PathPair, string) {
 	switch {
 	case req.Label == "":
-		return 0, "label is required"
+		return 0, nil, "label is required"
 	case utf8.RuneCountInString(req.Label) > maxLabelChars:
-		return 0, "label is too long"
-	case !utf8.ValidString(req.Label) || hasControl(req.Label):
-		return 0, "label contains invalid characters"
+		return 0, nil, "label is too long"
+	case !utf8.ValidString(req.Label) || unprintable(req.Label):
+		return 0, nil, "label contains invalid characters"
 	case len(req.Profile) > maxProfile:
-		return 0, "profile is too long"
+		return 0, nil, "profile is too long"
 	case !validProfile(req.Profile):
-		return 0, "profile may only contain letters, digits, '.', '_' and '-'"
+		return 0, nil, "profile may only contain letters, digits, '.', '_' and '-'"
 	case len(req.PathMap) == 0:
-		return 0, "path_map must not be empty"
+		return 0, nil, "path_map must not be empty"
 	case len(req.PathMap) > maxPathEntries:
-		return 0, "path_map has too many entries"
+		return 0, nil, "path_map has too many entries"
 	}
 	seen := map[string]bool{}
+	resolved := make([]session.PathPair, 0, len(req.PathMap))
 	for i, p := range req.PathMap {
 		field := "path_map[" + strconv.Itoa(i) + "]"
 		if msg := validatePath(field+".container", p.Container); msg != "" {
-			return 0, msg
+			return 0, nil, msg
 		}
 		if msg := validatePath(field+".host", p.Host); msg != "" {
-			return 0, msg
+			return 0, nil, msg
 		}
 		if seen[p.Container] {
-			return 0, field + ".container is a duplicate"
+			return 0, nil, field + ".container is a duplicate"
 		}
 		seen[p.Container] = true
-		if fi, err := os.Stat(p.Host); err != nil || !fi.IsDir() {
-			return 0, field + ".host is not an existing directory"
+		host, err := filepath.EvalSymlinks(p.Host)
+		if err != nil {
+			return 0, nil, field + ".host is not an existing directory"
 		}
+		if fi, err := os.Stat(host); err != nil || !fi.IsDir() {
+			return 0, nil, field + ".host is not an existing directory"
+		}
+		if a.hostForbidden(host) {
+			return 0, nil, field + ".host must not be the filesystem root or contain gatekeeper state"
+		}
+		resolved = append(resolved, session.PathPair{Container: p.Container, Host: host})
 	}
 	var d time.Duration
 	if req.ExpiresIn != "" {
 		var err error
 		if d, err = time.ParseDuration(req.ExpiresIn); err != nil {
-			return 0, "expires_in is not a valid duration"
+			return 0, nil, "expires_in is not a valid duration"
 		}
 		if d <= 0 {
-			return 0, "expires_in must be greater than zero"
+			return 0, nil, "expires_in must be greater than zero"
 		}
 		if d > maxExpiresIn {
-			return 0, "expires_in must not exceed 720h"
+			return 0, nil, "expires_in must not exceed 720h"
 		}
 	}
-	return d, ""
+	return d, resolved, ""
+}
+
+// hostForbidden is true for the filesystem root and for any directory that equals or contains a forbidden root.
+func (a *API) hostForbidden(host string) bool {
+	if host == "/" {
+		return true
+	}
+	for _, root := range a.ForbiddenRoots {
+		root = filepath.Clean(root)
+		if r, err := filepath.EvalSymlinks(root); err == nil {
+			root = r
+		}
+		if root == host || strings.HasPrefix(root, host+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 func isJSON(r *http.Request) bool {
@@ -189,13 +227,13 @@ func (a *API) register(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	d, msg := validateRegister(req)
+	d, pathMap, msg := a.validateRegister(req)
 	if msg != "" {
 		fail(w, http.StatusBadRequest, msg)
 		return
 	}
 	// validateRegister is a superset of the store's checks, so an error here is a persistence failure.
-	sess, token, err := a.Sessions.Register(req.Label, req.Profile, req.PathMap, d)
+	sess, token, err := a.Sessions.Register(req.Label, req.Profile, pathMap, d)
 	if err != nil {
 		fail(w, http.StatusInternalServerError, "internal error")
 		return
@@ -279,10 +317,25 @@ func (a *API) Handler() http.Handler {
 	return harden(mux)
 }
 
+// uncleanPath is true for anything but a canonical path: empty, trailing slash, "." or ".." or empty
+// segments, backslashes and encoded slashes or backslashes.
+func uncleanPath(u *url.URL) bool {
+	esc := strings.ToLower(u.EscapedPath())
+	if strings.Contains(esc, "%2f") || strings.Contains(esc, "%5c") || strings.Contains(u.Path, "\\") {
+		return true
+	}
+	return u.Path != path.Clean(u.Path)
+}
+
 // harden bounds request bodies, disables caching and turns handler panics into a generic 500.
 func harden(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
+		// ServeMux would answer unclean paths with a text/html redirect that echoes the path.
+		if uncleanPath(r.URL) {
+			fail(w, http.StatusNotFound, "not found")
+			return
+		}
 		r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 		defer func() {
 			if rec := recover(); rec != nil {

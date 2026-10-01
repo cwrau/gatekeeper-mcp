@@ -28,7 +28,7 @@ func TestListenPermsAndLiveSocket(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	t.Cleanup(func() { ln.Close() })
 	if m := mustMode(t, sock); m.Perm() != 0o600 || m&os.ModeSocket == 0 {
 		t.Fatalf("socket mode = %v", m)
 	}
@@ -56,7 +56,7 @@ func TestListenPermsIndependentOfUmask(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	t.Cleanup(func() { ln.Close() })
 	if m := mustMode(t, sock); m.Perm() != 0o600 {
 		t.Fatalf("socket mode = %v under umask 0", m)
 	}
@@ -193,7 +193,7 @@ func TestListenReplacesStaleSocket(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stale socket not replaced: %v", err)
 	}
-	defer ln.Close()
+	t.Cleanup(func() { ln.Close() })
 	if m := mustMode(t, sock); m.Perm() != 0o600 {
 		t.Fatalf("mode = %v", m)
 	}
@@ -214,8 +214,8 @@ func TestListenRejectsEmptyPath(t *testing.T) {
 
 func TestCheckPeer(t *testing.T) {
 	c1, c2 := net.Pipe()
-	defer c1.Close()
-	defer c2.Close()
+	t.Cleanup(func() { c1.Close() })
+	t.Cleanup(func() { c2.Close() })
 	other := func(net.Conn) (uint32, error) { return 4242, nil }
 	same := func(net.Conn) (uint32, error) { return 1000, nil }
 	broken := func(net.Conn) (uint32, error) { return 1000, errors.New("no creds") }
@@ -239,7 +239,7 @@ func TestPeerListenerClosesForeignConnectionsBeforeAccept(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer inner.Close()
+	t.Cleanup(func() { inner.Close() })
 	var calls atomic.Int32
 	get := func(net.Conn) (uint32, error) {
 		if calls.Add(1) == 1 {
@@ -264,7 +264,7 @@ func TestPeerListenerClosesForeignConnectionsBeforeAccept(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer foreign.Close()
+	t.Cleanup(func() { foreign.Close() })
 	if err := foreign.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
@@ -289,7 +289,7 @@ func TestPeerListenerClosesForeignConnectionsBeforeAccept(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ours.Close()
+	t.Cleanup(func() { ours.Close() })
 	select {
 	case r := <-got:
 		if r.err != nil {
@@ -308,7 +308,7 @@ func TestRealConnectionPassesPeerCheck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	t.Cleanup(func() { ln.Close() })
 	type result struct {
 		c   net.Conn
 		err error
@@ -322,7 +322,7 @@ func TestRealConnectionPassesPeerCheck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer client.Close()
+	t.Cleanup(func() { client.Close() })
 	var r result
 	select {
 	case r = <-got:
@@ -332,7 +332,7 @@ func TestRealConnectionPassesPeerCheck(t *testing.T) {
 	if r.err != nil {
 		t.Fatal(r.err)
 	}
-	defer r.c.Close()
+	t.Cleanup(func() { r.c.Close() })
 	for name, c := range map[string]net.Conn{"server side": r.c, "client side": client} {
 		uid, err := peerUID(c)
 		if err != nil || uid != uint32(os.Getuid()) {

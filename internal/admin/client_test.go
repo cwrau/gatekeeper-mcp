@@ -7,9 +7,11 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cwrau/gatekeeper-mcp/internal/approval"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
@@ -171,16 +173,21 @@ func TestClientDefaultTimeout(t *testing.T) {
 
 func TestDecideRacingATimeoutAppliesExactlyOnce(t *testing.T) {
 	store, _ := openStore(t)
-	mgr := approval.NewManager(5*time.Second, "https://g", nil)
+	mgr := approval.NewManager(time.Minute, "https://g", nil)
 	inner := (&API{Sessions: store, Approvals: mgr}).Handler()
+	// The approve handler blocks until released, so the client timeout always fires first.
+	release := make(chan struct{})
+	var once sync.Once
+	releaseNow := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(releaseNow)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/approve") {
-			time.Sleep(300 * time.Millisecond)
+			<-release
 		}
 		inner.ServeHTTP(w, r)
 	}))
 	defer srv.Close()
-	c := &Client{Base: srv.URL, HTTP: srv.Client(), Timeout: 50 * time.Millisecond}
+	c := &Client{Base: srv.URL, HTTP: srv.Client(), Timeout: 100 * time.Millisecond}
 
 	h := mgr.Create("s1", 2, approval.Desc{Tool: "git_push"})
 	res := make(chan approval.Result, 1)
@@ -190,15 +197,16 @@ func TestDecideRacingATimeoutAppliesExactlyOnce(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Decide err = %v, want deadline exceeded", err)
 	}
+	releaseNow()
 	select {
 	case r := <-res:
 		if r.Outcome != approval.Approved || r.Channel != "admin-cli" {
 			t.Fatalf("%+v", r)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("the in-flight decision was lost")
 	}
-	c.Timeout = 5 * time.Second
+	c.Timeout = 10 * time.Second
 	var apiErr *Error
 	if err := c.Decide(h.ID, true); !errors.As(err, &apiErr) || apiErr.Status != 404 {
 		t.Fatalf("retry after timeout err = %v, want 404 (already decided)", err)
@@ -222,5 +230,107 @@ func TestRegisterSendsJSONContentType(t *testing.T) {
 	}
 	if got := ctype.Load(); got != "application/json" {
 		t.Fatalf("Content-Type = %v", got)
+	}
+}
+
+func TestClientNeverFollowsRedirects(t *testing.T) {
+	var targetHits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { targetHits.Add(1) }))
+	defer target.Close()
+	for _, code := range []int{301, 302, 303, 307, 308} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL+"/sessions", code)
+		}))
+		c := &Client{Base: srv.URL, HTTP: srv.Client()}
+		var apiErr *Error
+		if err := c.Revoke("x"); !errors.As(err, &apiErr) || apiErr.Status != code {
+			t.Errorf("code %d: err = %v, want *Error with that status", code, err)
+		}
+		if _, err := c.Sessions(); !errors.As(err, &apiErr) || apiErr.Status != code {
+			t.Errorf("code %d: Sessions err = %v", code, err)
+		}
+		srv.Close()
+	}
+	if n := targetHits.Load(); n != 0 {
+		t.Fatalf("redirect target was contacted %d times", n)
+	}
+}
+
+func TestClientDoesNotMutateCallersHTTPClient(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if _, err := w.Write([]byte(`[]`)); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer srv.Close()
+	hc := srv.Client()
+	if _, err := (&Client{Base: srv.URL, HTTP: hc}).Sessions(); err != nil {
+		t.Fatal(err)
+	}
+	if hc.CheckRedirect != nil {
+		t.Fatal("caller's http.Client was modified")
+	}
+}
+
+func TestClientNilHTTPUsesDefaultClient(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if _, err := w.Write([]byte(`[]`)); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer srv.Close()
+	if _, err := (&Client{Base: srv.URL}).Sessions(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestClientRefusesDotIDsAndServerRejectsSlashIDs(t *testing.T) {
+	h, store, mgr := newHandler(t)
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		h.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	c := &Client{Base: srv.URL, HTTP: srv.Client()}
+	resp, err := c.Register(validReq(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := hits.Load()
+	for _, id := range []string{".", ".."} {
+		if err := c.Revoke(id); err == nil {
+			t.Errorf("Revoke(%q) accepted", id)
+		}
+		if err := c.Decide(id, true); err == nil {
+			t.Errorf("Decide(%q) accepted", id)
+		}
+	}
+	if hits.Load() != before {
+		t.Fatal("dot ids reached the server")
+	}
+	var apiErr *Error
+	for _, id := range []string{"a/b", resp.ID + "/x", "a\\b"} {
+		if err := c.Revoke(id); !errors.As(err, &apiErr) || apiErr.Status != 404 || apiErr.Message != "not found" {
+			t.Errorf("Revoke(%q) err = %v, want generic 404", id, err)
+		}
+		if err := c.Decide(id, true); !errors.As(err, &apiErr) || apiErr.Status != 404 {
+			t.Errorf("Decide(%q) err = %v, want 404", id, err)
+		}
+	}
+	if len(store.List()) != 1 || len(mgr.PendingViews()) != 0 {
+		t.Fatal("state changed")
+	}
+}
+
+func TestClientMessageTruncationIsRuneSafe(t *testing.T) {
+	for _, s := range []string{strings.Repeat("é", 200), "a" + strings.Repeat("日", 200), "ab" + strings.Repeat("日", 200), "abc" + strings.Repeat("😀", 100), strings.Repeat("😀", 100)} {
+		msg := serverMessage([]byte(`{"error":"`+s+`"}`), 400)
+		if !utf8.ValidString(msg) || len(msg) > maxServerMessageLn || len(msg) < maxServerMessageLn-3 {
+			t.Errorf("len %d valid=%v for %.10q", len(msg), utf8.ValidString(msg), s)
+		}
+	}
+	if got := serverMessage([]byte(`{"error":"a​b‮c"}`), 400); got != "abc" {
+		t.Fatalf("format characters kept: %q", got)
 	}
 }

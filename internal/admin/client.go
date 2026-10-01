@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -33,6 +34,8 @@ func (e *Error) Error() string {
 
 type Client struct {
 	Base string
+	// HTTP defaults to http.DefaultClient when nil. Redirects are never followed (a copy of the
+	// client is used), so any 3xx is reported as an error.
 	HTTP *http.Client
 	// Timeout bounds every request; zero means 30 seconds.
 	Timeout time.Duration
@@ -55,14 +58,15 @@ func serverMessage(data []byte, status int) string {
 	msg := ""
 	if json.Unmarshal(data, &e) == nil {
 		msg = strings.Map(func(r rune) rune {
-			if unicode.IsControl(r) {
+			if r != ' ' && !unicode.IsPrint(r) {
 				return -1
 			}
 			return r
 		}, e.Error)
 	}
-	if len(msg) > maxServerMessageLn {
-		msg = msg[:maxServerMessageLn]
+	for len(msg) > maxServerMessageLn {
+		_, size := utf8.DecodeLastRuneInString(msg)
+		msg = msg[:len(msg)-size]
 	}
 	if msg == "" {
 		msg = http.StatusText(status)
@@ -88,7 +92,13 @@ func (c *Client) do(method, path string, in, out any) error {
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := c.HTTP.Do(req)
+	hc := http.DefaultClient
+	if c.HTTP != nil {
+		hc = c.HTTP
+	}
+	noRedirect := *hc
+	noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := noRedirect.Do(req)
 	if err != nil {
 		return err
 	}
@@ -122,8 +132,8 @@ func (c *Client) Sessions() ([]SessionView, error) {
 }
 
 func (c *Client) Revoke(id string) error {
-	if id == "" {
-		return errors.New("session id is required")
+	if id == "" || id == "." || id == ".." {
+		return errors.New("a valid session id is required")
 	}
 	return c.do("DELETE", "/sessions/"+url.PathEscape(id), nil, nil)
 }
@@ -135,8 +145,8 @@ func (c *Client) Pending() ([]PendingView, error) {
 }
 
 func (c *Client) Decide(id string, approve bool) error {
-	if id == "" {
-		return errors.New("approval id is required")
+	if id == "" || id == "." || id == ".." {
+		return errors.New("a valid approval id is required")
 	}
 	verb := "deny"
 	if approve {
