@@ -257,6 +257,10 @@ func (a *API) revoke(w http.ResponseWriter, r *http.Request) {
 	case !ok:
 		fail(w, http.StatusNotFound, "no such session")
 	default:
+		// Nothing a revoked session asked for may still be approved.
+		if a.Approvals != nil {
+			a.Approvals.CancelSession(r.PathValue("id"))
+		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "revoked"})
 	}
 }

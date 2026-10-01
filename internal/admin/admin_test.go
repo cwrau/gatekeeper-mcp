@@ -595,3 +595,31 @@ func TestRegisterHostPathHardening(t *testing.T) {
 		t.Fatalf("%d sessions after rejections, want 2", n)
 	}
 }
+
+func TestRevokeCancelsTheSessionsPendingApprovals(t *testing.T) {
+	c, store, mgr := newAPI(t)
+	host := t.TempDir()
+	a, err := c.Register(RegisterRequest{Label: "a", PathMap: []session.PathPair{{Container: "/w", Host: host}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := c.Register(RegisterRequest{Label: "b", PathMap: []session.PathPair{{Container: "/w", Host: host}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ha := mgr.Reserve(a.ID, 2, approval.Desc{Tool: "git_push"})
+	hb := mgr.Reserve(b.ID, 2, approval.Desc{Tool: "git_push"})
+	if err := c.Revoke(a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if r := ha.Wait(context.Background()); r.Outcome != approval.Canceled || r.Channel != "session-revoked" {
+		t.Fatalf("revoked session's approval = %+v, want canceled", r)
+	}
+	if _, ok := store.Lookup(a.Token); ok {
+		t.Fatal("session still valid")
+	}
+	views := mgr.PendingViews()
+	if len(views) != 1 || views[0].ID != hb.ID {
+		t.Fatalf("pending = %+v, want only the other session's", views)
+	}
+}

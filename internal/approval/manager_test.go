@@ -1062,3 +1062,52 @@ func TestReserveStartsTTL(t *testing.T) {
 		t.Fatalf("res = %+v", res)
 	}
 }
+
+func TestCancelSessionCancelsOnlyThatSessionsPending(t *testing.T) {
+	n := &fakeNotifier{}
+	m := NewManager(time.Minute, "https://g", n)
+	a1 := m.Create("sA", 2, desc())
+	a2 := m.Reserve("sA", 2, desc())
+	b := m.Create("sB", 2, desc())
+	secretA := ""
+	for deadline := time.Now().Add(5 * time.Second); secretA == ""; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("no notification for the first approval")
+		}
+		n.mu.Lock()
+		for _, x := range n.list {
+			if x.ID == a1.ID {
+				secretA = secretOf(t, x, "https://g")
+			}
+		}
+		n.mu.Unlock()
+	}
+	if _, ok := m.LookupSecret(secretA); !ok {
+		t.Fatal("approval not reachable before CancelSession")
+	}
+	w1, w2 := waitAsync(a1, context.Background()), waitAsync(a2, context.Background())
+	if got := m.CancelSession("sA"); got != 2 {
+		t.Fatalf("CancelSession = %d, want 2", got)
+	}
+	for _, ch := range []<-chan Result{w1, w2} {
+		if r := recvResult(t, ch); r.Outcome != Canceled || r.Channel != "session-revoked" {
+			t.Fatalf("result = %+v, want Canceled via session-revoked", r)
+		}
+	}
+	if err := m.DecideID(a1.ID, true, "x"); !errors.Is(err, ErrNotPending) {
+		t.Fatalf("DecideID after CancelSession = %v", err)
+	}
+	if _, ok := m.LookupSecret(secretA); ok {
+		t.Fatal("canceled approval still reachable by its secret")
+	}
+	views := m.PendingViews()
+	if len(views) != 1 || views[0].ID != b.ID {
+		t.Fatalf("pending = %+v, want only %s", views, b.ID)
+	}
+	if got := m.CancelSession("sA"); got != 0 {
+		t.Fatalf("second CancelSession = %d, want 0", got)
+	}
+	if err := m.DecideID(b.ID, true, "x"); err != nil {
+		t.Fatalf("other session's approval: %v", err)
+	}
+}

@@ -339,6 +339,23 @@ func (m *Manager) DecideID(id string, approve bool, channel string) error {
 	return m.decideLocked(m.byID[id], approve, channel)
 }
 
+// CancelSession cancels every undecided approval of sessionID (channel
+// "session-revoked"), so nothing a revoked session asked for can still be
+// approved. It returns how many were canceled.
+func (m *Manager) CancelSession(sessionID string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for _, p := range m.byID {
+		if p.sessionID == sessionID && !p.decided {
+			m.finishLocked(p, Canceled, "session-revoked")
+			m.forgetLocked(p)
+			n++
+		}
+	}
+	return n
+}
+
 func (m *Manager) view(p *pending) View {
 	d := p.desc
 	d.Facts = cloneFacts(d.Facts)
