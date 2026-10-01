@@ -6,6 +6,7 @@ package gate
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -149,10 +150,44 @@ func record(r Request, id, tier, phase string) audit.Record {
 	}
 }
 
+// Fact values longer than maxAuditFact bytes are audited as their first
+// auditFactKeep bytes plus their length and SHA-256 (approvals keep them whole).
+const (
+	maxAuditFact  = 512
+	auditFactKeep = 256
+)
+
+// auditValue shortens v for the audit log only: a value over maxAuditFact
+// bytes becomes its first auditFactKeep bytes (cut back to a rune boundary)
+// followed by "…[N bytes, sha256:<hex of the whole value>]".
+func auditValue(v string) string {
+	if len(v) <= maxAuditFact {
+		return v
+	}
+	cut := auditFactKeep
+	for cut > 0 && !utf8.RuneStart(v[cut]) {
+		cut--
+	}
+	sum := sha256.Sum256([]byte(v))
+	return v[:cut] + fmt.Sprintf("…[%d bytes, sha256:%s]", len(v), hex.EncodeToString(sum[:]))
+}
+
+func auditFacts(m map[string]string) map[string]string {
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = auditValue(v)
+	}
+	return out
+}
+
 func (g *Gate) write(rec audit.Record) error {
 	if g.Audit == nil {
 		return fmt.Errorf("%w: no audit log configured", ErrAudit)
 	}
+	rec.Facts = auditFacts(rec.Facts)
 	if err := g.Audit.Write(rec); err != nil {
 		return fmt.Errorf("%w: %w", ErrAudit, err)
 	}
