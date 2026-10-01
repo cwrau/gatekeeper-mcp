@@ -7,10 +7,25 @@ tasks:
   vet:
     cmds:
       - go vet ./...
+  fmt:
+    desc: fail when any Go file is not gofmt-clean
+    cmds:
+      - |
+        unformatted="$(gofmt -l .)" || exit 1
+        if [ -n "$unformatted" ]; then
+          echo "not gofmt-clean:"
+          echo "$unformatted"
+          exit 1
+        fi
   test:
     cmds:
       - go test ./...
+  race:
+    cmds:
+      - go test -race ./...
   ci:
     cmds:
       - task: vet
+      - task: fmt
       - task: test
+      - task: build
