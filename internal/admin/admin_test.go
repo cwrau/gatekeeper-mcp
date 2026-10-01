@@ -1,0 +1,470 @@
+package admin
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/cwrau/gatekeeper-mcp/internal/approval"
+	"github.com/cwrau/gatekeeper-mcp/internal/session"
+)
+
+func openStore(t *testing.T) (*session.Store, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "s.json")
+	store, err := session.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return store, path
+}
+
+func newAPI(t *testing.T) (*Client, *session.Store, *approval.Manager) {
+	t.Helper()
+	store, _ := openStore(t)
+	mgr := approval.NewManager(time.Second, "https://g", nil)
+	srv := httptest.NewServer((&API{Sessions: store, Approvals: mgr}).Handler())
+	t.Cleanup(srv.Close)
+	return &Client{Base: srv.URL, HTTP: srv.Client()}, store, mgr
+}
+
+func newHandlerAt(t *testing.T) (http.Handler, *session.Store, *approval.Manager, string) {
+	t.Helper()
+	store, path := openStore(t)
+	mgr := approval.NewManager(time.Second, "https://g", nil)
+	return (&API{Sessions: store, Approvals: mgr}).Handler(), store, mgr, path
+}
+
+func newHandler(t *testing.T) (http.Handler, *session.Store, *approval.Manager) {
+	t.Helper()
+	h, store, mgr, _ := newHandlerAt(t)
+	return h, store, mgr
+}
+
+func do(h http.Handler, method, path, ctype, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	if ctype != "" {
+		req.Header.Set("Content-Type", ctype)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func errText(t *testing.T, rec *httptest.ResponseRecorder) string {
+	t.Helper()
+	var e map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &e); err != nil {
+		t.Fatalf("error body is not JSON: %q: %v", rec.Body.String(), err)
+	}
+	if len(e) != 1 || e["error"] == "" {
+		t.Fatalf("error body = %v, want exactly one non-empty error key", e)
+	}
+	return e["error"]
+}
+
+func mustJSON(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func validReq(t *testing.T) RegisterRequest {
+	t.Helper()
+	return RegisterRequest{Label: "a", Profile: "p", PathMap: []session.PathPair{{Container: "/w", Host: t.TempDir()}}, ExpiresIn: "1h"}
+}
+
+func TestRegisterListRevoke(t *testing.T) {
+	c, store, _ := newAPI(t)
+	req := validReq(t)
+	resp, err := c.Register(req)
+	if err != nil || resp.ID == "" || len(resp.Token) != 64 {
+		t.Fatalf("%+v %v", resp, err)
+	}
+	sess, ok := store.Lookup(resp.Token)
+	if !ok || sess.ID != resp.ID {
+		t.Fatal("registered token not usable")
+	}
+	list, err := c.Sessions()
+	if err != nil || len(list) != 1 || list[0].ID != resp.ID || list[0].Label != "a" || list[0].Profile != "p" ||
+		list[0].ExpiresAt == nil || len(list[0].PathMap) != 1 || list[0].PathMap[0] != req.PathMap[0] {
+		t.Fatalf("%+v %v", list, err)
+	}
+	if err := c.Revoke(resp.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := store.Lookup(resp.Token); ok {
+		t.Fatal("revoked token still usable")
+	}
+	var apiErr *Error
+	if err := c.Revoke(resp.ID); !errors.As(err, &apiErr) || apiErr.Status != 404 {
+		t.Fatalf("double revoke err = %v, want 404 *Error", err)
+	}
+}
+
+func TestRegisterNoExpiryWhenEmpty(t *testing.T) {
+	c, _, _ := newAPI(t)
+	req := validReq(t)
+	req.ExpiresIn = ""
+	if _, err := c.Register(req); err != nil {
+		t.Fatal(err)
+	}
+	list, err := c.Sessions()
+	if err != nil || len(list) != 1 || list[0].ExpiresAt != nil {
+		t.Fatalf("%+v %v", list, err)
+	}
+}
+
+func TestRegisterValidationMatrix(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "afile")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	many := func(n int) func(*RegisterRequest) {
+		return func(r *RegisterRequest) {
+			host := r.PathMap[0].Host
+			r.PathMap = nil
+			for i := 0; i < n; i++ {
+				r.PathMap = append(r.PathMap, session.PathPair{Container: "/w" + string(rune('a'+i)), Host: host})
+			}
+		}
+	}
+	bad := []struct {
+		name string
+		mod  func(*RegisterRequest)
+		want string
+	}{
+		{"empty label", func(r *RegisterRequest) { r.Label = "" }, "label is required"},
+		{"label too long", func(r *RegisterRequest) { r.Label = strings.Repeat("é", 129) }, "label is too long"},
+		{"label newline", func(r *RegisterRequest) { r.Label = "a\nb" }, "label contains invalid"},
+		{"label escape", func(r *RegisterRequest) { r.Label = "a\x1b[31m" }, "label contains invalid"},
+		{"profile too long", func(r *RegisterRequest) { r.Profile = strings.Repeat("p", 65) }, "profile is too long"},
+		{"profile space", func(r *RegisterRequest) { r.Profile = "a b" }, "profile may only"},
+		{"profile slash", func(r *RegisterRequest) { r.Profile = "a/b" }, "profile may only"},
+		{"profile control", func(r *RegisterRequest) { r.Profile = "a\tb" }, "profile may only"},
+		{"empty path map", func(r *RegisterRequest) { r.PathMap = nil }, "path_map must not be empty"},
+		{"17 entries", many(17), "too many entries"},
+		{"relative container", func(r *RegisterRequest) { r.PathMap[0].Container = "w" }, "path_map[0].container must be an absolute"},
+		{"relative host", func(r *RegisterRequest) { r.PathMap[0].Host = "h" }, "path_map[0].host must be an absolute"},
+		{"empty host", func(r *RegisterRequest) { r.PathMap[0].Host = "" }, "path_map[0].host must be an absolute"},
+		{"unclean dotdot", func(r *RegisterRequest) { r.PathMap[0].Container = "/w/../x" }, "path_map[0].container must be a clean"},
+		{"unclean trailing slash", func(r *RegisterRequest) { r.PathMap[0].Container = "/w/" }, "path_map[0].container must be a clean"},
+		{"unclean host", func(r *RegisterRequest) { r.PathMap[0].Host = r.PathMap[0].Host + "/." }, "path_map[0].host must be a clean"},
+		{"NUL in container", func(r *RegisterRequest) { r.PathMap[0].Container = "/w\x00x" }, "path_map[0].container contains invalid"},
+		{"newline in host", func(r *RegisterRequest) { r.PathMap[0].Host = "/h\nx" }, "path_map[0].host contains invalid"},
+		{"path too long", func(r *RegisterRequest) { r.PathMap[0].Container = "/" + strings.Repeat("a", 4096) }, "path_map[0].container is too long"},
+		{"duplicate container", func(r *RegisterRequest) {
+			r.PathMap = append(r.PathMap, session.PathPair{Container: "/w", Host: r.PathMap[0].Host})
+		}, "path_map[1].container is a duplicate"},
+		{"missing host dir", func(r *RegisterRequest) { r.PathMap[0].Host = filepath.Join(r.PathMap[0].Host, "nope") }, "path_map[0].host is not an existing directory"},
+		{"host is a file", func(r *RegisterRequest) { r.PathMap[0].Host = file }, "path_map[0].host is not an existing directory"},
+		{"expires garbage", func(r *RegisterRequest) { r.ExpiresIn = "soon" }, "expires_in is not a valid duration"},
+		{"expires negative", func(r *RegisterRequest) { r.ExpiresIn = "-1h" }, "expires_in must be greater than zero"},
+		{"expires zero", func(r *RegisterRequest) { r.ExpiresIn = "0s" }, "expires_in must be greater than zero"},
+		{"expires bare zero", func(r *RegisterRequest) { r.ExpiresIn = "0" }, "expires_in must be greater than zero"},
+		{"expires over 30d", func(r *RegisterRequest) { r.ExpiresIn = "720h1s" }, "expires_in must not exceed"},
+		{"expires overflow", func(r *RegisterRequest) { r.ExpiresIn = "9999999h" }, "expires_in"},
+	}
+	for _, tc := range bad {
+		t.Run(tc.name, func(t *testing.T) {
+			h, store, _ := newHandler(t)
+			req := validReq(t)
+			tc.mod(&req)
+			rec := do(h, "POST", "/sessions", "application/json", mustJSON(t, req))
+			if rec.Code != 400 {
+				t.Fatalf("status = %d, body %s", rec.Code, rec.Body)
+			}
+			if msg := errText(t, rec); !strings.Contains(msg, tc.want) {
+				t.Fatalf("message = %q, want it to contain %q", msg, tc.want)
+			}
+			if n := len(store.List()); n != 0 {
+				t.Fatalf("%d sessions registered despite rejection", n)
+			}
+		})
+	}
+
+	good := []struct {
+		name string
+		mod  func(*RegisterRequest)
+	}{
+		{"label 128 chars", func(r *RegisterRequest) { r.Label = strings.Repeat("é", 128) }},
+		{"profile 64 chars", func(r *RegisterRequest) { r.Profile = strings.Repeat("p", 64) }},
+		{"profile charset", func(r *RegisterRequest) { r.Profile = "Aa0._-" }},
+		{"empty profile", func(r *RegisterRequest) { r.Profile = "" }},
+		{"16 entries", many(16)},
+		{"expires exactly 30d", func(r *RegisterRequest) { r.ExpiresIn = "720h" }},
+		{"expires one nanosecond", func(r *RegisterRequest) { r.ExpiresIn = "1ns" }},
+	}
+	for _, tc := range good {
+		t.Run(tc.name, func(t *testing.T) {
+			h, store, _ := newHandler(t)
+			req := validReq(t)
+			tc.mod(&req)
+			rec := do(h, "POST", "/sessions", "application/json", mustJSON(t, req))
+			if rec.Code != 200 {
+				t.Fatalf("status = %d, body %s", rec.Code, rec.Body)
+			}
+			if n := len(store.List()); n != 1 {
+				t.Fatalf("%d sessions registered, want 1", n)
+			}
+		})
+	}
+}
+
+func TestRegisterBodyHardening(t *testing.T) {
+	valid := mustJSON(t, validReq(t))
+	big := `{"label":"` + strings.Repeat("a", 64*1024+10) + `"}`
+	cases := []struct {
+		name, ctype, body string
+		code              int
+	}{
+		{"missing content type", "", valid, 415},
+		{"text/plain", "text/plain", valid, 415},
+		{"form", "application/x-www-form-urlencoded", valid, 415},
+		{"json suffix type", "application/jsonx", valid, 415},
+		{"unknown field", "application/json", strings.Replace(valid, `"label"`, `"admin":true,"label"`, 1), 400},
+		{"trailing garbage", "application/json", valid + " garbage", 400},
+		{"trailing second value", "application/json", valid + valid, 400},
+		{"not json", "application/json", "nope", 400},
+		{"empty body", "application/json", "", 400},
+		{"oversized body", "application/json", big, 413},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h, store, _ := newHandler(t)
+			rec := do(h, "POST", "/sessions", tc.ctype, tc.body)
+			if rec.Code != tc.code {
+				t.Fatalf("status = %d, want %d, body %s", rec.Code, tc.code, rec.Body)
+			}
+			errText(t, rec)
+			if n := len(store.List()); n != 0 {
+				t.Fatalf("%d sessions registered despite rejection", n)
+			}
+		})
+	}
+
+	for _, ctype := range []string{"application/json", "application/json; charset=utf-8", "Application/JSON"} {
+		h, store, _ := newHandler(t)
+		rec := do(h, "POST", "/sessions", ctype, valid+"\n")
+		if rec.Code != 200 || len(store.List()) != 1 {
+			t.Fatalf("content type %q: status %d body %s", ctype, rec.Code, rec.Body)
+		}
+	}
+}
+
+func TestResponsesNeverCachedAndErrorsGeneric(t *testing.T) {
+	h, _, _ := newHandler(t)
+	for _, tc := range []struct {
+		method, path string
+		code         int
+	}{
+		{"GET", "/sessions", 200},
+		{"GET", "/pending", 200},
+		{"GET", "/secret-probe-path", 404},
+		{"GET", "/sessions/secret-probe-id", 405},
+		{"PUT", "/sessions", 405},
+		{"GET", "/pending/secret-probe-id/approve", 405},
+		{"DELETE", "/pending", 405},
+		{"POST", "/sessions/secret-probe-id", 405},
+		{"DELETE", "/sessions/secret-probe-id", 404},
+		{"POST", "/pending/secret-probe-id/approve", 404},
+		{"POST", "/pending/secret-probe-id/deny", 404},
+	} {
+		rec := do(h, tc.method, tc.path, "", "")
+		if rec.Code != tc.code {
+			t.Errorf("%s %s: status = %d, want %d", tc.method, tc.path, rec.Code, tc.code)
+		}
+		if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+			t.Errorf("%s %s: Cache-Control = %q", tc.method, tc.path, got)
+		}
+		if rec.Code >= 400 {
+			errText(t, rec)
+			if strings.Contains(rec.Body.String(), "secret-probe") {
+				t.Errorf("%s %s: error body echoes input: %s", tc.method, tc.path, rec.Body)
+			}
+		}
+		if rec.Code == 405 && rec.Header().Get("Allow") == "" {
+			t.Errorf("%s %s: 405 without Allow header", tc.method, tc.path)
+		}
+	}
+}
+
+func TestHardenRecoversPanics(t *testing.T) {
+	h := harden(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic("sensitive internal detail") }))
+	rec := do(h, "GET", "/x", "", "")
+	if rec.Code != 500 || errText(t, rec) != "internal error" || strings.Contains(rec.Body.String(), "sensitive") {
+		t.Fatalf("status %d body %s", rec.Code, rec.Body)
+	}
+
+	abort := harden(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }))
+	defer func() {
+		if rec := recover(); rec != http.ErrAbortHandler {
+			t.Fatalf("recovered %v, want http.ErrAbortHandler re-panicked", rec)
+		}
+	}()
+	do(abort, "GET", "/x", "", "")
+	t.Fatal("ErrAbortHandler was swallowed")
+}
+
+func TestListOutputHasNoTokenOrHash(t *testing.T) {
+	h, store, _ := newHandler(t)
+	rec := do(h, "POST", "/sessions", "application/json", mustJSON(t, validReq(t)))
+	if rec.Code != 200 {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	var resp RegisterResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	sess, ok := store.Lookup(resp.Token)
+	if !ok {
+		t.Fatal("token not usable")
+	}
+	if sess.TokenHash == "" || sess.TokenHash != session.HashToken(resp.Token) {
+		t.Fatalf("test premise broken: hash %q", sess.TokenHash)
+	}
+	list := do(h, "GET", "/sessions", "", "")
+	body := list.Body.String()
+	for _, needle := range []string{resp.Token, sess.TokenHash, "token", "hash"} {
+		if strings.Contains(body, needle) {
+			t.Errorf("list output contains %q: %s", needle, body)
+		}
+	}
+	if !strings.Contains(body, resp.ID) {
+		t.Fatalf("list output lacks the session: %s", body)
+	}
+}
+
+func TestEmptyListsAreArrays(t *testing.T) {
+	h, _, _ := newHandler(t)
+	for _, p := range []string{"/sessions", "/pending"} {
+		if got := strings.TrimSpace(do(h, "GET", p, "", "").Body.String()); got != "[]" {
+			t.Errorf("GET %s = %q, want []", p, got)
+		}
+	}
+}
+
+func readOnlyDir(t *testing.T, dir string) {
+	t.Helper()
+	if os.Getuid() == 0 {
+		t.Skip("directory permissions do not bind root")
+	}
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+func TestRevokePersistFailureIs500AndSessionStaysValid(t *testing.T) {
+	h, store, _, storePath := newHandlerAt(t)
+	var resp RegisterResponse
+	rec := do(h, "POST", "/sessions", "application/json", mustJSON(t, validReq(t)))
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || rec.Code != 200 {
+		t.Fatalf("%d %s %v", rec.Code, rec.Body, err)
+	}
+	storeDir := filepath.Dir(storePath)
+	readOnlyDir(t, storeDir)
+
+	del := do(h, "DELETE", "/sessions/"+resp.ID, "", "")
+	if del.Code != 500 || errText(t, del) != "internal error" {
+		t.Fatalf("status %d body %s", del.Code, del.Body)
+	}
+	if _, ok := store.Lookup(resp.Token); !ok {
+		t.Fatal("session lost after a failed revoke")
+	}
+
+	reg := do(h, "POST", "/sessions", "application/json", mustJSON(t, validReq(t)))
+	if reg.Code != 500 || errText(t, reg) != "internal error" {
+		t.Fatalf("register on failing store: status %d body %s", reg.Code, reg.Body)
+	}
+	if n := len(store.List()); n != 1 {
+		t.Fatalf("%d sessions after failed register, want 1", n)
+	}
+}
+
+func TestPendingApproveDeny(t *testing.T) {
+	c, _, mgr := newAPI(t)
+	long := strings.Repeat("x", 5000)
+	h := mgr.Create("s1", 2, approval.Desc{Tool: "git_push", Facts: map[string]string{"branch": "main", "long": long}})
+	pend, err := c.Pending()
+	if err != nil || len(pend) != 1 || pend[0].ID != h.ID || pend[0].SessionID != "s1" || pend[0].Tool != "git_push" ||
+		pend[0].Facts["branch"] != "main" || pend[0].Facts["long"] != long || pend[0].ExpiresAt.IsZero() {
+		t.Fatalf("%+v %v", pend, err)
+	}
+	res := make(chan approval.Result, 1)
+	go func() { res <- h.Wait(context.Background()) }()
+	if err := c.Decide(h.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if r := <-res; r.Outcome != approval.Approved || r.Channel != "admin-cli" {
+		t.Fatalf("%+v", r)
+	}
+	var apiErr *Error
+	if err := c.Decide(h.ID, true); !errors.As(err, &apiErr) || apiErr.Status != 404 {
+		t.Fatalf("second decision err = %v, want 404 *Error", err)
+	}
+	if pend, err := c.Pending(); err != nil || len(pend) != 0 {
+		t.Fatalf("decided approval still pending: %+v %v", pend, err)
+	}
+
+	d := mgr.Create("s2", 2, approval.Desc{Tool: "git_push"})
+	go func() { res <- d.Wait(context.Background()) }()
+	if err := c.Decide(d.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if r := <-res; r.Outcome != approval.Denied || r.Channel != "admin-cli" {
+		t.Fatalf("%+v", r)
+	}
+}
+
+func TestDecideUnknownAndExpired(t *testing.T) {
+	store, _ := openStore(t)
+	mgr := approval.NewManager(30*time.Millisecond, "https://g", nil)
+	h := (&API{Sessions: store, Approvals: mgr}).Handler()
+
+	unknown := do(h, "POST", "/pending/deadbeef/approve", "", "")
+	if unknown.Code != 404 || errText(t, unknown) != "no such pending approval" {
+		t.Fatalf("%d %s", unknown.Code, unknown.Body)
+	}
+
+	hd := mgr.Create("s1", 2, approval.Desc{Tool: "git_push"})
+	time.Sleep(150 * time.Millisecond)
+	if v := do(h, "GET", "/pending", "", "").Body.String(); strings.Contains(v, hd.ID) {
+		t.Fatalf("expired approval listed: %s", v)
+	}
+	expired := do(h, "POST", "/pending/"+hd.ID+"/approve", "", "")
+	if expired.Code != 404 || errText(t, expired) != "no such pending approval" {
+		t.Fatalf("%d %s", expired.Code, expired.Body)
+	}
+	if r := hd.Wait(context.Background()); r.Outcome != approval.TimedOut {
+		t.Fatalf("expired approval outcome = %v, want TimedOut", r.Outcome)
+	}
+}
+
+func TestValidateRegisterRejectsInvalidUTF8(t *testing.T) {
+	// JSON decoding already replaces invalid bytes, so this guards direct callers of the validator.
+	req := validReq(t)
+	req.Label = "a\xffb"
+	if _, msg := validateRegister(req); !strings.Contains(msg, "label contains invalid") {
+		t.Fatalf("msg = %q", msg)
+	}
+	req = validReq(t)
+	req.PathMap[0].Container = "/w\xff"
+	if _, msg := validateRegister(req); !strings.Contains(msg, "container contains invalid") {
+		t.Fatalf("msg = %q", msg)
+	}
+}
