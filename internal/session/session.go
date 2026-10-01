@@ -80,6 +80,9 @@ func (s *Store) Register(label, profile string, pm []PathPair, expiresIn time.Du
 			return Session{}, "", fmt.Errorf("path map entries must be absolute: %+v", p)
 		}
 	}
+	if expiresIn < 0 {
+		return Session{}, "", errors.New("expiresIn must not be negative")
+	}
 	token := randHex(32)
 	sess := Session{ID: randHex(8), Label: label, TokenHash: HashToken(token), PathMap: pm, Profile: profile}
 	if expiresIn > 0 {
@@ -119,15 +122,19 @@ func (s *Store) Lookup(token string) (Session, bool) {
 	return found, true
 }
 
-func (s *Store) Revoke(id string) bool {
+func (s *Store) Revoke(id string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.sessions[id]; !ok {
-		return false
+		return false, nil
 	}
+	sess := s.sessions[id]
 	delete(s.sessions, id)
-	_ = s.persistLocked()
-	return true
+	if err := s.persistLocked(); err != nil {
+		s.sessions[id] = sess
+		return false, err
+	}
+	return true, nil
 }
 
 func (s *Store) List() []Session {

@@ -61,8 +61,13 @@ func TestRevokeAndPersistence(t *testing.T) {
 	if _, ok := s2.Lookup(tok); !ok {
 		t.Fatal("not persisted")
 	}
-	if !s.Revoke(sess.ID) || s.Revoke(sess.ID) {
-		t.Fatal("revoke semantics wrong")
+	ok, err := s.Revoke(sess.ID)
+	if !ok || err != nil {
+		t.Fatal("revoke failed:", err)
+	}
+	ok, err = s.Revoke(sess.ID)
+	if ok || err != nil {
+		t.Fatal("revoke not-found should return (false, nil)")
 	}
 	if _, ok := s.Lookup(tok); ok {
 		t.Fatal("revoked token accepted")
@@ -96,5 +101,139 @@ func TestRegisterValidation(t *testing.T) {
 	}
 	if _, _, err := s.Register("a", "", []PathPair{{Container: "/w", Host: "rel"}}, 0); err == nil {
 		t.Fatal("relative host path accepted")
+	}
+}
+
+func TestRevokePersisted(t *testing.T) {
+	s, p := newStore(t)
+	sess, tok, _ := s.Register("a", "", pm, 0)
+	ok, err := s.Revoke(sess.ID)
+	if !ok || err != nil {
+		t.Fatal("revoke failed:", err)
+	}
+	s2, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s2.Lookup(tok); ok {
+		t.Fatal("revoked token found after reopen")
+	}
+}
+
+func TestTokenNotStoredInPlaintextEnhanced(t *testing.T) {
+	s, p := newStore(t)
+	_, tok, err := s.Register("a", "", pm, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), tok) {
+		t.Fatal("plaintext token on disk")
+	}
+	if !strings.Contains(string(data), HashToken(tok)) {
+		t.Fatal("token hash not found in file")
+	}
+	fi, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("perm = %v", fi.Mode().Perm())
+	}
+
+	_, _ = s.Revoke(fi.Name())
+	fi, err = os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("perm after revoke = %v", fi.Mode().Perm())
+	}
+}
+
+func TestNegativeExpiresInRejected(t *testing.T) {
+	s, _ := newStore(t)
+	_, _, err := s.Register("a", "", pm, -1*time.Minute)
+	if err == nil {
+		t.Fatal("negative expiresIn accepted")
+	}
+}
+
+func TestCorruptJSONFailsOpen(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "state", "sessions.json")
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte("{invalid json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Open(p)
+	if err == nil {
+		t.Fatal("corrupt JSON did not fail Open")
+	}
+}
+
+func TestRegisterRollbackOnPersistFailure(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "state", "sessions.json")
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Dir(p)
+	if err := os.Chmod(dir, 0o500); err != nil {
+		if os.Getuid() == 0 {
+			t.Skip("skipping: running as root")
+		}
+		t.Fatal(err)
+	}
+	defer os.Chmod(dir, 0o700)
+
+	_, _, err = s.Register("a", "", pm, 0)
+	if err == nil {
+		t.Fatal("register should have failed with read-only dir")
+	}
+
+	os.Chmod(dir, 0o700)
+	list := s.List()
+	if len(list) > 0 {
+		t.Fatal("register did not roll back on persist failure")
+	}
+}
+
+func TestRevokeErrorKeepsSessionValid(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "state", "sessions.json")
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, tok, _ := s.Register("a", "", pm, 0)
+
+	dir := filepath.Dir(p)
+	if err := os.Chmod(dir, 0o500); err != nil {
+		if os.Getuid() == 0 {
+			t.Skip("skipping: running as root")
+		}
+		t.Fatal(err)
+	}
+	defer os.Chmod(dir, 0o700)
+
+	ok, err := s.Revoke(sess.ID)
+	if ok || err == nil {
+		t.Fatal("revoke should return (false, err) on persist failure")
+	}
+
+	os.Chmod(dir, 0o700)
+
+	if _, ok := s.Lookup(tok); !ok {
+		t.Fatal("session should still be valid in memory after revoke failure")
 	}
 }
