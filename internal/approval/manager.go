@@ -23,10 +23,13 @@ import (
 const DefaultTimeout = 10 * time.Minute
 
 const (
-	notifyTimeout  = 30 * time.Second
-	maxFactRunes   = 60
-	maxKeyRunes    = 40
-	maxSummaryRune = 300
+	notifyTimeout = 30 * time.Second
+	// maxNotifyInFlight bounds concurrent notifier calls; beyond it a notification
+	// is dropped (and logged) while the approval stays pending and listed.
+	maxNotifyInFlight = 8
+	maxFactRunes      = 60
+	maxKeyRunes       = 40
+	maxSummaryRune    = 300
 )
 
 type Desc struct {
@@ -110,6 +113,7 @@ type Manager struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 	closed bool
+	sem    chan struct{}
 }
 
 // closeWait bounds how long Close waits for running notifiers.
@@ -125,7 +129,7 @@ func NewManager(timeout time.Duration, baseURL string, n Notifier) *Manager {
 	return &Manager{
 		timeout: timeout, baseURL: strings.TrimRight(baseURL, "/"), notifier: n, now: time.Now,
 		byID: map[string]*pending{}, bySecret: map[string]*pending{}, revoked: map[string]bool{},
-		ctx: ctx, cancel: cancel,
+		ctx: ctx, cancel: cancel, sem: make(chan struct{}, maxNotifyInFlight),
 	}
 }
 
@@ -196,7 +200,8 @@ func (m *Manager) Reserve(sessionID string, tier int, desc Desc) *Handle {
 
 // Announce notifies asynchronously (never blocking on the notifier), at most
 // once per approval and only while it is still pending and unexpired. The URL
-// secret goes only to the notifier.
+// secret goes only to the notifier. With maxNotifyInFlight notifiers running the
+// notification is dropped and logged; the approval stays pending and listed.
 func (h *Handle) Announce() {
 	m, p := h.m, h.p
 	m.mu.Lock()
@@ -212,6 +217,13 @@ func (h *Handle) Announce() {
 	if m.closed {
 		m.mu.Unlock()
 		slog.Warn("approval notification dropped: manager closed", "approval_id", p.id)
+		return
+	}
+	select {
+	case m.sem <- struct{}{}:
+	default:
+		m.mu.Unlock()
+		slog.Warn("approval notification dropped: too many in flight; the approval stays pending", "approval_id", p.id)
 		return
 	}
 	m.wg.Add(1)
@@ -239,6 +251,7 @@ func (m *Manager) Close() error {
 
 func (m *Manager) notify(n Notification, secret string) {
 	defer m.wg.Done()
+	defer func() { <-m.sem }()
 	defer func() {
 		if r := recover(); r != nil {
 			// The panic value could embed the URL, so log only its type.

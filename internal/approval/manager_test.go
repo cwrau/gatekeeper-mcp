@@ -1216,3 +1216,70 @@ func TestCloseWaitIsBounded(t *testing.T) {
 		t.Fatalf("Close = %v", err)
 	}
 }
+
+// countingBlocker blocks every notification until release is closed and tracks
+// how many run at once.
+type countingBlocker struct {
+	mu            sync.Mutex
+	running, peak int
+	calls         int
+	release       chan struct{}
+}
+
+func (c *countingBlocker) Notify(context.Context, Notification) error {
+	c.mu.Lock()
+	c.calls++
+	c.running++
+	c.peak = max(c.peak, c.running)
+	c.mu.Unlock()
+	<-c.release
+	c.mu.Lock()
+	c.running--
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *countingBlocker) snapshot() (calls, running, peak int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.calls, c.running, c.peak
+}
+
+func TestNotifierConcurrencyIsBounded(t *testing.T) {
+	logs := captureSlog(t)
+	c := &countingBlocker{release: make(chan struct{})}
+	m := NewManager(time.Minute, "https://g", c)
+	var handles []*Handle
+	for i := range maxNotifyInFlight + 4 {
+		handles = append(handles, m.Create(fmt.Sprint("s", i), 2, desc()))
+	}
+	waitFor(t, "8 notifiers running", func() bool { _, running, _ := c.snapshot(); return running == maxNotifyInFlight })
+	time.Sleep(20 * time.Millisecond)
+	if calls, _, peak := c.snapshot(); calls != maxNotifyInFlight || peak != maxNotifyInFlight {
+		t.Fatalf("calls=%d peak=%d, want %d", calls, peak, maxNotifyInFlight)
+	}
+	if got := strings.Count(logs.String(), "approval notification dropped: too many in flight"); got != 4 {
+		t.Fatalf("%d drops logged, want 4:\n%s", got, logs.String())
+	}
+	if strings.Contains(logs.String(), "/a/") {
+		t.Fatalf("log names an approval URL:\n%s", logs.String())
+	}
+	if v := m.PendingViews(); len(v) != len(handles) {
+		t.Fatalf("%d pending, want %d (dropped ones stay listed)", len(v), len(handles))
+	}
+	last := handles[len(handles)-1]
+	if err := m.DecideID(last.ID, true, "admin-cli"); err != nil {
+		t.Fatal(err)
+	}
+	if res := last.Wait(context.Background()); res.Outcome != Approved {
+		t.Fatalf("dropped approval outcome = %v", res.Outcome)
+	}
+	close(c.release)
+	waitFor(t, "notifiers done", func() bool { _, running, _ := c.snapshot(); return running == 0 })
+	// Slots are released: a later approval is notified again.
+	m.Create("later", 2, desc())
+	waitFor(t, "a ninth call", func() bool { calls, _, _ := c.snapshot(); return calls == maxNotifyInFlight+1 })
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
