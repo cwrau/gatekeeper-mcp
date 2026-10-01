@@ -251,10 +251,74 @@ func TestParseBackslash(t *testing.T) {
 	cases := []string{
 		"https://github.com\\evil.com/o/r",
 		"git@host\\o/r",
+		"https://evil.com\\@github.com/o/r",
 	}
 	for _, in := range cases {
 		if got, err := Parse(in); err == nil {
 			t.Errorf("backslash %q accepted as %+v", in, got)
+		}
+	}
+}
+
+func TestParseSlashInUserinfo(t *testing.T) {
+	cases := []string{
+		"a/b@host:o/r",
+		"./x@host:o/r",
+		"../x@host:o/r",
+		"-oProxyCommand=x@host:o/r",
+		"ssh://-oProxyCommand=x@host/o/r",
+	}
+	for _, in := range cases {
+		if got, err := Parse(in); err == nil {
+			t.Errorf("slash/dash in userinfo %q accepted as %+v", in, got)
+		}
+	}
+}
+
+func TestParseColonInHostname(t *testing.T) {
+	cases := []string{
+		"ssh://host:22:22/o/r",
+		"https://a..b/o/r",
+		"https://github.com:/o/r",
+	}
+	for _, in := range cases {
+		if got, err := Parse(in); err == nil {
+			t.Errorf("colon/empty-label in hostname %q accepted as %+v", in, got)
+		}
+	}
+}
+
+func TestParseKelvinSignHost(t *testing.T) {
+	if got, err := Parse("ssh://github.comK/o/r"); err == nil {
+		t.Errorf("Kelvin sign in host accepted as %+v", got)
+	}
+}
+
+func TestParseKelvinSignPath(t *testing.T) {
+	if got, err := Parse("https://github.com/owner/K8s"); err == nil {
+		t.Errorf("Kelvin sign in path accepted as %+v", got)
+	}
+}
+
+func TestParseSCPAbsolutePath(t *testing.T) {
+	got, err := Parse("git@github.com:/abs/path")
+	if err != nil {
+		t.Errorf("scp absolute path rejected: %v", err)
+	}
+	want := Info{"github.com", "abs/path"}
+	if got != want {
+		t.Errorf("scp absolute path: got %+v, want %+v", got, want)
+	}
+}
+
+func TestParseNonDefaultPort(t *testing.T) {
+	cases := map[string]Info{
+		"ssh://github.com:443/o/r": {"github.com:443", "o/r"},
+	}
+	for in, want := range cases {
+		got, err := Parse(in)
+		if err != nil || got != want {
+			t.Errorf("%q: got %+v %v, want %+v", in, got, err, want)
 		}
 	}
 }

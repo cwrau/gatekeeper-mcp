@@ -52,8 +52,17 @@ func Parse(raw string) (Info, error) {
 		if u.Opaque != "" {
 			return Info{}, errors.New("opaque URL not supported")
 		}
+		if u.User != nil && strings.HasPrefix(u.User.String(), "-") {
+			return Info{}, errors.New("userinfo cannot start with -")
+		}
 		host = u.Hostname()
+		if strings.Contains(host, ":") {
+			return Info{}, errors.New("invalid hostname")
+		}
 		port := u.Port()
+		if u.Host != u.Hostname() && port == "" {
+			return Info{}, errors.New("invalid port")
+		}
 		if port != "" {
 			portNum, err := strconv.Atoi(port)
 			if err != nil || portNum < 1 || portNum > 65535 {
@@ -69,19 +78,21 @@ func Parse(raw string) (Info, error) {
 		}
 		path = u.Path
 	} else {
-		if strings.Contains(raw, "/") && !strings.Contains(raw, ":") {
-			return Info{}, errors.New("unsupported remote URL")
-		}
 		i := strings.Index(raw, ":")
 		if i < 0 {
 			return Info{}, errors.New("unsupported remote URL")
 		}
-		hostPart := raw[:i]
-		if at := strings.LastIndex(hostPart, "@"); at >= 0 {
-			hostPart = hostPart[at+1:]
-		}
-		if strings.ContainsAny(hostPart, "/\\") {
+		beforeColon := raw[:i]
+		if strings.ContainsAny(beforeColon, "/\\") {
 			return Info{}, errors.New("local paths are not allowed")
+		}
+		hostPart := beforeColon
+		if at := strings.LastIndex(hostPart, "@"); at >= 0 {
+			userinfo := hostPart[:at]
+			if strings.HasPrefix(userinfo, "-") {
+				return Info{}, errors.New("userinfo cannot start with -")
+			}
+			hostPart = hostPart[at+1:]
 		}
 		host = hostPart
 		path = raw[i+1:]
@@ -107,8 +118,14 @@ func Parse(raw string) (Info, error) {
 		return Info{}, errors.New("trailing dot in hostname")
 	}
 	hostWithoutPort := hostLower
-	if idx := strings.LastIndex(hostWithoutPort, ":"); idx >= 0 {
-		hostWithoutPort = hostWithoutPort[:idx]
+	if strings.Contains(raw, "://") {
+		idx := strings.LastIndex(hostWithoutPort, ":")
+		if idx >= 0 {
+			hostWithoutPort = hostWithoutPort[:idx]
+		}
+	}
+	if strings.Contains(hostWithoutPort, "..") {
+		return Info{}, errors.New("empty label in hostname")
 	}
 	if !hostRegex.MatchString(hostWithoutPort) {
 		return Info{}, errors.New("invalid hostname")
