@@ -1,0 +1,309 @@
+package approval
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"html/template"
+	"io"
+	"mime"
+	"net"
+	"net/http"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	// maxPostBody caps the POST body; the form carries one short field.
+	maxPostBody = 4 << 10
+	// maxLimiterKeys bounds RateLimiter memory.
+	maxLimiterKeys = 10000
+	// maxKeyBytes bounds a stored limiter key; longer keys are hashed.
+	maxKeyBytes = 128
+	pagePrefix  = "/a/"
+	secretLen   = 36 // canonical UUID text, see newUUID
+)
+
+type limiterEntry struct {
+	start time.Time
+	count int
+}
+
+// RateLimiter is a fixed-window per-key counter with bounded memory. A
+// limit <= 0 denies everything; a window <= 0 is replaced by one minute.
+type RateLimiter struct {
+	mu      sync.Mutex
+	limit   int
+	window  time.Duration
+	maxKeys int
+	now     func() time.Time
+	entries map[string]limiterEntry
+}
+
+func NewRateLimiter(limit int, window time.Duration) *RateLimiter {
+	if window <= 0 {
+		window = time.Minute
+	}
+	return &RateLimiter{
+		limit: limit, window: window, maxKeys: maxLimiterKeys, now: time.Now,
+		entries: map[string]limiterEntry{},
+	}
+}
+
+// Allow counts one request for key and reports whether it is within the
+// limit. When the table is full, expired windows are swept first; if it is
+// still full, unseen keys are denied (fail closed) rather than wiping the
+// counters of keys that are being limited.
+func (l *RateLimiter) Allow(key string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	e, ok := l.entries[key]
+	if ok && now.Sub(e.start) >= l.window {
+		ok = false
+	}
+	if !ok {
+		if _, tracked := l.entries[key]; !tracked && len(l.entries) >= l.maxKeys {
+			l.sweepLocked(now)
+			if len(l.entries) >= l.maxKeys {
+				return false
+			}
+		}
+		e = limiterEntry{start: now}
+	}
+	e.count++
+	l.entries[key] = e
+	return e.count <= l.limit
+}
+
+func (l *RateLimiter) sweepLocked(now time.Time) {
+	for k, e := range l.entries {
+		if now.Sub(e.start) >= l.window {
+			delete(l.entries, k)
+		}
+	}
+}
+
+// The page is the only place a human sees the full, untruncated Desc, so
+// every fact is rendered complete; html/template escapes all of it.
+var pageTmpl = template.Must(template.New("page").Parse(`<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>Approve action</title></head>
+<body>
+<h1>{{.Tool}}</h1>
+<p>Approval {{.ID}}</p>
+<p>Session {{.Session}}</p>
+<p>Expires <time datetime="{{.Expires}}">{{.Expires}}</time></p>
+<table>{{range .Facts}}<tr><th>{{.K}}</th><td><pre>{{.V}}</pre></td></tr>{{end}}</table>
+<form method="post">
+<button name="decision" value="approve">Approve</button>
+<button name="decision" value="deny">Deny</button>
+</form>
+</body></html>
+`))
+
+type fact struct{ K, V string }
+
+func setHeaders(w http.ResponseWriter) {
+	h := w.Header()
+	h.Set("Cache-Control", "no-store")
+	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Content-Security-Policy", "default-src 'none'; form-action 'self'; frame-ancestors 'none'")
+	h.Set("X-Robots-Tag", "noindex")
+}
+
+// respond writes a complete response with an explicit Content-Length so
+// responses of the same kind are byte-identical in headers and body.
+func respond(w http.ResponseWriter, code int, contentType string, body []byte) {
+	setHeaders(w)
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(code)
+	// A failed write means the client went away; nothing to recover.
+	_, _ = w.Write(body)
+}
+
+func plain(w http.ResponseWriter, code int, msg string) {
+	respond(w, code, "text/plain; charset=utf-8", []byte(msg+"\n"))
+}
+
+func notFound(w http.ResponseWriter) { plain(w, http.StatusNotFound, "not found") }
+
+// validSecret accepts only the exact shape newUUID produces, so malformed or
+// oversized input never reaches the lookup.
+func validSecret(s string) bool {
+	if len(s) != secretLen {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= '0' && c <= '9', c >= 'a' && c <= 'f':
+		case c == '-' && (i == 8 || i == 13 || i == 18 || i == 23):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// clientKey picks the rate-limit key: the clientIPHeader value if configured
+// and non-empty, else the host part of RemoteAddr. Overlong keys are hashed
+// so limiter memory stays bounded.
+func clientKey(r *http.Request, clientIPHeader string) string {
+	key := ""
+	if clientIPHeader != "" {
+		key = strings.TrimSpace(r.Header.Get(clientIPHeader))
+	}
+	if key == "" {
+		host, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			host = r.RemoteAddr
+		}
+		key = host
+	}
+	if len(key) > maxKeyBytes {
+		sum := sha256.Sum256([]byte(key))
+		key = "sha256:" + hex.EncodeToString(sum[:])
+	}
+	return key
+}
+
+// secretFromPath extracts the secret from /a/{secret}; ok is false for any
+// other path or a malformed secret.
+func secretFromPath(p string) (string, bool) {
+	s, found := strings.CutPrefix(p, pagePrefix)
+	if !found || !validSecret(s) {
+		return "", false
+	}
+	return s, true
+}
+
+// PageHandler serves GET and POST /a/{secret}. Every request is rate limited
+// before the secret is looked at, and every failure to match a live secret
+// (unknown, expired, decided, malformed, other path) yields the same 404.
+//
+// The page is reachable from the internet and from the sandbox, so the secret
+// is the only barrier: nothing is logged, and nothing echoes it. If
+// clientIPHeader is set (for example CF-Connecting-IP), the reverse proxy MUST
+// overwrite any client-supplied value of that header; otherwise a client can
+// pick its own rate-limit key.
+func (m *Manager) PageHandler(l *RateLimiter, clientIPHeader string) http.Handler {
+	if l == nil {
+		panic("approval: PageHandler requires a RateLimiter")
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !l.Allow(clientKey(r, clientIPHeader)) {
+			plain(w, http.StatusTooManyRequests, "too many requests")
+			return
+		}
+		switch r.Method {
+		case http.MethodGet, http.MethodHead:
+			m.servePage(w, r)
+		case http.MethodPost:
+			m.serveDecision(w, r)
+		default:
+			w.Header().Set("Allow", "GET, HEAD, POST")
+			plain(w, http.StatusMethodNotAllowed, "method not allowed")
+		}
+	})
+}
+
+func (m *Manager) servePage(w http.ResponseWriter, r *http.Request) {
+	secret, ok := secretFromPath(r.URL.Path)
+	if !ok {
+		notFound(w)
+		return
+	}
+	v, ok := m.LookupSecret(secret)
+	if !ok {
+		notFound(w)
+		return
+	}
+	keys := make([]string, 0, len(v.Desc.Facts))
+	for k := range v.Desc.Facts {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	facts := make([]fact, 0, len(keys))
+	for _, k := range keys {
+		facts = append(facts, fact{k, v.Desc.Facts[k]})
+	}
+	var buf bytes.Buffer
+	err := pageTmpl.Execute(&buf, map[string]any{
+		"Tool": v.Desc.Tool, "ID": v.ID, "Session": v.SessionID,
+		"Expires": v.ExpiresAt.UTC().Format(time.RFC3339), "Facts": facts,
+	})
+	if err != nil {
+		plain(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	respond(w, http.StatusOK, "text/html; charset=utf-8", buf.Bytes())
+}
+
+// parseDecision accepts exactly one field, decision, with exactly one value
+// of approve or deny.
+func parseDecision(body []byte) (approve bool, ok bool) {
+	vals, err := url.ParseQuery(string(body))
+	if err != nil || len(vals) != 1 {
+		return false, false
+	}
+	d := vals["decision"]
+	if len(d) != 1 {
+		return false, false
+	}
+	switch d[0] {
+	case "approve":
+		return true, true
+	case "deny":
+		return false, true
+	}
+	return false, false
+}
+
+func (m *Manager) serveDecision(w http.ResponseWriter, r *http.Request) {
+	secret, ok := secretFromPath(r.URL.Path)
+	if !ok {
+		notFound(w)
+		return
+	}
+	if _, ok := m.LookupSecret(secret); !ok {
+		notFound(w)
+		return
+	}
+	mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mt != "application/x-www-form-urlencoded" {
+		plain(w, http.StatusUnsupportedMediaType, "unsupported media type")
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxPostBody))
+	if err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			plain(w, http.StatusRequestEntityTooLarge, "request too large")
+			return
+		}
+		plain(w, http.StatusBadRequest, "bad request")
+		return
+	}
+	approve, ok := parseDecision(body)
+	if !ok {
+		plain(w, http.StatusBadRequest, "bad request")
+		return
+	}
+	if err := m.DecideSecret(secret, approve, "approval-page"); err != nil {
+		notFound(w)
+		return
+	}
+	if approve {
+		plain(w, http.StatusOK, "approved")
+		return
+	}
+	plain(w, http.StatusOK, "denied")
+}
