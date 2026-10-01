@@ -1085,14 +1085,13 @@ func TestCancelSessionCancelsOnlyThatSessionsPending(t *testing.T) {
 	if _, ok := m.LookupSecret(secretA); !ok {
 		t.Fatal("approval not reachable before CancelSession")
 	}
-	w1, w2 := waitAsync(a1, context.Background()), waitAsync(a2, context.Background())
+	// a1 has a waiter, a2 (reserved, never waited on) must not linger either.
+	w1 := waitAsync(a1, context.Background())
 	if got := m.CancelSession("sA"); got != 2 {
 		t.Fatalf("CancelSession = %d, want 2", got)
 	}
-	for _, ch := range []<-chan Result{w1, w2} {
-		if r := recvResult(t, ch); r.Outcome != Canceled || r.Channel != "session-revoked" {
-			t.Fatalf("result = %+v, want Canceled via session-revoked", r)
-		}
+	if r := recvResult(t, w1); r.Outcome != Canceled || r.Channel != "session-revoked" {
+		t.Fatalf("result = %+v, want Canceled via session-revoked", r)
 	}
 	if err := m.DecideID(a1.ID, true, "x"); !errors.Is(err, ErrNotPending) {
 		t.Fatalf("DecideID after CancelSession = %v", err)
@@ -1104,8 +1103,17 @@ func TestCancelSessionCancelsOnlyThatSessionsPending(t *testing.T) {
 	if len(views) != 1 || views[0].ID != b.ID {
 		t.Fatalf("pending = %+v, want only %s", views, b.ID)
 	}
+	m.mu.Lock()
+	ids, secrets := len(m.byID), len(m.bySecret)
+	m.mu.Unlock()
+	if ids != 1 || secrets != 1 {
+		t.Fatalf("canceled approvals still stored: %d ids, %d secrets", ids, secrets)
+	}
 	if got := m.CancelSession("sA"); got != 0 {
 		t.Fatalf("second CancelSession = %d, want 0", got)
+	}
+	if r := a2.Wait(context.Background()); r.Outcome != Canceled || r.Channel != "session-revoked" {
+		t.Fatalf("reserved approval = %+v, want Canceled via session-revoked", r)
 	}
 	if err := m.DecideID(b.ID, true, "x"); err != nil {
 		t.Fatalf("other session's approval: %v", err)
