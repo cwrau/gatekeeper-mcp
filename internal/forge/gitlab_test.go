@@ -204,7 +204,7 @@ func TestGitLabRejectsBeforeRunning(t *testing.T) {
 			t.Errorf("runner called: %v", f.calls)
 		}
 	}
-	for _, bad := range []remote.Info{{}, {Host: "gitlab.example.com"}, {Path: "a/b"}} {
+	for _, bad := range badRepos {
 		f := newFake(t, map[string]string{})
 		g := GitLab{R: f}
 		ctx := context.Background()
@@ -229,24 +229,29 @@ func TestGitLabRejectsBeforeRunning(t *testing.T) {
 func TestGitLabMergeArgv(t *testing.T) {
 	for _, method := range []string{"merge", "squash", "rebase"} {
 		t.Run(method, func(t *testing.T) {
-			f := newFake(t, map[string]string{"mr merge": "ok\n"})
+			f := newFake(t, map[string]string{"mr merge": "ok\n", "projects/example-group%2Fexample-project/merge_requests/7": `{"state":"merged"}`})
 			out, err := GitLab{R: f}.Merge(context.Background(), glRepo, 7, head1, method)
 			if err != nil || out != "ok" {
 				t.Fatalf("%q %v", out, err)
 			}
-			want := []string{"glab", "mr", "merge", "7", "--repo=" + glURLWant, "--sha=" + head1, "--yes"}
+			want := []string{"glab", "mr", "merge", "7", "--repo=" + glURLWant, "--sha=" + head1, "--yes", "--auto-merge=false"}
 			if method != "merge" {
 				want = append(want, "--"+method)
 			}
-			assertArgv(t, f.argv(-1), want)
+			if len(f.calls) != 2 {
+				t.Fatalf("calls = %v", f.calls)
+			}
+			assertArgv(t, f.argv(0), want)
+			assertArgv(t, f.argv(1), []string{"glab", "api", "--hostname=gitlab.example.com", "projects/example-group%2Fexample-project/merge_requests/7"})
 		})
 	}
-	f := newFake(t, map[string]string{"mr merge": "ok"})
+	f := newFake(t, map[string]string{"mr merge": "ok", "merge_requests/7": `{"state":"merged"}`})
 	port := remote.Info{Host: "git.example.com:8443", Path: "a/b"}
 	if _, err := (GitLab{R: f}).Merge(context.Background(), port, 7, head1, "squash"); err != nil {
 		t.Fatal(err)
 	}
-	assertArgv(t, f.argv(-1), []string{"glab", "mr", "merge", "7", "--repo=https://git.example.com:8443/a/b", "--sha=" + head1, "--yes", "--squash"})
+	assertArgv(t, f.argv(0), []string{"glab", "mr", "merge", "7", "--repo=https://git.example.com:8443/a/b", "--sha=" + head1, "--yes", "--auto-merge=false", "--squash"})
+	assertArgv(t, f.argv(1), []string{"glab", "api", "--hostname=git.example.com:8443", "projects/a%2Fb/merge_requests/7"})
 	sha256 := strings.Repeat("0123456789abcdef", 4)
 	if _, err := (GitLab{R: f}).Merge(context.Background(), glRepo, 7, sha256, "merge"); err != nil {
 		t.Fatalf("sha256 oid rejected: %v", err)
@@ -366,3 +371,113 @@ func TestGitLabRejectsNUL(t *testing.T) {
 		t.Fatalf("runner called: %v", f.calls)
 	}
 }
+
+func TestGitLabMergeVerifiesState(t *testing.T) {
+	const mrKey = "projects/example-group%2Fexample-project/merge_requests/7"
+	for _, state := range []string{"opened", "closed", "locked", "", "Merged"} {
+		t.Run("state="+state, func(t *testing.T) {
+			f := newFake(t, map[string]string{"mr merge": "Pipeline running, will merge when it succeeds\n", mrKey: `{"state":"` + state + `"}`})
+			out, err := GitLab{R: f}.Merge(context.Background(), glRepo, 7, head1, "squash")
+			if err == nil || out != "" {
+				t.Fatalf("out=%q err=%v", out, err)
+			}
+			if !strings.Contains(err.Error(), "not merged") || !strings.Contains(err.Error(), "pending") || !strings.Contains(err.Error(), strconv.Quote(state)) {
+				t.Fatalf("error does not say pending with observed state: %v", err)
+			}
+		})
+	}
+	t.Run("state check fails to run", func(t *testing.T) {
+		f := newFake(t, map[string]string{"mr merge": "ok"})
+		boom := errors.New("boom")
+		f.errs[mrKey] = boom
+		out, err := GitLab{R: f}.Merge(context.Background(), glRepo, 7, head1, "squash")
+		if !errors.Is(err, boom) || out != "" {
+			t.Fatalf("out=%q err=%v", out, err)
+		}
+	})
+	for name, in := range map[string]string{"garbled": `{"state":`, "empty": "", "duplicate": `{"state":"opened","state":"merged"}`, "missing": `{}`} {
+		t.Run("bad state output "+name, func(t *testing.T) {
+			f := newFake(t, map[string]string{"mr merge": "ok", mrKey: in})
+			if out, err := (GitLab{R: f}).Merge(context.Background(), glRepo, 7, head1, "squash"); err == nil || out != "" {
+				t.Fatalf("out=%q err=%v", out, err)
+			}
+		})
+	}
+	t.Run("merge failure skips the check", func(t *testing.T) {
+		f := newFake(t, map[string]string{})
+		f.errs["mr merge"] = errors.New("boom")
+		if _, err := (GitLab{R: f}).Merge(context.Background(), glRepo, 7, head1, "squash"); err == nil {
+			t.Fatal("accepted")
+		}
+		if len(f.calls) != 1 {
+			t.Fatalf("calls = %v", f.calls)
+		}
+	})
+}
+
+func TestGitLabQuickActionsRejected(t *testing.T) {
+	rejected := map[string]string{
+		"merge":                "/merge",
+		"approve":              "/approve",
+		"leading spaces":       "  /merge",
+		"leading tab":          "\t/approve",
+		"leading mixed ws":     " \t /merge",
+		"line three":           "looks good\n\n/merge\nthanks",
+		"cr separated":         "hello\r/merge",
+		"crlf":                 "hello\r\n/approve\r\n",
+		"vertical tab":         "hello\v/merge",
+		"form feed":            "hello\f/merge",
+		"next line U+0085":     "hello\u0085/merge",
+		"line separator":       "hello\u2028/merge",
+		"paragraph separator":  "hello\u2029/merge",
+		"after unicode space":  "\u00a0/merge",
+		"double slash":         "//merge",
+		"inside code fence":    "```\n/merge\n```",
+		"slash alone":          "/",
+		"with args":            "/assign @me\n",
+		"first of many":        "/merge\nsee src/a/b",
+		"cr then spaced slash": "x\r   /approve",
+	}
+	for name, body := range rejected {
+		t.Run(name, func(t *testing.T) {
+			f := newFake(t, map[string]string{"mr create": glCreateOut, "mr note": ""})
+			if _, err := (GitLab{R: f}).Create(context.Background(), glRepo, "t", body, "main", "x", false); err == nil || !strings.Contains(err.Error(), "quick action") {
+				t.Fatalf("Create: err = %v", err)
+			}
+			if err := (GitLab{R: f}).Comment(context.Background(), glRepo, 3, body); err == nil || !strings.Contains(err.Error(), "quick action") {
+				t.Fatalf("Comment: err = %v", err)
+			}
+			if len(f.calls) != 0 {
+				t.Fatalf("runner called: %v", f.calls)
+			}
+		})
+	}
+	allowed := map[string]string{
+		"mid-line slash": "use a/b here",
+		"path":           "see src/a/b",
+		"url":            "https://example.com/merge",
+		"trailing slash": "dir/",
+		"after text":     "merge /merge",
+		"blank lines":    "a\n\nb\r\n",
+	}
+	for name, body := range allowed {
+		t.Run("allowed "+name, func(t *testing.T) {
+			f := newFake(t, map[string]string{"mr create": glCreateOut, "mr note": ""})
+			if _, err := (GitLab{R: f}).Create(context.Background(), glRepo, "t", body, "main", "x", false); err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+			if err := (GitLab{R: f}).Comment(context.Background(), glRepo, 3, body); err != nil {
+				t.Fatalf("Comment: %v", err)
+			}
+		})
+	}
+	t.Run("title is not restricted", func(t *testing.T) {
+		f := newFake(t, map[string]string{"mr create": glCreateOut})
+		if _, err := (GitLab{R: f}).Create(context.Background(), glRepo, "/merge", "b", "main", "x", false); err != nil {
+			t.Fatal(err)
+		}
+		assertArgv(t, f.argv(-1), []string{"glab", "mr", "create", "--repo=" + glURLWant, "--source-branch=x", "--target-branch=main", "--title=/merge", "--description=b", "--yes"})
+	})
+}
+
+const glCreateOut = "https://gitlab.example.com/example-group/example-project/-/merge_requests/3\n"

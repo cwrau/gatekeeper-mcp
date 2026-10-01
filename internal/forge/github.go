@@ -79,8 +79,8 @@ func (g GitHub) Approvals(ctx context.Context, repo remote.Info, number int) (Re
 		rev.Problem = "PR author unknown"
 	case rev.HeadSHA == "":
 		rev.Problem = "PR head commit unknown"
-	case rev.Self == "":
-		rev.Problem = "authenticated host user unknown"
+	case rev.Self == "" || rev.Self == "null":
+		rev.Problem = "authenticated host user unknown (empty or null login)"
 	case len(*v.Reviews) >= maxGitHubReviews:
 		rev.Problem = "too many reviews to verify"
 	}
@@ -129,9 +129,25 @@ func (g GitHub) Merge(ctx context.Context, repo remote.Info, number int, headSHA
 	if err != nil {
 		return "", err
 	}
+	// A merge queue enqueues and exits 0 without merging.
+	vchk, err := g.R.Output(ctx, "gh", "pr", "view", strconv.Itoa(number), "--repo="+slug, "--json=state")
+	if err != nil {
+		return "", fmt.Errorf("merge command succeeded but state check failed: %w", err)
+	}
+	var v struct {
+		State string `json:"state"`
+	}
+	if err := decodeJSON(vchk, &v); err != nil {
+		return "", fmt.Errorf("merge command succeeded but state check failed: parse gh pr view: %w", err)
+	}
+	if v.State != "MERGED" {
+		return "", fmt.Errorf("PR #%d not merged: merge queued, pending or not completed (state %q): %s", number, v.State, strings.TrimSpace(string(out)))
+	}
 	return strings.TrimSpace(string(out)), nil
 }
 
+// Note: unlike GitLab, GitHub does not interpret slash commands in PR bodies or
+// comments, so no quick-action filtering is needed here.
 func (g GitHub) Create(ctx context.Context, repo remote.Info, title, body, base, head string, draft bool) (string, error) {
 	for field, s := range map[string]string{"title": title, "body": body, "base": base, "head": head} {
 		if err := checkNoNUL(field, s); err != nil {

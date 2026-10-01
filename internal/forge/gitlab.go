@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/cwrau/gatekeeper-mcp/internal/remote"
 )
@@ -106,6 +107,23 @@ func (g GitLab) Approvals(ctx context.Context, repo remote.Info, number int) (Re
 	return rev, nil
 }
 
+// checkNoQuickAction rejects a body in which any line starts (after optional
+// whitespace) with "/": GitLab would run such a line as a quick action (/merge,
+// /approve, ...) as the host user. Code fences and blockquotes do not hide a
+// quick action reliably, so every such line is rejected regardless of context.
+// Lines are split on \n, \r, \v, \f, U+0085, U+2028 and U+2029.
+func checkNoQuickAction(body string) error {
+	lines := strings.FieldsFunc(body, func(r rune) bool {
+		return strings.ContainsRune("\n\r\v\f\u0085\u2028\u2029", r)
+	})
+	for _, l := range lines {
+		if strings.HasPrefix(strings.TrimLeftFunc(l, unicode.IsSpace), "/") {
+			return errors.New("body line starts with '/': GitLab would run it as a quick action")
+		}
+	}
+	return nil
+}
+
 func (g GitLab) Merge(ctx context.Context, repo remote.Info, number int, headSHA, method string) (string, error) {
 	if err := checkNumber(number); err != nil {
 		return "", err
@@ -120,13 +138,23 @@ func (g GitLab) Merge(ctx context.Context, repo remote.Info, number int, headSHA
 	if err != nil {
 		return "", err
 	}
-	args := []string{"mr", "merge", strconv.Itoa(number), "--repo=" + u, "--sha=" + headSHA, "--yes"}
+	args := []string{"mr", "merge", strconv.Itoa(number), "--repo=" + u, "--sha=" + headSHA, "--yes", "--auto-merge=false"}
 	if method != "merge" {
 		args = append(args, "--"+method)
 	}
 	out, err := g.R.Output(ctx, "glab", args...)
 	if err != nil {
 		return "", err
+	}
+	// glab exits 0 when it only armed auto-merge or the merge is still pending.
+	var m struct {
+		State string `json:"state"`
+	}
+	if err := g.api(ctx, repo.Host, fmt.Sprintf("projects/%s/merge_requests/%d", url.PathEscape(repo.Path), number), &m); err != nil {
+		return "", fmt.Errorf("merge command succeeded but state check failed: %w", err)
+	}
+	if m.State != "merged" {
+		return "", fmt.Errorf("MR !%d not merged: merge pending or not completed (state %q): %s", number, m.State, strings.TrimSpace(string(out)))
 	}
 	return strings.TrimSpace(string(out)), nil
 }
@@ -137,6 +165,9 @@ func (g GitLab) Create(ctx context.Context, repo remote.Info, title, body, base,
 	}
 	if body == "-" {
 		return "", errors.New("glab treats a description of \"-\" as a request to open an editor")
+	}
+	if err := checkNoQuickAction(body); err != nil {
+		return "", err
 	}
 	for field, s := range map[string]string{"title": title, "body": body, "base": base, "head": head} {
 		if err := checkNoNUL(field, s); err != nil {
@@ -167,6 +198,9 @@ func (g GitLab) Comment(ctx context.Context, repo remote.Info, number int, body 
 	}
 	if body == "" {
 		return errors.New("comment body is empty")
+	}
+	if err := checkNoQuickAction(body); err != nil {
+		return err
 	}
 	u, err := glURL(repo)
 	if err != nil {

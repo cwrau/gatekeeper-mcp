@@ -15,6 +15,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/cwrau/gatekeeper-mcp/internal/remote"
@@ -116,7 +117,12 @@ func (OSRunner) Output(ctx context.Context, name string, args ...string) (out []
 // scrub replaces host paths, drops invalid UTF-8 and control characters, and
 // keeps at most maxErrMessage characters.
 func scrub(s, scratch string) string {
-	if home, ok := os.LookupEnv("HOME"); ok && home != "" && home != "/" {
+	for _, v := range []string{"XDG_CONFIG_HOME", "GH_CONFIG_DIR", "GLAB_CONFIG_DIR"} {
+		if dir := os.Getenv(v); dir != "" && dir != "/" {
+			s = strings.ReplaceAll(s, dir, "<config>")
+		}
+	}
+	if home := os.Getenv("HOME"); home != "" && home != "/" {
 		s = strings.ReplaceAll(s, home, "~")
 	}
 	s = strings.ReplaceAll(s, scratch, "<tmp>")
@@ -219,15 +225,24 @@ func checkNoNUL(field, s string) error {
 	return nil
 }
 
+// checkRepo re-validates a possibly hand-built Info by round-tripping it through
+// remote.Parse: it must come back unchanged (lowercase, no stray ":" etc).
 func checkRepo(r remote.Info) error {
 	if r.Host == "" || r.Path == "" {
 		return errors.New("repository host and path required")
+	}
+	parsed, err := remote.Parse("https://" + r.Host + "/" + r.Path)
+	if err != nil || parsed != r {
+		return fmt.Errorf("invalid repository %q", r.Host+"/"+r.Path)
 	}
 	return nil
 }
 
 // decodeJSON decodes exactly one JSON value, rejecting trailing data and
-// duplicate object keys (compared case-insensitively, like encoding/json matches).
+// duplicate object keys. Keys are compared after folding every rune to the
+// smallest rune of its unicode.SimpleFold orbit, which is the equivalence
+// encoding/json uses to match keys to struct fields (so "state", "State",
+// U+017F "ſtate" and U+212A "K" variants collide).
 func decodeJSON(b []byte, v any) error {
 	if err := rejectDuplicateKeys(b); err != nil {
 		return err
@@ -240,6 +255,18 @@ func decodeJSON(b []byte, v any) error {
 		return errors.New("trailing data after JSON value")
 	}
 	return nil
+}
+
+func foldKey(s string) string {
+	return strings.Map(func(r rune) rune {
+		lo := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			if f < lo {
+				lo = f
+			}
+		}
+		return lo
+	}, s)
 }
 
 func rejectDuplicateKeys(b []byte) error {
@@ -263,7 +290,7 @@ func rejectDuplicateKeys(b []byte) error {
 			top = stack[len(stack)-1]
 		}
 		if key, isStr := tok.(string); isStr && top != nil && top.obj && top.expectKey {
-			key = strings.ToLower(key)
+			key = foldKey(key)
 			if top.keys[key] {
 				return fmt.Errorf("duplicate JSON key %q", key)
 			}

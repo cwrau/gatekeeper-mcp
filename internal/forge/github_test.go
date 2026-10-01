@@ -210,6 +210,26 @@ func TestGitHubRejectsBeforeRunning(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "port") {
 		t.Fatalf("error not clear: %v", err)
 	}
+	for _, bad := range badRepos {
+		f := newFake(t, map[string]string{})
+		g := GitHub{R: f}
+		ctx := context.Background()
+		if _, err := g.Approvals(ctx, bad, 7); err == nil {
+			t.Errorf("Approvals(%+v) accepted", bad)
+		}
+		if _, err := g.Merge(ctx, bad, 7, head1, "squash"); err == nil {
+			t.Errorf("Merge(%+v) accepted", bad)
+		}
+		if _, err := g.Create(ctx, bad, "t", "b", "main", "x", false); err == nil {
+			t.Errorf("Create(%+v) accepted", bad)
+		}
+		if err := g.Comment(ctx, bad, 7, "hi"); err == nil {
+			t.Errorf("Comment(%+v) accepted", bad)
+		}
+		if len(f.calls) != 0 {
+			t.Errorf("runner called for %+v: %v", bad, f.calls)
+		}
+	}
 	for _, n := range []int{0, -1, -7} {
 		f := newFake(t, map[string]string{})
 		g := GitHub{R: f}
@@ -231,15 +251,19 @@ func TestGitHubRejectsBeforeRunning(t *testing.T) {
 func TestGitHubMergeArgv(t *testing.T) {
 	for _, method := range []string{"merge", "squash", "rebase"} {
 		t.Run(method, func(t *testing.T) {
-			f := newFake(t, map[string]string{"pr merge": " merged \n"})
+			f := newFake(t, map[string]string{"pr merge": " merged \n", "pr view": `{"state":"MERGED"}`})
 			out, err := GitHub{R: f}.Merge(context.Background(), repo, 7, head1, method)
 			if err != nil || out != "merged" {
 				t.Fatalf("%q %v", out, err)
 			}
-			assertArgv(t, f.argv(-1), []string{"gh", "pr", "merge", "7", "--repo=" + ghSlug, "--match-head-commit=" + head1, "--" + method})
+			if len(f.calls) != 2 {
+				t.Fatalf("calls = %v", f.calls)
+			}
+			assertArgv(t, f.argv(0), []string{"gh", "pr", "merge", "7", "--repo=" + ghSlug, "--match-head-commit=" + head1, "--" + method})
+			assertArgv(t, f.argv(1), []string{"gh", "pr", "view", "7", "--repo=" + ghSlug, "--json=state"})
 		})
 	}
-	f := newFake(t, map[string]string{"pr merge": "ok"})
+	f := newFake(t, map[string]string{"pr merge": "ok", "pr view": `{"state":"MERGED"}`})
 	sha256 := strings.Repeat("0123456789abcdef", 4)
 	if _, err := (GitHub{R: f}).Merge(context.Background(), repo, 7, sha256, "merge"); err != nil {
 		t.Fatalf("sha256 oid rejected: %v", err)
@@ -345,5 +369,57 @@ func TestGitHubRejectsNUL(t *testing.T) {
 	}
 	if len(f.calls) != 0 {
 		t.Fatalf("runner called: %v", f.calls)
+	}
+}
+
+func TestGitHubMergeVerifiesState(t *testing.T) {
+	for _, state := range []string{"OPEN", "CLOSED", "", "merged"} {
+		t.Run("state="+state, func(t *testing.T) {
+			f := newFake(t, map[string]string{"pr merge": "added to the merge queue\n", "pr view": `{"state":"` + state + `"}`})
+			out, err := GitHub{R: f}.Merge(context.Background(), repo, 7, head1, "squash")
+			if err == nil || out != "" {
+				t.Fatalf("out=%q err=%v", out, err)
+			}
+			if !strings.Contains(err.Error(), "not merged") || !strings.Contains(err.Error(), strconv.Quote(state)) {
+				t.Fatalf("error does not say pending with observed state: %v", err)
+			}
+		})
+	}
+	t.Run("state check fails to run", func(t *testing.T) {
+		f := newFake(t, map[string]string{"pr merge": "ok"})
+		boom := errors.New("boom")
+		f.errs["pr view"] = boom
+		f.responses["pr view"] = ""
+		out, err := GitHub{R: f}.Merge(context.Background(), repo, 7, head1, "squash")
+		if !errors.Is(err, boom) || out != "" {
+			t.Fatalf("out=%q err=%v", out, err)
+		}
+	})
+	for name, in := range map[string]string{"garbled": `{"state":`, "empty": "", "duplicate": `{"state":"OPEN","state":"MERGED"}`, "missing": `{}`} {
+		t.Run("bad state output "+name, func(t *testing.T) {
+			f := newFake(t, map[string]string{"pr merge": "ok", "pr view": in})
+			if out, err := (GitHub{R: f}).Merge(context.Background(), repo, 7, head1, "squash"); err == nil || out != "" {
+				t.Fatalf("out=%q err=%v", out, err)
+			}
+		})
+	}
+	t.Run("merge failure skips the check", func(t *testing.T) {
+		f := newFake(t, map[string]string{})
+		f.errs["pr merge"] = errors.New("boom")
+		if _, err := (GitHub{R: f}).Merge(context.Background(), repo, 7, head1, "squash"); err == nil {
+			t.Fatal("accepted")
+		}
+		if len(f.calls) != 1 {
+			t.Fatalf("calls = %v", f.calls)
+		}
+	})
+}
+
+func TestGitHubRejectsNullSelf(t *testing.T) {
+	f := ghFake(t, view("alice", head1, "OPEN", review("bob", "APPROVED", head1)))
+	f.responses["api --hostname=github.com user"] = "null\n"
+	got, err := GitHub{R: f}.Approvals(context.Background(), repo, 7)
+	if err != nil || got.Problem == "" || CheckFourEyes(got) == nil {
+		t.Fatalf("%+v %v", got, err)
 	}
 }
