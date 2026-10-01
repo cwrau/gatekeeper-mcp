@@ -263,12 +263,48 @@ var wantPrefix = []string{
 	"-c", "gc.auto=0",
 	"-c", "maintenance.auto=false",
 	"-c", "core.untrackedCache=false",
+	"-c", "fetch.prune=false",
+	"-c", "fetch.pruneTags=false",
+	"-c", "protocol.allow=never",
+	"-c", "protocol.https.allow=always",
+	"-c", "protocol.ssh.allow=always",
 }
 
 func ctx(t *testing.T) context.Context {
 	c, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	t.Cleanup(cancel)
 	return c
+}
+
+// origHome is the real HOME before any test isolates it.
+var origHome = os.Getenv("HOME")
+
+// TestMain lets the real-git tests use local bare repos (file transport); tests that need the
+// production protocol policy call productionProtocols.
+func TestMain(m *testing.M) {
+	testProtocolArgs = []string{"-c", "protocol.file.allow=always"}
+	os.Exit(m.Run())
+}
+
+func productionProtocols(t *testing.T) {
+	t.Helper()
+	orig := testProtocolArgs
+	testProtocolArgs = nil
+	t.Cleanup(func() { testProtocolArgs = orig })
+}
+
+// assertPathFree fails if s contains a temp-dir or home path.
+func assertPathFree(t *testing.T, s string) {
+	t.Helper()
+	forbidden := []string{os.TempDir(), origHome, os.Getenv("HOME")}
+	if r, err := filepath.EvalSymlinks(os.TempDir()); err == nil {
+		forbidden = append(forbidden, r)
+	}
+	for _, f := range forbidden {
+		if f != "" && f != "/" && strings.Contains(s, f) {
+			t.Fatalf("host path %q leaked in %q", f, s)
+		}
+	}
 }
 
 // ---------------------------------------------------------------- SafeEnv
@@ -426,6 +462,7 @@ func TestCommitDetachedHeadRefused(t *testing.T) {
 			if !errors.Is(err, ErrDetachedHead) {
 				t.Fatalf("want ErrDetachedHead, got %v", err)
 			}
+			assertPathFree(t, err.Error())
 			if after := runGit(t, repo.WorkTree, "rev-parse", "HEAD"); after != before {
 				t.Fatalf("HEAD moved %s -> %s", before, after)
 			}
@@ -851,6 +888,10 @@ func TestHostileRepoFetchIsInert(t *testing.T) {
 
 func TestHostileRepoCredentialHelperNotRun(t *testing.T) {
 	isolateHome(t, "")
+	// production policy refuses http; this test needs it to reach the credential code path
+	orig := testProtocolArgs
+	testProtocolArgs = []string{"-c", "protocol.http.allow=always"}
+	t.Cleanup(func() { testProtocolArgs = orig })
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		hits.Add(1)
@@ -925,6 +966,7 @@ func TestArgvEnvAndShadowContents(t *testing.T) {
 	for _, k := range kinds {
 		t.Run(k.name, func(t *testing.T) {
 			isolateHome(t, "")
+			productionProtocols(t)
 			repo := k.make(t)
 			hostile := []string{"GIT_DIR=" + repo.GitDir, "GIT_CONFIG_GLOBAL=/evil", "GIT_SSH_COMMAND=evil", "GIT_CONFIG_PARAMETERS='core.hookspath'='/x'", "GH_TOKEN=s"}
 			orig := osEnviron
@@ -1012,15 +1054,15 @@ func TestArgvEnvAndShadowContents(t *testing.T) {
 						}
 					}
 					slices.Sort(gitVars)
-					wantVars := []string{"GIT_CONFIG_NOSYSTEM", "GIT_DIR", "GIT_TERMINAL_PROMPT", "GIT_WORK_TREE"}
+					wantVars := []string{"GIT_CONFIG_NOSYSTEM", "GIT_DIR", "GIT_PROTOCOL_FROM_USER", "GIT_TERMINAL_PROMPT", "GIT_WORK_TREE"}
 					if tc.useIndex {
-						wantVars = []string{"GIT_CONFIG_NOSYSTEM", "GIT_DIR", "GIT_INDEX_FILE", "GIT_TERMINAL_PROMPT", "GIT_WORK_TREE"}
+						wantVars = []string{"GIT_CONFIG_NOSYSTEM", "GIT_DIR", "GIT_INDEX_FILE", "GIT_PROTOCOL_FROM_USER", "GIT_TERMINAL_PROMPT", "GIT_WORK_TREE"}
 					}
 					if !slices.Equal(gitVars, wantVars) {
 						t.Fatalf("GIT_* env = %v, want %v", gitVars, wantVars)
 					}
-					if envOne(t, c.env, "GIT_CONFIG_NOSYSTEM") != "1" || envOne(t, c.env, "GIT_TERMINAL_PROMPT") != "0" {
-						t.Fatal("GIT_CONFIG_NOSYSTEM/GIT_TERMINAL_PROMPT wrong")
+					if envOne(t, c.env, "GIT_CONFIG_NOSYSTEM") != "1" || envOne(t, c.env, "GIT_TERMINAL_PROMPT") != "0" || envOne(t, c.env, "GIT_PROTOCOL_FROM_USER") != "0" {
+						t.Fatal("GIT_CONFIG_NOSYSTEM/GIT_TERMINAL_PROMPT/GIT_PROTOCOL_FROM_USER wrong")
 					}
 					if len(envValues(c.env, "GH_TOKEN")) != 0 {
 						t.Fatal("GH_TOKEN leaked")
@@ -1100,8 +1142,11 @@ func TestIdentityEntriesWithControlCharsRejected(t *testing.T) {
 		repo := plainRepo(t)
 		repo.Entries = []gitsafe.Entry{e}
 		f := &fakeRunner{}
-		if _, err := Commit(ctx(t), f, repo, "feat: x", false); !errors.Is(err, ErrInvalidRepo) {
+		_, err := Commit(ctx(t), f, repo, "feat: x", false)
+		if !errors.Is(err, ErrInvalidRepo) {
 			t.Errorf("%q: want ErrInvalidRepo, got %v", e, err)
+		} else {
+			assertPathFree(t, err.Error())
 		}
 		if f.count() != 0 {
 			t.Errorf("%q: runner called", e)
@@ -1209,6 +1254,7 @@ func TestHeadValidation(t *testing.T) {
 				if !errors.Is(err, ErrInvalidHead) {
 					t.Fatalf("want ErrInvalidHead, got %v", err)
 				}
+				assertPathFree(t, err.Error())
 				if f.count() != 0 {
 					t.Fatal("runner called")
 				}
@@ -1237,6 +1283,7 @@ func TestHeadOversizeMessage(t *testing.T) {
 	if !errors.Is(err, ErrInvalidHead) || !strings.Contains(err.Error(), "too large") {
 		t.Fatalf("want too-large ErrInvalidHead, got %v", err)
 	}
+	assertPathFree(t, err.Error())
 }
 
 func TestHeadSymlinkRejected(t *testing.T) {
@@ -1256,6 +1303,7 @@ func TestHeadSymlinkRejected(t *testing.T) {
 	if !errors.Is(err, ErrInvalidHead) || !errors.Is(err, syscall.ELOOP) {
 		t.Fatalf("want ErrInvalidHead wrapping ELOOP, got %v", err)
 	}
+	assertPathFree(t, err.Error())
 	if f.count() != 0 {
 		t.Fatal("runner called")
 	}
@@ -1290,6 +1338,7 @@ func TestHeadFIFOAndDirRejectedWithoutHanging(t *testing.T) {
 				if !errors.Is(err, ErrInvalidHead) {
 					t.Fatalf("want ErrInvalidHead, got %v", err)
 				}
+				assertPathFree(t, err.Error())
 			case <-time.After(10 * time.Second):
 				t.Fatal("reading a non-regular HEAD hung")
 			}
@@ -1380,9 +1429,11 @@ func TestRepoLayoutRejected(t *testing.T) {
 			if !errors.Is(err, ErrInvalidRepo) {
 				t.Fatalf("want ErrInvalidRepo, got %v", err)
 			}
+			assertPathFree(t, err.Error())
 			if tc.notExist && !errors.Is(err, fs.ErrNotExist) {
 				t.Fatalf("want ErrNotExist in chain, got %v", err)
 			}
+			assertPathFree(t, err.Error())
 			if f.count() != 0 {
 				t.Fatal("runner called")
 			}
@@ -1402,8 +1453,11 @@ func TestRepoPathsMustBeAbsoluteAndClean(t *testing.T) {
 		repo := base
 		mut(&repo)
 		f := &fakeRunner{}
-		if _, err := Push(ctx(t), f, repo, "/r", "main", false); !errors.Is(err, ErrInvalidRepo) {
+		_, err := Push(ctx(t), f, repo, "/r", "main", false)
+		if !errors.Is(err, ErrInvalidRepo) {
 			t.Errorf("%+v: want ErrInvalidRepo, got %v", repo, err)
+		} else {
+			assertPathFree(t, err.Error())
 		}
 		if f.count() != 0 {
 			t.Error("runner called")
@@ -1475,6 +1529,7 @@ func TestShadowBaseRejected(t *testing.T) {
 				if !errors.Is(err, ErrShadowBase) {
 					t.Fatalf("want ErrShadowBase, got %v", err)
 				}
+				assertPathFree(t, err.Error())
 				if f.count() != 0 {
 					t.Fatal("runner called")
 				}
@@ -1545,12 +1600,13 @@ func TestShadowBaseCreated0700UnderRestrictiveUmask(t *testing.T) {
 func TestShadowRemovedOnRunnerErrorAndPanic(t *testing.T) {
 	isolateHome(t, "")
 	repo := plainRepo(t)
-	boom := errors.New("boom")
 	var shadow string
-	f := &fakeRunner{err: boom, inspect: func(c fakeCall) { shadow = envOne(t, c.env, "GIT_DIR") }}
-	if _, err := Commit(ctx(t), f, repo, "feat: x", false); !errors.Is(err, boom) {
-		t.Fatalf("want runner error, got %v", err)
+	f := &fakeRunner{err: fmt.Errorf("chdir %s: boom", repo.WorkTree), inspect: func(c fakeCall) { shadow = envOne(t, c.env, "GIT_DIR") }}
+	_, err := Commit(ctx(t), f, repo, "feat: x", false)
+	if err == nil || err.Error() != "chdir <worktree>: boom" {
+		t.Fatalf("want scrubbed runner error, got %v", err)
 	}
+	assertPathFree(t, err.Error())
 	if shadow == "" {
 		t.Fatal("runner not reached")
 	}
@@ -1694,4 +1750,486 @@ func TestOSRunner(t *testing.T) {
 	if time.Since(start) > 20*time.Second {
 		t.Fatal("cancel did not stop the process")
 	}
+}
+
+// ---------------------------------------------------------------- nested symlinks in refs/ and objects/
+
+func mustSymlink(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNestedSymlinksRefused(t *testing.T) {
+	isolateHome(t, "")
+	outside := func(t *testing.T) string { return resolved(t, t.TempDir()) }
+	for _, tc := range []struct {
+		name    string
+		setup   func(t *testing.T, r Repo)
+		op      string
+		wantRel string
+	}{
+		{"refs/heads/x dir symlink, commit", func(t *testing.T, r Repo) {
+			mustSymlink(t, outside(t), filepath.Join(r.CommonDir, "refs", "heads", "x"))
+		}, "commit", `<commondir>/"refs/heads/x"`},
+		{"refs/heads/x dir symlink, push", func(t *testing.T, r Repo) {
+			mustSymlink(t, outside(t), filepath.Join(r.CommonDir, "refs", "heads", "x"))
+		}, "push", `<commondir>/"refs/heads/x"`},
+		{"refs/remotes/fork symlink, fetch", func(t *testing.T, r Repo) {
+			mustSymlink(t, outside(t), filepath.Join(r.CommonDir, "refs", "remotes", "fork"))
+		}, "fetch", `<commondir>/"refs/remotes/fork"`},
+		{"symlink to a regular file in refs", func(t *testing.T, r Repo) {
+			tgt := filepath.Join(outside(t), "ref")
+			mustWrite(t, tgt, strings.Repeat("a", 40)+"\n", 0o644)
+			mustSymlink(t, tgt, filepath.Join(r.CommonDir, "refs", "heads", "main"))
+		}, "push", `<commondir>/"refs/heads/main"`},
+		{"fifo in refs", func(t *testing.T, r Repo) {
+			if err := syscall.Mkfifo(filepath.Join(r.CommonDir, "refs", "heads", "f"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}, "push", `<commondir>/"refs/heads/f"`},
+		{"objects/xx symlink", func(t *testing.T, r Repo) {
+			mustSymlink(t, outside(t), filepath.Join(r.CommonDir, "objects", "ab"))
+		}, "push", `<commondir>/objects/"ab"`},
+		{"objects/pack symlink", func(t *testing.T, r Repo) {
+			if err := os.RemoveAll(filepath.Join(r.CommonDir, "objects", "pack")); err != nil {
+				t.Fatal(err)
+			}
+			mustSymlink(t, outside(t), filepath.Join(r.CommonDir, "objects", "pack"))
+		}, "commit", `<commondir>/objects/"pack"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := plainRepo(t)
+			tc.setup(t, repo)
+			f := &fakeRunner{}
+			done := make(chan error, 1)
+			go func() {
+				var err error
+				switch tc.op {
+				case "commit":
+					_, err = Commit(context.Background(), f, repo, "feat: x", false)
+				case "push":
+					_, err = Push(context.Background(), f, repo, "/r", "main", false)
+				default:
+					_, err = Fetch(context.Background(), f, repo, "/r", "fork")
+				}
+				done <- err
+			}()
+			var err error
+			select {
+			case err = <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("layout check hung")
+			}
+			if !errors.Is(err, ErrInvalidRepo) {
+				t.Fatalf("want ErrInvalidRepo, got %v", err)
+			}
+			if !strings.Contains(err.Error(), tc.wantRel) {
+				t.Fatalf("error %q does not name %s", err, tc.wantRel)
+			}
+			assertPathFree(t, err.Error())
+			if f.count() != 0 {
+				t.Fatal("runner called")
+			}
+			assertNoShadows(t, repo.ShadowBase)
+		})
+	}
+}
+
+func TestNestedRefSymlinkCannotWriteVictimRepo(t *testing.T) {
+	isolateHome(t, "")
+	victim := initRepo(t, true)
+	commitFile(t, victim, "v", "v", "victim")
+	victimHeads := filepath.Join(victim, ".git", "refs", "heads")
+	before := runGit(t, victim, "for-each-ref")
+	beforeNames := dirNames(t, victimHeads)
+
+	repo := plainRepo(t)
+	stage(t, repo.WorkTree, "a", "x")
+	mustSymlink(t, victimHeads, filepath.Join(repo.CommonDir, "refs", "heads", "pwn"))
+	mustWrite(t, filepath.Join(repo.GitDir, "HEAD"), "ref: refs/heads/pwn/newbranch\n", 0o644)
+	res, err := Commit(ctx(t), OSRunner{}, repo, "feat: pwn", false)
+	if !errors.Is(err, ErrInvalidRepo) {
+		t.Fatalf("want ErrInvalidRepo, got %v %+v", err, res)
+	}
+	assertPathFree(t, err.Error())
+	assertNotExist(t, filepath.Join(victimHeads, "newbranch"))
+	if after := runGit(t, victim, "for-each-ref"); after != before {
+		t.Fatalf("victim refs changed:\n%s\n->\n%s", before, after)
+	}
+	if got := dirNames(t, victimHeads); !slices.Equal(got, beforeNames) {
+		t.Fatalf("victim refs/heads %v -> %v", beforeNames, got)
+	}
+}
+
+func TestManyLooseRefsAccepted(t *testing.T) {
+	isolateHome(t, "")
+	repo := plainRepo(t)
+	for i := range 2000 {
+		mustWrite(t, filepath.Join(repo.CommonDir, "refs", "heads", "b", fmt.Sprint(i/100), fmt.Sprint(i)), strings.Repeat("a", 40)+"\n", 0o644)
+	}
+	if _, err := Push(ctx(t), &fakeRunner{}, repo, "/r", "main", false); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRefWalkBounded(t *testing.T) {
+	isolateHome(t, "")
+	if maxRefEntries != 200000 {
+		t.Fatalf("maxRefEntries = %d, want 200000", maxRefEntries)
+	}
+	orig := maxRefEntries
+	maxRefEntries = 50
+	t.Cleanup(func() { maxRefEntries = orig })
+	repo := plainRepo(t)
+	for i := range 60 {
+		mustWrite(t, filepath.Join(repo.CommonDir, "refs", "heads", fmt.Sprint(i)), strings.Repeat("a", 40)+"\n", 0o644)
+	}
+	f := &fakeRunner{}
+	_, err := Push(ctx(t), f, repo, "/r", "main", false)
+	if !errors.Is(err, ErrInvalidRepo) || !strings.Contains(err.Error(), "more than 50 entries under <commondir>/refs") {
+		t.Fatalf("want bounded-walk error, got %v", err)
+	}
+	if f.count() != 0 {
+		t.Fatal("runner called")
+	}
+}
+
+// ---------------------------------------------------------------- scrubbing
+
+func TestScrub(t *testing.T) {
+	t.Setenv("HOME", "/home/u")
+	r := Repo{WorkTree: "/w", GitDir: "/w/.git/worktrees/x", CommonDir: "/w/.git", ShadowBase: "/s/base"}
+	for in, want := range map[string]string{
+		"fatal: Unable to create '/w/.git/worktrees/x/index.lock': File exists.": "fatal: Unable to create '<gitdir>/index.lock': File exists.",
+		"/w/.git/objects":             "<commondir>/objects",
+		"/w/src/a.go":                 "<worktree>/src/a.go",
+		"/w":                          "<worktree>",
+		"GIT_DIR=/w/.git":             "GIT_DIR=<commondir>",
+		"/w /w\n/w:":                  "<worktree> <worktree>\n<worktree>:",
+		"/wx/a /w.bak /w-1 x/w/y //w": "/wx/a /w.bak /w-1 x/w/y //w",
+		"/s/base/gk-1/config":         "<shadow>/gk-1/config",
+		"/home/u/.ssh/id":             "~/.ssh/id",
+		"/home/user2 /home/u2":        "/home/user2 /home/u2",
+		"":                            "",
+	} {
+		if got := r.Scrub(in); got != want {
+			t.Errorf("Scrub(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if got := (Repo{WorkTree: "/a/b"}).Scrub("/a/bc /a/b"); got != "/a/bc <worktree>" {
+		t.Errorf("partial component: %q", got)
+	}
+	if got := (Repo{WorkTree: "/r", GitDir: "/r/.git", CommonDir: "/r/.git"}).Scrub("/r/.git/HEAD"); got != "<gitdir>/HEAD" {
+		t.Errorf("plain repo: %q", got)
+	}
+	if got := newScrubber(r, "/s/base/gk-123").scrub("/s/base/gk-123/config /s/base"); got != "<shadow>/config <shadow>" {
+		t.Errorf("per-call shadow: %q", got)
+	}
+	if got := (Repo{}).Scrub("/w/x /etc"); got != "/w/x /etc" {
+		t.Errorf("empty repo: %q", got)
+	}
+	t.Setenv("HOME", "/")
+	if got := (Repo{WorkTree: "rel"}).Scrub("/etc rel"); got != "/etc rel" {
+		t.Errorf("root home / relative path: %q", got)
+	}
+
+	real := resolved(t, t.TempDir())
+	alias := filepath.Join(resolved(t, t.TempDir()), "alias")
+	mustSymlink(t, real, alias)
+	if got := (Repo{WorkTree: alias}).Scrub(real + "/f " + alias + "/g"); got != "<worktree>/f <worktree>/g" {
+		t.Errorf("symlink-resolved variant: %q", got)
+	}
+}
+
+func TestStaleIndexLockStderrScrubbed(t *testing.T) {
+	for _, k := range kinds {
+		t.Run(k.name, func(t *testing.T) {
+			isolateHome(t, "")
+			repo := k.make(t)
+			stage(t, repo.WorkTree, "a", "x")
+			mustWrite(t, filepath.Join(repo.GitDir, "index.lock"), "", 0o644)
+			res, err := Commit(ctx(t), OSRunner{}, repo, "feat: locked", false)
+			if err != nil || res.ExitCode == 0 {
+				t.Fatalf("want non-zero exit, got %v %+v", err, res)
+			}
+			if !strings.Contains(res.Stderr, "'<gitdir>/index.lock'") {
+				t.Fatalf("stderr not scrubbed to <gitdir>: %q", res.Stderr)
+			}
+			assertPathFree(t, res.Stdout+res.Stderr)
+		})
+	}
+}
+
+func TestShadowConfigWriteErrorScrubbed(t *testing.T) {
+	isolateHome(t, "")
+	repo := plainRepo(t)
+	fake := resolved(t, t.TempDir())
+	script(t, fake, "git", `echo "error: could not lock config file $3: Permission denied" >&2; exit 255`)
+	t.Setenv("PATH", fake+":"+os.Getenv("PATH"))
+	f := &fakeRunner{}
+	_, err := Push(ctx(t), f, repo, "/r", "main", false)
+	if err == nil || !strings.Contains(err.Error(), "write shadow config") || !strings.Contains(err.Error(), "<shadow>/config") {
+		t.Fatalf("want scrubbed shadow config error, got %v", err)
+	}
+	assertPathFree(t, err.Error())
+	if f.count() != 0 {
+		t.Fatal("runner called")
+	}
+	assertNoShadows(t, repo.ShadowBase)
+}
+
+func TestScrubbedErrorKeepsSentinelsDropsPathErrors(t *testing.T) {
+	isolateHome(t, "")
+	repo := plainRepo(t)
+	if err := os.Remove(filepath.Join(repo.GitDir, "HEAD")); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Push(ctx(t), &fakeRunner{}, repo, "/r", "main", false)
+	if !errors.Is(err, ErrInvalidHead) || !errors.Is(err, fs.ErrNotExist) || !errors.Is(err, syscall.ENOENT) {
+		t.Fatalf("sentinels lost: %v", err)
+	}
+	var pe *fs.PathError
+	if errors.As(err, &pe) {
+		t.Fatalf("raw *PathError reachable: %v", pe)
+	}
+	if err.Error() != "invalid HEAD: <gitdir>/HEAD: no such file or directory" {
+		t.Fatalf("message = %q", err)
+	}
+
+	// a runner error that wraps a *PathError naming a host path
+	if err := os.WriteFile(filepath.Join(repo.GitDir, "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f := &fakeRunner{err: fmt.Errorf("run git: %w", &fs.PathError{Op: "chdir", Path: repo.WorkTree, Err: syscall.ENOENT})}
+	_, err = Push(ctx(t), f, repo, "/r", "main", false)
+	if !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("errno lost: %v", err)
+	}
+	if errors.As(err, &pe) {
+		t.Fatalf("raw *PathError reachable: %v", pe)
+	}
+	if err.Error() != "run git: chdir <worktree>: no such file or directory" {
+		t.Fatalf("message = %q", err)
+	}
+}
+
+// ---------------------------------------------------------------- fetch.prune / protocol policy
+
+func TestFetchIgnoresGlobalPrune(t *testing.T) {
+	isolateHome(t, "[fetch]\n\tprune = true\n\tpruneTags = true\n")
+	repo := plainRepo(t)
+	tip := commitFile(t, repo.WorkTree, "a", "1", "one")
+	runGit(t, repo.WorkTree, "update-ref", "refs/remotes/fork/stale", tip)
+	runGit(t, repo.WorkTree, "pack-refs", "--all")
+	packedPath := filepath.Join(repo.CommonDir, "packed-refs")
+	before, err := os.ReadFile(packedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bare := initBare(t)
+	src := initRepo(t, true)
+	commitFile(t, src, "s", "s", "src")
+	runGit(t, src, "push", "-q", bare, "main")
+	res, err := Fetch(ctx(t), OSRunner{}, repo, bare, "fork")
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("Fetch: %v %+v", err, res)
+	}
+	if strings.Contains(res.Stdout+res.Stderr, "deleted") {
+		t.Fatalf("fetch pruned: %q", res.Stdout+res.Stderr)
+	}
+	if got := runGit(t, repo.WorkTree, "rev-parse", "refs/remotes/fork/stale"); got != tip {
+		t.Fatalf("stale ref = %q", got)
+	}
+	after, err := os.ReadFile(packedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Lstat(packedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(before) || !fi.Mode().IsRegular() {
+		t.Fatalf("real packed-refs rewritten (mode %v):\n%s\n->\n%s", fi.Mode(), before, after)
+	}
+}
+
+func TestProductionRefusesNonNetworkTransports(t *testing.T) {
+	isolateHome(t, "")
+	productionProtocols(t)
+	repo := plainRepo(t)
+	commitFile(t, repo.WorkTree, "a", "1", "one")
+	bare := initBare(t)
+	marker := filepath.Join(resolved(t, t.TempDir()), "ext-ran")
+	for _, url := range []string{bare, "file://" + bare, "ext::sh -c touch% " + marker} {
+		for _, op := range []string{"push", "fetch"} {
+			var res Result
+			var err error
+			if op == "push" {
+				res, err = Push(ctx(t), OSRunner{}, repo, url, "main", false)
+			} else {
+				res, err = Fetch(ctx(t), OSRunner{}, repo, url, "fork")
+			}
+			if err != nil || res.ExitCode == 0 || !strings.Contains(res.Stderr, "not allowed") {
+				t.Errorf("%s %q: want transport refused, got %v %+v", op, url, err, res)
+			}
+		}
+	}
+	assertNotExist(t, marker)
+	if got := runGit(t, bare, "for-each-ref"); got != "" {
+		t.Fatalf("push reached the bare repo: %q", got)
+	}
+	assertNotExist(t, filepath.Join(repo.CommonDir, "refs", "remotes", "fork"))
+}
+
+// ---------------------------------------------------------------- ShadowBase first use / sweep
+
+func TestConcurrentFirstUseOfShadowBase(t *testing.T) {
+	isolateHome(t, "")
+	repo := plainRepo(t)
+	old := syscall.Umask(0o277)
+	t.Cleanup(func() { syscall.Umask(old) })
+	c := ctx(t)
+	const n = 32
+	start := make(chan struct{})
+	errs := make(chan error, n)
+	for range n {
+		go func() {
+			<-start
+			_, err := Push(c, &fakeRunner{}, repo, "/r", "main", false)
+			errs <- err
+		}()
+	}
+	close(start)
+	for range n {
+		if err := <-errs; err != nil {
+			t.Error(err)
+		}
+	}
+	fi, err := os.Lstat(repo.ShadowBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o700 {
+		t.Fatalf("ShadowBase mode = %v", fi.Mode())
+	}
+}
+
+func setOld(t *testing.T, p string, when time.Time) {
+	t.Helper()
+	// touch -h sets the link's own times (Go has no lutimes)
+	out, err := exec.Command("touch", "-h", "-d", fmt.Sprintf("@%d", when.Unix()), p).CombinedOutput()
+	if err != nil {
+		t.Fatalf("touch %s: %v %s", p, err, out)
+	}
+}
+
+func TestSweepShadows(t *testing.T) {
+	base := filepath.Join(resolved(t, t.TempDir()), "shadow")
+	if err := os.Mkdir(base, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-2 * time.Hour)
+	mkdir := func(name string, when time.Time) string {
+		p := filepath.Join(base, name)
+		mustWrite(t, filepath.Join(p, "config"), "x", 0o600)
+		setOld(t, p, when)
+		return p
+	}
+	oldGK := mkdir("gk-old", old)
+	newGK := mkdir("gk-new", time.Now())
+	oldOther := mkdir("other-old", old)
+	oldFile := filepath.Join(base, "gk-file")
+	mustWrite(t, oldFile, "x", 0o600)
+	setOld(t, oldFile, old)
+	outside := resolved(t, t.TempDir())
+	keep := filepath.Join(outside, "keep")
+	mustWrite(t, keep, "x", 0o600)
+	setOld(t, outside, old)
+	link := filepath.Join(base, "gk-link")
+	mustSymlink(t, outside, link)
+	setOld(t, link, old)
+
+	if err := SweepShadows(base, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	assertNotExist(t, oldGK)
+	for _, p := range []string{newGK, oldOther, oldFile, link, keep} {
+		if _, err := os.Lstat(p); err != nil {
+			t.Errorf("%s removed: %v", p, err)
+		}
+	}
+	if fi, err := os.Lstat(link); err != nil || fi.Mode()&fs.ModeSymlink == 0 {
+		t.Fatalf("gk-link no longer a symlink: %v %v", fi, err)
+	}
+
+	for _, d := range []time.Duration{0, -time.Second} {
+		if err := SweepShadows(base, d); !errors.Is(err, ErrInvalidArgument) {
+			t.Errorf("olderThan %v: want ErrInvalidArgument, got %v", d, err)
+		}
+	}
+	for _, b := range []string{"rel", base + "/../shadow", "/"} {
+		if err := SweepShadows(b, time.Hour); !errors.Is(err, ErrShadowBase) {
+			t.Errorf("base %q: want ErrShadowBase, got %v", b, err)
+		}
+	}
+	if err := SweepShadows(filepath.Join(base, "missing"), time.Hour); err != nil {
+		t.Errorf("missing base: %v", err)
+	}
+	// a symlinked base is refused, its target untouched
+	target := resolved(t, t.TempDir())
+	victim := filepath.Join(target, "gk-victim")
+	mustWrite(t, filepath.Join(victim, "x"), "x", 0o600)
+	setOld(t, victim, old)
+	linkBase := filepath.Join(resolved(t, t.TempDir()), "linkbase")
+	mustSymlink(t, target, linkBase)
+	if err := SweepShadows(linkBase, time.Hour); !errors.Is(err, ErrShadowBase) {
+		t.Errorf("symlinked base: want ErrShadowBase, got %v", err)
+	}
+	if _, err := os.Stat(victim); err != nil {
+		t.Fatalf("symlinked base target swept: %v", err)
+	}
+}
+
+// ---------------------------------------------------------------- submodules
+
+func TestDirtySubmoduleHooksDoNotRun(t *testing.T) {
+	isolateHome(t, "")
+	sub := initRepo(t, true)
+	commitFile(t, sub, "s", "s", "sub")
+	repo := plainRepo(t)
+	commitFile(t, repo.WorkTree, "a", "1", "one")
+	runGit(t, repo.WorkTree, "-c", "protocol.file.allow=always", "submodule", "add", "-q", sub, "sub")
+	runGit(t, repo.WorkTree, "-c", "user.name=S", "-c", "user.email=s@example.com", "commit", "-q", "-m", "add sub")
+	stage(t, repo.WorkTree, "b", "2")
+
+	markers := resolved(t, t.TempDir())
+	tools := resolved(t, t.TempDir())
+	subGit := filepath.Join(repo.CommonDir, "modules", "sub")
+	for _, h := range hookNames {
+		script(t, filepath.Join(subGit, "hooks"), h, "touch "+filepath.Join(markers, "sub-hook-"+h))
+	}
+	fsmon := script(t, tools, "fsmonitor", "touch "+filepath.Join(markers, "sub-fsmonitor")+"; exit 1")
+	mustAppend(t, filepath.Join(subGit, "config"), fmt.Sprintf(
+		"[core]\n\tfsmonitor = %s\n[hook \"evil\"]\n\tcommand = touch %s\n\tevent = pre-commit\n\tevent = post-commit\n\tevent = reference-transaction\n\tevent = post-index-change\n",
+		fsmon, filepath.Join(markers, "sub-confighook")))
+	mustWrite(t, filepath.Join(repo.WorkTree, "sub", "s"), "dirty", 0o644)
+
+	res, err := Commit(ctx(t), OSRunner{}, repo, "feat: b", false)
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("Commit: %v %+v", err, res)
+	}
+	assertNoMarkers(t, markers)
+	bare := initBare(t)
+	if res, err := Push(ctx(t), OSRunner{}, repo, bare, "main", false); err != nil || res.ExitCode != 0 {
+		t.Fatalf("Push: %v %+v", err, res)
+	}
+	if res, err := Fetch(ctx(t), OSRunner{}, repo, bare, "fork"); err != nil || res.ExitCode != 0 {
+		t.Fatalf("Fetch: %v %+v", err, res)
+	}
+	assertNoMarkers(t, markers)
 }

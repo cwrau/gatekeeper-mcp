@@ -5,15 +5,26 @@
 // values, a validated copy of HEAD, and symlinks to the real objects, refs and packed-refs.
 // Repo config, config.worktree, hooks, info/, logs and worktrees are never visible to git; a repo
 // with objects/info/alternates is refused. Commit uses the real index via GIT_INDEX_FILE.
+// Only the https and ssh transports are allowed.
 //
-// Limits. The objects/refs/packed-refs symlinks name paths inside the sandbox-writable common
-// dir; they are verified to be a real directory/file right before git starts, but the sandbox can
-// still swap them between that check and git's use (TOCTOU). Reflogs are not written, and the
-// shadow has no shallow file, so shallow repos may fail to push/fetch.
+// Before git starts, the whole refs/ tree and the top level of objects/ are checked to contain
+// only real directories and regular files (no symlinks, FIFOs, devices), so git cannot be steered
+// into another host repo. Residual window: the sandbox can still swap an entry for a symlink
+// between that check and git's use. This is data integrity only: through refs git can only create
+// files holding a 41-byte object id at a path named by a ValidRef branch name (never dot-files),
+// and object file names are hash-derived.
+//
+// Caller requirements. The worktree .gitattributes is work-tree content and still read by git, so
+// filter drivers defined in the host's global git config (e.g. git-lfs) can be triggered by the
+// sandbox; repo-defined filters are inert. Reftable repos fail closed (extensions.refstorage is
+// denied by gitsafe and the shadow only speaks the files backend). Reflogs are not written, and the
+// shadow has no shallow file, so shallow repos may fail to push/fetch. Results and errors are
+// scrubbed of host paths (see Repo.Scrub).
 package gitexec
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -24,6 +35,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode"
@@ -137,7 +149,15 @@ func SafeEnv(environ []string) []string {
 	return append(out, "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0")
 }
 
-var osEnviron = os.Environ
+var (
+	osEnviron = os.Environ
+	// testProtocolArgs is appended after safeArgs; tests use it to allow the file transport.
+	testProtocolArgs []string
+	// maxRefEntries bounds the refs/ walk; a var only so tests can lower it.
+	maxRefEntries = 200000
+	// baseMu serializes ShadowBase creation so no call sees it before its mode is fixed.
+	baseMu sync.Mutex
+)
 
 var safeArgs = []string{
 	"-c", "core.hooksPath=/dev/null",
@@ -147,18 +167,24 @@ var safeArgs = []string{
 	"-c", "gc.auto=0",
 	"-c", "maintenance.auto=false",
 	"-c", "core.untrackedCache=false",
+	"-c", "fetch.prune=false",
+	"-c", "fetch.pruneTags=false",
+	"-c", "protocol.allow=never",
+	"-c", "protocol.https.allow=always",
+	"-c", "protocol.ssh.allow=always",
 }
 
 func hasControl(s string) bool { return strings.ContainsFunc(s, unicode.IsControl) }
 
 func Commit(ctx context.Context, r Runner, repo Repo, message string, sign bool) (Result, error) {
+	var argErr error
 	switch {
 	case strings.TrimSpace(message) == "":
-		return Result{}, fmt.Errorf("%w: empty commit message", ErrInvalidArgument)
+		argErr = fmt.Errorf("%w: empty commit message", ErrInvalidArgument)
 	case strings.ContainsRune(message, 0):
-		return Result{}, fmt.Errorf("%w: commit message contains NUL", ErrInvalidArgument)
+		argErr = fmt.Errorf("%w: commit message contains NUL", ErrInvalidArgument)
 	case len(message) > maxMessage:
-		return Result{}, fmt.Errorf("%w: commit message too large (%d bytes, max %d)", ErrInvalidArgument, len(message), maxMessage)
+		argErr = fmt.Errorf("%w: commit message too large (%d bytes, max %d)", ErrInvalidArgument, len(message), maxMessage)
 	}
 	args := []string{"commit", "--no-verify"}
 	if sign {
@@ -166,7 +192,7 @@ func Commit(ctx context.Context, r Runner, repo Repo, message string, sign bool)
 	} else {
 		args = append(args, "--no-gpg-sign")
 	}
-	return run(ctx, r, repo, true, append(args, "-m", message))
+	return run(ctx, r, repo, true, append(args, "-m", message), argErr)
 }
 
 func checkURL(url string) error {
@@ -177,32 +203,40 @@ func checkURL(url string) error {
 }
 
 func Push(ctx context.Context, r Runner, repo Repo, url, branch string, force bool) (Result, error) {
+	argErr := checkURL(url)
 	if err := gitsafe.ValidRef(branch); err != nil {
-		return Result{}, fmt.Errorf("%w: %w", ErrInvalidArgument, err)
-	}
-	if err := checkURL(url); err != nil {
-		return Result{}, err
+		argErr = fmt.Errorf("%w: %w", ErrInvalidArgument, err)
 	}
 	args := []string{"push", "--no-verify", "--no-recurse-submodules"}
 	if force {
 		args = append(args, "--force")
 	}
 	spec := "refs/heads/" + branch + ":refs/heads/" + branch
-	return run(ctx, r, repo, false, append(args, "--", url, spec))
+	return run(ctx, r, repo, false, append(args, "--", url, spec), argErr)
 }
 
 func Fetch(ctx context.Context, r Runner, repo Repo, url, remoteName string) (Result, error) {
+	argErr := checkURL(url)
 	if err := gitsafe.ValidRemoteName(remoteName); err != nil {
-		return Result{}, fmt.Errorf("%w: %w", ErrInvalidArgument, err)
-	}
-	if err := checkURL(url); err != nil {
-		return Result{}, err
+		argErr = fmt.Errorf("%w: %w", ErrInvalidArgument, err)
 	}
 	spec := "+refs/heads/*:refs/remotes/" + remoteName + "/*"
-	return run(ctx, r, repo, false, []string{"fetch", "--no-recurse-submodules", "--no-tags", "--", url, spec})
+	return run(ctx, r, repo, false, []string{"fetch", "--no-recurse-submodules", "--no-tags", "--", url, spec}, argErr)
 }
 
-func run(ctx context.Context, r Runner, repo Repo, commit bool, args []string) (res Result, err error) {
+// run never execs when argErr is set; output and errors are scrubbed of host paths.
+func run(ctx context.Context, r Runner, repo Repo, commit bool, args []string, argErr error) (Result, error) {
+	if argErr != nil {
+		return Result{}, newScrubber(repo, "").err(argErr)
+	}
+	var shadow string
+	res, err := runShadow(ctx, r, repo, commit, args, &shadow)
+	sc := newScrubber(repo, shadow)
+	res.Stdout, res.Stderr = sc.scrub(res.Stdout), sc.scrub(res.Stderr)
+	return res, sc.err(err)
+}
+
+func runShadow(ctx context.Context, r Runner, repo Repo, commit bool, args []string, shadowOut *string) (res Result, err error) {
 	if err := repo.checkPaths(); err != nil {
 		return Result{}, err
 	}
@@ -228,28 +262,41 @@ func run(ctx context.Context, r Runner, repo Repo, commit bool, args []string) (
 
 	shadow, err := os.MkdirTemp(base, "gk-")
 	if err != nil {
-		return Result{}, fmt.Errorf("create shadow git dir: %w", err)
+		return Result{}, fmt.Errorf("create shadow git dir: %w", osCause(err))
 	}
+	*shadowOut = shadow
 	defer func() {
 		if rerr := os.RemoveAll(shadow); rerr != nil {
-			err = errors.Join(err, fmt.Errorf("remove shadow git dir: %w", rerr))
+			err = errors.Join(err, fmt.Errorf("remove shadow git dir: %w", osCause(rerr)))
 		}
 	}()
 	if err := populate(ctx, shadow, base, repo, kv, head, packed); err != nil {
 		return Result{}, err
 	}
 
-	env := append(SafeEnv(osEnviron()), "GIT_DIR="+shadow, "GIT_WORK_TREE="+repo.WorkTree)
+	env := append(SafeEnv(osEnviron()), "GIT_PROTOCOL_FROM_USER=0", "GIT_DIR="+shadow, "GIT_WORK_TREE="+repo.WorkTree)
 	if commit {
 		env = append(env, "GIT_INDEX_FILE="+filepath.Join(repo.GitDir, "index"))
 	}
-	return r.Run(ctx, repo.WorkTree, env, "git", append(slices.Clone(safeArgs), args...)...)
+	argv := slices.Concat(safeArgs, testProtocolArgs, args)
+	return r.Run(ctx, repo.WorkTree, env, "git", argv...)
+}
+
+// osCause drops the path an os error embeds, keeping the errno for errors.Is.
+func osCause(err error) error {
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return errno
+	}
+	return err
 }
 
 func (repo Repo) checkPaths() error {
-	for _, p := range []string{repo.WorkTree, repo.GitDir, repo.CommonDir} {
-		if !filepath.IsAbs(p) || filepath.Clean(p) != p {
-			return fmt.Errorf("%w: path %q must be absolute and clean", ErrInvalidRepo, p)
+	for _, p := range []struct{ name, path string }{
+		{"work tree", repo.WorkTree}, {"git dir", repo.GitDir}, {"common dir", repo.CommonDir},
+	} {
+		if !filepath.IsAbs(p.path) || filepath.Clean(p.path) != p.path {
+			return fmt.Errorf("%w: %s path must be absolute and clean", ErrInvalidRepo, p.name)
 		}
 	}
 	return nil
@@ -300,132 +347,180 @@ func within(root, p string) bool {
 	return p == root || strings.HasPrefix(p, strings.TrimSuffix(root, "/")+"/")
 }
 
+// resolveBase resolves the parent of ShadowBase (ShadowBase itself may not exist yet).
+func resolveBase(base string) (string, error) {
+	parent, err := filepath.EvalSymlinks(filepath.Dir(base))
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(parent, filepath.Base(base)), nil
+}
+
 // prepareBase resolves ShadowBase, refuses any overlap with the repo dirs (checked before
 // anything is created) and ensures it is a 0700 directory owned by us.
 func prepareBase(repo Repo) (string, error) {
 	base := repo.ShadowBase
 	if !filepath.IsAbs(base) || filepath.Clean(base) != base || base == "/" {
-		return "", fmt.Errorf("%w: %q must be absolute and clean", ErrShadowBase, base)
+		return "", fmt.Errorf("%w: must be absolute and clean", ErrShadowBase)
 	}
-	parent, err := filepath.EvalSymlinks(filepath.Dir(base))
+	real, err := resolveBase(base)
 	if err != nil {
-		return "", fmt.Errorf("%w: %w", ErrShadowBase, err)
+		return "", fmt.Errorf("%w: resolve parent: %w", ErrShadowBase, osCause(err))
 	}
-	real := filepath.Join(parent, filepath.Base(base))
-	for _, p := range []string{repo.WorkTree, repo.GitDir, repo.CommonDir} {
-		rp, err := filepath.EvalSymlinks(p)
+	for _, p := range []struct{ name, path string }{
+		{"work tree", repo.WorkTree}, {"git dir", repo.GitDir}, {"common dir", repo.CommonDir},
+	} {
+		rp, err := filepath.EvalSymlinks(p.path)
 		if err != nil {
-			return "", fmt.Errorf("%w: %w", ErrInvalidRepo, err)
+			return "", fmt.Errorf("%w: resolve %s: %w", ErrInvalidRepo, p.name, osCause(err))
 		}
 		if within(rp, real) || within(real, rp) {
-			return "", fmt.Errorf("%w: %s overlaps repository path %s", ErrShadowBase, real, rp)
+			return "", fmt.Errorf("%w: overlaps the repository %s", ErrShadowBase, p.name)
 		}
 	}
-	created := true
-	if err := os.Mkdir(real, 0o700); err != nil {
-		if !errors.Is(err, fs.ErrExist) {
-			return "", fmt.Errorf("%w: %w", ErrShadowBase, err)
-		}
-		created = false
-	}
-	if created {
+	baseMu.Lock()
+	defer baseMu.Unlock()
+	if err := os.Mkdir(real, 0o700); err == nil {
 		// umask may have stripped bits; 0700 is what we want, not what umask allows.
 		if err := os.Chmod(real, 0o700); err != nil {
-			return "", fmt.Errorf("%w: %w", ErrShadowBase, err)
+			return "", fmt.Errorf("%w: chmod: %w", ErrShadowBase, osCause(err))
 		}
+	} else if !errors.Is(err, fs.ErrExist) {
+		return "", fmt.Errorf("%w: create: %w", ErrShadowBase, osCause(err))
 	}
 	fi, err := os.Lstat(real)
 	if err != nil {
-		return "", fmt.Errorf("%w: %w", ErrShadowBase, err)
+		return "", fmt.Errorf("%w: %w", ErrShadowBase, osCause(err))
 	}
 	if !fi.IsDir() {
-		return "", fmt.Errorf("%w: %s is not a directory (%v)", ErrShadowBase, real, fi.Mode().Type())
+		return "", fmt.Errorf("%w: not a directory (%v)", ErrShadowBase, fi.Mode().Type())
 	}
 	if fi.Mode().Perm() != 0o700 {
-		return "", fmt.Errorf("%w: %s has mode %v, want 0700", ErrShadowBase, real, fi.Mode().Perm())
+		return "", fmt.Errorf("%w: mode %v, want 0700", ErrShadowBase, fi.Mode().Perm())
 	}
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok || int(st.Uid) != os.Getuid() {
-		return "", fmt.Errorf("%w: %s is not owned by the current user", ErrShadowBase, real)
+	if !ownedByUs(fi) {
+		return "", fmt.Errorf("%w: not owned by the current user", ErrShadowBase)
 	}
 	return real, nil
 }
 
+func ownedByUs(fi fs.FileInfo) bool {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	return ok && int(st.Uid) == os.Getuid()
+}
+
+// realEntry reports whether t is the type of a regular file or a directory (not a symlink etc.).
+func realEntry(t fs.FileMode) bool { return t == 0 || t == fs.ModeDir }
+
 // checkLayout verifies the real paths the shadow links to and reports whether packed-refs exists.
 func checkLayout(repo Repo, commit bool) (bool, error) {
 	for _, d := range []string{"objects", "refs"} {
-		p := filepath.Join(repo.CommonDir, d)
-		fi, err := os.Lstat(p)
+		fi, err := os.Lstat(filepath.Join(repo.CommonDir, d))
 		if err != nil {
-			return false, fmt.Errorf("%w: %w", ErrInvalidRepo, err)
+			return false, fmt.Errorf("%w: <commondir>/%s: %w", ErrInvalidRepo, d, osCause(err))
 		}
 		if !fi.IsDir() {
-			return false, fmt.Errorf("%w: %s is not a directory (%v)", ErrInvalidRepo, p, fi.Mode().Type())
+			return false, fmt.Errorf("%w: <commondir>/%s is not a directory (%v)", ErrInvalidRepo, d, fi.Mode().Type())
 		}
 	}
-	alt := filepath.Join(repo.CommonDir, "objects", "info", "alternates")
-	if _, err := os.Lstat(alt); err == nil {
-		return false, fmt.Errorf("%w: object alternates are not supported (%s)", ErrInvalidRepo, alt)
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return false, fmt.Errorf("%w: %w", ErrInvalidRepo, err)
+	if err := checkRefsTree(repo.CommonDir); err != nil {
+		return false, err
 	}
-	packed, err := regularOrAbsent(filepath.Join(repo.CommonDir, "packed-refs"))
+	ents, err := os.ReadDir(filepath.Join(repo.CommonDir, "objects"))
+	if err != nil {
+		return false, fmt.Errorf("%w: <commondir>/objects: %w", ErrInvalidRepo, osCause(err))
+	}
+	for _, e := range ents {
+		if !realEntry(e.Type()) {
+			return false, fmt.Errorf("%w: <commondir>/objects/%q is not a regular file or directory (%v)", ErrInvalidRepo, e.Name(), e.Type())
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(repo.CommonDir, "objects", "info", "alternates")); err == nil {
+		return false, fmt.Errorf("%w: object alternates are not supported (<commondir>/objects/info/alternates)", ErrInvalidRepo)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return false, fmt.Errorf("%w: <commondir>/objects/info/alternates: %w", ErrInvalidRepo, osCause(err))
+	}
+	packed, err := regularOrAbsent(filepath.Join(repo.CommonDir, "packed-refs"), "<commondir>/packed-refs")
 	if err != nil {
 		return false, err
 	}
 	if commit {
-		if _, err := regularOrAbsent(filepath.Join(repo.GitDir, "index")); err != nil {
+		if _, err := regularOrAbsent(filepath.Join(repo.GitDir, "index"), "<gitdir>/index"); err != nil {
 			return false, err
 		}
 	}
 	return packed, nil
 }
 
-func regularOrAbsent(p string) (bool, error) {
+// checkRefsTree walks refs/ without following symlinks and refuses anything but real
+// directories and regular files.
+func checkRefsTree(commonDir string) error {
+	root := filepath.Join(commonDir, "refs")
+	n := 0
+	return filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		rel := "refs"
+		if r, rerr := filepath.Rel(commonDir, p); rerr == nil {
+			rel = r
+		}
+		if err != nil {
+			return fmt.Errorf("%w: <commondir>/%q: %w", ErrInvalidRepo, rel, osCause(err))
+		}
+		n++
+		if n > maxRefEntries {
+			return fmt.Errorf("%w: more than %d entries under <commondir>/refs", ErrInvalidRepo, maxRefEntries)
+		}
+		if !realEntry(d.Type()) {
+			return fmt.Errorf("%w: <commondir>/%q is not a regular file or directory (%v)", ErrInvalidRepo, rel, d.Type())
+		}
+		return nil
+	})
+}
+
+func regularOrAbsent(p, name string) (bool, error) {
 	fi, err := os.Lstat(p)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return false, nil
 	case err != nil:
-		return false, fmt.Errorf("%w: %w", ErrInvalidRepo, err)
+		return false, fmt.Errorf("%w: %s: %w", ErrInvalidRepo, name, osCause(err))
 	case !fi.Mode().IsRegular():
-		return false, fmt.Errorf("%w: %s is not a regular file (%v)", ErrInvalidRepo, p, fi.Mode().Type())
+		return false, fmt.Errorf("%w: %s is not a regular file (%v)", ErrInvalidRepo, name, fi.Mode().Type())
 	}
 	return true, nil
 }
 
 // readRegular is a local equivalent of pathmap's unexported openRegularFile/readFileLimit: it
 // never follows a final symlink or blocks on a FIFO, checks the open handle is a regular file
-// and bounds the size.
+// and bounds the size. Errors carry no path.
 func readRegular(path string, limit int64) ([]byte, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return nil, err
+		return nil, osCause(err)
 	}
-	data, err := readOpen(f, path, limit)
+	data, err := readOpen(f, limit)
 	if cerr := f.Close(); err == nil && cerr != nil {
-		err = cerr
+		err = osCause(cerr)
 	}
 	return data, err
 }
 
-func readOpen(f *os.File, path string, limit int64) ([]byte, error) {
+func readOpen(f *os.File, limit int64) ([]byte, error) {
 	fi, err := f.Stat()
 	if err != nil {
-		return nil, err
+		return nil, osCause(err)
 	}
 	if !fi.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s is not a regular file (%v)", path, fi.Mode().Type())
+		return nil, fmt.Errorf("not a regular file (%v)", fi.Mode().Type())
 	}
 	if fi.Size() > limit {
-		return nil, fmt.Errorf("%s too large (%d bytes, max %d)", path, fi.Size(), limit)
+		return nil, fmt.Errorf("too large (%d bytes, max %d)", fi.Size(), limit)
 	}
 	data, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil {
-		return nil, err
+		return nil, osCause(err)
 	}
 	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("%s too large (max %d bytes)", path, limit)
+		return nil, fmt.Errorf("too large (max %d bytes)", limit)
 	}
 	return data, nil
 }
@@ -438,7 +533,7 @@ func isLowerHex(s string) bool {
 func readHead(gitDir string, hexLen int) (string, bool, error) {
 	data, err := readRegular(filepath.Join(gitDir, "HEAD"), maxHead)
 	if err != nil {
-		return "", false, fmt.Errorf("%w: %w", ErrInvalidHead, err)
+		return "", false, fmt.Errorf("%w: <gitdir>/HEAD: %w", ErrInvalidHead, err)
 	}
 	// ValidRef and the hex check reject any further newline, CR or NUL.
 	s := strings.TrimSuffix(string(data), "\n")
@@ -457,18 +552,18 @@ func readHead(gitDir string, hexLen int) (string, bool, error) {
 func populate(ctx context.Context, shadow, base string, repo Repo, kv [][2]string, head string, packed bool) error {
 	// MkdirTemp honours umask; make the mode exact.
 	if err := os.Chmod(shadow, 0o700); err != nil {
-		return fmt.Errorf("chmod shadow git dir: %w", err)
+		return fmt.Errorf("chmod shadow git dir: %w", osCause(err))
 	}
 	if err := writeConfig(ctx, shadow, base, kv); err != nil {
 		return err
 	}
 	f, err := os.OpenFile(filepath.Join(shadow, "HEAD"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return fmt.Errorf("write shadow HEAD: %w", err)
+		return fmt.Errorf("write shadow HEAD: %w", osCause(err))
 	}
 	_, werr := f.WriteString(head)
 	if err := errors.Join(werr, f.Close()); err != nil {
-		return fmt.Errorf("write shadow HEAD: %w", err)
+		return fmt.Errorf("write shadow HEAD: %w", osCause(err))
 	}
 	links := []string{"objects", "refs"}
 	if packed {
@@ -476,7 +571,7 @@ func populate(ctx context.Context, shadow, base string, repo Repo, kv [][2]strin
 	}
 	for _, l := range links {
 		if err := os.Symlink(filepath.Join(repo.CommonDir, l), filepath.Join(shadow, l)); err != nil {
-			return fmt.Errorf("link shadow %s: %w", l, err)
+			return fmt.Errorf("link shadow %s: %w", l, osCause(err))
 		}
 	}
 	return nil
@@ -497,4 +592,157 @@ func writeConfig(ctx context.Context, shadow, base string, kv [][2]string) error
 		}
 	}
 	return nil
+}
+
+// SweepShadows removes leftover per-call shadow dirs (gk-* directories directly under base owned
+// by the current user and last modified more than olderThan ago). It never follows symlinks and
+// never touches other names. Call it at startup, before any Commit/Push/Fetch runs.
+func SweepShadows(base string, olderThan time.Duration) error {
+	if olderThan <= 0 {
+		return fmt.Errorf("%w: olderThan must be positive", ErrInvalidArgument)
+	}
+	if !filepath.IsAbs(base) || filepath.Clean(base) != base || base == "/" {
+		return fmt.Errorf("%w: must be absolute and clean", ErrShadowBase)
+	}
+	fi, err := os.Lstat(base)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrShadowBase, osCause(err))
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("%w: not a directory (%v)", ErrShadowBase, fi.Mode().Type())
+	}
+	ents, err := os.ReadDir(base)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrShadowBase, osCause(err))
+	}
+	cutoff := time.Now().Add(-olderThan)
+	var errs []error
+	for _, e := range ents {
+		if !strings.HasPrefix(e.Name(), "gk-") {
+			continue
+		}
+		info, err := e.Info() // lstat
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("stat %q: %w", e.Name(), osCause(err)))
+			continue
+		}
+		if !info.IsDir() || !ownedByUs(info) || !info.ModTime().Before(cutoff) {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(base, e.Name())); err != nil {
+			errs = append(errs, fmt.Errorf("remove %q: %w", e.Name(), osCause(err)))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+type scrubPair struct{ path, token string }
+
+type scrubber []scrubPair
+
+// Scrub replaces the repo's host paths (and their symlink-resolved forms) in s with
+// <worktree>, <gitdir>, <commondir>, <shadow>, and the user's home dir with ~. Longest paths go
+// first, and only whole path components are replaced (/a/b never matches inside /a/bc).
+func (repo Repo) Scrub(s string) string { return newScrubber(repo, "").scrub(s) }
+
+func newScrubber(repo Repo, shadow string) scrubber {
+	var sc scrubber
+	add := func(p, token string) {
+		if p == "" || !filepath.IsAbs(p) {
+			return
+		}
+		for _, v := range []string{filepath.Clean(p), p} {
+			if v != "/" && !slices.Contains(sc, scrubPair{v, token}) {
+				sc = append(sc, scrubPair{v, token})
+			}
+		}
+		if rp, err := filepath.EvalSymlinks(p); err == nil && rp != "/" {
+			sc = append(sc, scrubPair{rp, token})
+		} else if rp, err := resolveBase(filepath.Clean(p)); err == nil && rp != "/" {
+			sc = append(sc, scrubPair{rp, token})
+		}
+	}
+	add(shadow, "<shadow>")
+	add(repo.GitDir, "<gitdir>")
+	add(repo.CommonDir, "<commondir>")
+	add(repo.WorkTree, "<worktree>")
+	add(repo.ShadowBase, "<shadow>")
+	if h, err := os.UserHomeDir(); err == nil {
+		add(h, "~")
+	}
+	add(os.Getenv("HOME"), "~")
+	slices.SortStableFunc(sc, func(a, b scrubPair) int { return cmp.Compare(len(b.path), len(a.path)) })
+	return sc
+}
+
+func isNameByte(c byte) bool {
+	return c >= 0x80 || c == '.' || c == '_' || c == '-' || c == '+' || c == '~' || c == '@' || c == '%' ||
+		('0' <= c && c <= '9') || ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z')
+}
+
+func replacePath(s, p, token string) string {
+	var b strings.Builder
+	for {
+		i := strings.Index(s, p)
+		if i < 0 {
+			b.WriteString(s)
+			return b.String()
+		}
+		end := i + len(p)
+		startOK := i == 0 || (s[i-1] != '/' && !isNameByte(s[i-1]))
+		endOK := end == len(s) || s[end] == '/' || !isNameByte(s[end])
+		if startOK && endOK {
+			b.WriteString(s[:i])
+			b.WriteString(token)
+			s = s[end:]
+		} else {
+			b.WriteString(s[:i+1])
+			s = s[i+1:]
+		}
+	}
+}
+
+func (sc scrubber) scrub(s string) string {
+	for _, p := range sc {
+		s = replacePath(s, p.path, p.token)
+	}
+	return s
+}
+
+// scrubbedError carries a path-free message; it unwraps only to the package sentinels, context
+// errors and the errno, never to errors whose text embeds host paths.
+type scrubbedError struct {
+	msg    string
+	causes []error
+}
+
+func (e *scrubbedError) Error() string   { return e.msg }
+func (e *scrubbedError) Unwrap() []error { return e.causes }
+
+var sentinels = []error{
+	ErrInvalidArgument, ErrInvalidRepo, ErrInvalidHead, ErrDetachedHead, ErrShadowBase,
+	context.Canceled, context.DeadlineExceeded,
+}
+
+func (sc scrubber) err(err error) error {
+	if err == nil {
+		return nil
+	}
+	var causes []error
+	for _, s := range sentinels {
+		if errors.Is(err, s) {
+			causes = append(causes, s)
+		}
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		causes = append(causes, errno)
+	}
+	return &scrubbedError{msg: sc.scrub(err.Error()), causes: causes}
 }
