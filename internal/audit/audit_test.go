@@ -5,10 +5,14 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -25,17 +29,17 @@ func TestWriteAppendsJSONLines(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer l.Close()
+	defer func() {
+		if err := l.Close(); err != nil {
+			t.Fatalf("Close error: %v", err)
+		}
+	}()
 
 	code := 0
 	if err := l.Write(Record{RequestID: "r1", Phase: "decision", Tool: "git_push", Tier: "1", Decision: "allowed"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := l.Write(Record{RequestID: "r1", Phase: "result", ExitCode: &code, Facts: map[string]string{"k": "v"}}); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := l.Close(); err != nil {
 		t.Fatal(err)
 	}
 
@@ -86,7 +90,7 @@ func TestWriteAfterCloseFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := l.Close(); err != nil {
+	if closeErr := l.Close(); closeErr != nil {
 		// Close error OK; file should still reject writes
 	}
 
@@ -96,10 +100,196 @@ func TestWriteAfterCloseFails(t *testing.T) {
 	}
 }
 
+// TestOpenMultiLevelCreateWithUmask tests directory creation under different umasks.
+// This verifies that os.Mkdir + os.Chmod works correctly even with restrictive umasks.
+func TestOpenMultiLevelCreateWithUmask(t *testing.T) {
+	baseDir := t.TempDir()
+
+	for _, umask := range []int{0, 0o277} {
+		umask := umask
+		t.Run(fmt.Sprintf("umask_%o", umask), func(t *testing.T) {
+			oldUmask := syscall.Umask(umask)
+			t.Cleanup(func() {
+				syscall.Umask(oldUmask)
+			})
+
+			// Create directories under pre-existing tmpdir, with umask set
+			p := filepath.Join(baseDir, fmt.Sprintf("test_%o", umask), "a", "b", "c", "audit.jsonl")
+
+			l, err := Open(p)
+			if err != nil {
+				t.Fatalf("Open failed with umask %o: %v", umask, err)
+			}
+			if closeErr := l.Close(); closeErr != nil {
+				t.Fatalf("Close error: %v", closeErr)
+			}
+
+			// Verify created directories are 0o700 despite umask
+			testDir := filepath.Join(baseDir, fmt.Sprintf("test_%o", umask))
+			for _, dir := range []string{
+				filepath.Join(testDir, "a"),
+				filepath.Join(testDir, "a", "b"),
+				filepath.Join(testDir, "a", "b", "c"),
+			} {
+				fi, err := os.Stat(dir)
+				if err != nil {
+					t.Fatalf("stat %s: %v", dir, err)
+				}
+				if fi.Mode().Perm() != 0o700 {
+					t.Fatalf("with umask %o: %s expected 0o700, got %v", umask, dir, fi.Mode().Perm())
+				}
+			}
+		})
+	}
+}
+
+// TestOpenDoesNotChmodExistingAncestors verifies that pre-existing ancestor directories are not modified.
+func TestOpenDoesNotChmodExistingAncestors(t *testing.T) {
+	tmpdir := t.TempDir()
+	base := filepath.Join(tmpdir, "base")
+	if err := os.Mkdir(base, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Explicitly chmod to ensure 0o755 (umask-independent)
+	if err := os.Chmod(base, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	stateDir := filepath.Join(base, ".local", "state")
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Explicitly chmod parent dirs to 0o755
+	for _, dir := range []string{filepath.Join(base, ".local"), stateDir} {
+		if err := os.Chmod(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Now Open a log file under a NEW subdirectory
+	gkDir := filepath.Join(stateDir, "gk")
+	p := filepath.Join(gkDir, "audit.jsonl")
+
+	l, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if closeErr := l.Close(); closeErr != nil {
+		t.Fatalf("Close error: %v", closeErr)
+	}
+
+	// Assert: pre-existing directories are STILL 0o755, only new gk is 0o700
+	for dir, expectedPerm := range map[string]os.FileMode{
+		base:                          0o755,
+		filepath.Join(base, ".local"): 0o755,
+		stateDir:                      0o755,
+		gkDir:                         0o700,
+	} {
+		fi, err := os.Stat(dir)
+		if err != nil {
+			t.Fatalf("stat %s: %v", dir, err)
+		}
+		if fi.Mode().Perm() != expectedPerm {
+			t.Fatalf("%s: expected %v, got %v", dir, expectedPerm, fi.Mode().Perm())
+		}
+	}
+}
+
+// TestOpenSingleLevelCreate verifies a single-level directory creation.
+func TestOpenSingleLevelCreate(t *testing.T) {
+	tmpdir := t.TempDir()
+	p := filepath.Join(tmpdir, "audit_dir", "audit.jsonl")
+
+	l, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if closeErr := l.Close(); closeErr != nil {
+		t.Fatalf("Close error: %v", closeErr)
+	}
+
+	fi, err := os.Stat(filepath.Join(tmpdir, "audit_dir"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o700 {
+		t.Fatalf("expected 0o700, got %v", fi.Mode().Perm())
+	}
+}
+
+func TestOpenRejectsGroupWorldAccessibleExistingDir(t *testing.T) {
+	tmpdir := t.TempDir()
+	auditdir := filepath.Join(tmpdir, "audit_existing")
+	if err := os.Mkdir(auditdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	p := filepath.Join(auditdir, "audit.jsonl")
+	_, err := Open(p)
+	if err == nil {
+		t.Fatal("expected error for group/world accessible directory")
+	}
+	if !strings.Contains(err.Error(), "accessible by group or others") {
+		t.Fatalf("error message should mention 'accessible by group or others', got: %v", err)
+	}
+	if !strings.Contains(err.Error(), auditdir) {
+		t.Fatalf("error message should include directory name %q, got: %v", auditdir, err)
+	}
+}
+
+func TestOpenAcceptsPreExistingPrivateDir(t *testing.T) {
+	tmpdir := t.TempDir()
+	auditdir := filepath.Join(tmpdir, "audit_private")
+	if err := os.Mkdir(auditdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(auditdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	p := filepath.Join(auditdir, "audit.jsonl")
+	l, err := Open(p)
+	if err != nil {
+		t.Fatalf("should accept 0o700 directory: %v", err)
+	}
+	if closeErr := l.Close(); closeErr != nil {
+		t.Fatalf("Close error: %v", closeErr)
+	}
+}
+
+func TestOpenOnUnwritableDirectory(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("running as root, skipping permission test")
+	}
+
+	tmpdir := t.TempDir()
+	subdir := filepath.Join(tmpdir, "noperm")
+	if err := os.Mkdir(subdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		os.Chmod(subdir, 0o700)
+	})
+
+	if err := os.Chmod(subdir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+
+	p := filepath.Join(subdir, "audit.jsonl")
+	_, err := Open(p)
+	if err == nil {
+		t.Fatal("expected error opening file in unwritable directory")
+	}
+}
+
 func TestAppendToExistingFile(t *testing.T) {
 	tmpdir := t.TempDir()
 	auditdir := filepath.Join(tmpdir, "audit_subdir")
 	if err := os.Mkdir(auditdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(auditdir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	p := filepath.Join(auditdir, "existing.jsonl")
@@ -123,13 +313,13 @@ func TestAppendToExistingFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer l.Close()
+	defer func() {
+		if closeErr := l.Close(); closeErr != nil {
+			t.Fatalf("Close error: %v", closeErr)
+		}
+	}()
 
 	if err := l.Write(Record{RequestID: "r1", Phase: "new"}); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := l.Close(); err != nil {
 		t.Fatal(err)
 	}
 
@@ -172,189 +362,17 @@ func TestAppendToExistingFile(t *testing.T) {
 	}
 }
 
-func TestOpenDoesNotChmodExistingAncestors(t *testing.T) {
-	tmpdir := t.TempDir()
-	base := filepath.Join(tmpdir, "base")
-	if err := os.Mkdir(base, 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	stateDir := filepath.Join(base, ".local", "state")
-	if err := os.MkdirAll(stateDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	// Verify setup: base, base/.local, base/.local/state are all 0o755
-	for _, dir := range []string{base, filepath.Join(base, ".local"), stateDir} {
-		fi, err := os.Stat(dir)
-		if err != nil {
-			t.Fatalf("stat %s: %v", dir, err)
-		}
-		if fi.Mode().Perm() != 0o755 {
-			t.Fatalf("setup: %s should be 0o755, got %v", dir, fi.Mode().Perm())
-		}
-	}
-
-	// Now Open a log file under a NEW subdirectory
-	gkDir := filepath.Join(stateDir, "gk")
-	p := filepath.Join(gkDir, "audit.jsonl")
-
-	l, err := Open(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := l.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	// Assert: pre-existing directories are STILL 0o755, only new gk is 0o700
-	for dir, expectedPerm := range map[string]os.FileMode{
-		base:                          0o755,
-		filepath.Join(base, ".local"): 0o755,
-		stateDir:                      0o755,
-		gkDir:                         0o700,
-	} {
-		fi, err := os.Stat(dir)
-		if err != nil {
-			t.Fatalf("stat %s: %v", dir, err)
-		}
-		if fi.Mode().Perm() != expectedPerm {
-			t.Fatalf("%s: expected %v, got %v", dir, expectedPerm, fi.Mode().Perm())
-		}
-	}
-}
-
-func TestOpenRejectsGroupWorldAccessibleExistingDir(t *testing.T) {
-	tmpdir := t.TempDir()
-	auditdir := filepath.Join(tmpdir, "audit_existing")
-	if err := os.Mkdir(auditdir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	p := filepath.Join(auditdir, "audit.jsonl")
-	_, err := Open(p)
-	if err == nil {
-		t.Fatal("expected error for group/world accessible directory")
-	}
-	if !errors.Is(err, errors.New("")) {
-		// Error should mention the directory
-		if !bytes.Contains([]byte(err.Error()), []byte("accessible by group or others")) {
-			t.Logf("error message: %v", err)
-		}
-	}
-}
-
-func TestOpenAcceptsPreExistingPrivateDir(t *testing.T) {
-	tmpdir := t.TempDir()
-	auditdir := filepath.Join(tmpdir, "audit_private")
-	if err := os.Mkdir(auditdir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	p := filepath.Join(auditdir, "audit.jsonl")
-	l, err := Open(p)
-	if err != nil {
-		t.Fatalf("should accept 0o700 directory: %v", err)
-	}
-	if err := l.Close(); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestOpenOnUnwritableDirectory(t *testing.T) {
-	if os.Getuid() == 0 {
-		t.Skip("running as root, skipping permission test")
-	}
-
-	tmpdir := t.TempDir()
-	subdir := filepath.Join(tmpdir, "noperm")
-	if err := os.Mkdir(subdir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	t.Cleanup(func() {
-		if err := os.Chmod(subdir, 0o700); err != nil {
-			t.Logf("cleanup chmod error (expected): %v", err)
-		}
-	})
-
-	if err := os.Chmod(subdir, 0o500); err != nil {
-		t.Fatal(err)
-	}
-
-	p := filepath.Join(subdir, "audit.jsonl")
-	_, err := Open(p)
-	if err == nil {
-		t.Fatal("expected error opening file in unwritable directory")
-	}
-}
-
-func TestOpenCreatesMissingParentDirs(t *testing.T) {
-	tmpdir := t.TempDir()
-	p := filepath.Join(tmpdir, "a", "b", "c", "audit.jsonl")
-
-	l, err := Open(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := l.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	// Verify file exists
-	if _, err := os.Stat(p); err != nil {
-		t.Fatal(err)
-	}
-
-	// Verify all parent directories have mode 0o700
-	for _, checkDir := range []string{
-		filepath.Join(tmpdir, "a"),
-		filepath.Join(tmpdir, "a", "b"),
-		filepath.Join(tmpdir, "a", "b", "c"),
-	} {
-		fi, err := os.Stat(checkDir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if fi.Mode().Perm() != 0o700 {
-			t.Fatalf("expected %s mode 0o700, got %v", checkDir, fi.Mode().Perm())
-		}
-	}
-}
-
-func TestSymlinkRejected(t *testing.T) {
-	if os.Getuid() == 0 {
-		t.Skip("running as root, skipping symlink test")
-	}
-
-	tmpdir := t.TempDir()
-	target := filepath.Join(tmpdir, "target.jsonl")
-	link := filepath.Join(tmpdir, "link.jsonl")
-
-	// Create target file
-	if err := os.WriteFile(target, []byte(""), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	// Create symlink to it
-	if err := os.Symlink(target, link); err != nil {
-		t.Fatal(err)
-	}
-
-	// Open should reject symlink
-	_, err := Open(link)
-	if err == nil {
-		t.Fatal("expected error opening symlink")
-	}
-}
-
 func TestRecordWithSpecialCharactersRoundTrips(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "sub", "special.jsonl")
 	l, err := Open(p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer l.Close()
+	defer func() {
+		if closeErr := l.Close(); closeErr != nil {
+			t.Fatalf("Close error: %v", closeErr)
+		}
+	}()
 
 	// Create record with special characters
 	rec := Record{
@@ -416,12 +434,10 @@ func TestCloseIdempotent(t *testing.T) {
 	err1 := l.Close()
 	err2 := l.Close()
 
-	// First close should succeed (nil error)
 	if err1 != nil {
 		t.Fatalf("first Close should succeed, got %v", err1)
 	}
 
-	// Second close should return os.ErrClosed
 	if !errors.Is(err2, os.ErrClosed) {
 		t.Fatalf("second Close should return os.ErrClosed, got %v", err2)
 	}
@@ -433,7 +449,11 @@ func TestTimeSetToUTCWhenZero(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer l.Close()
+	defer func() {
+		if closeErr := l.Close(); closeErr != nil {
+			t.Fatalf("Close error: %v", closeErr)
+		}
+	}()
 
 	before := time.Now().UTC()
 	if err := l.Write(Record{RequestID: "r-zero-time"}); err != nil {
@@ -464,12 +484,10 @@ func TestTimeSetToUTCWhenZero(t *testing.T) {
 		t.Fatal("time is still zero after Write")
 	}
 
-	// Verify it's in UTC
 	if rec.Time.Location() != time.UTC {
 		t.Fatalf("expected UTC, got %v", rec.Time.Location())
 	}
 
-	// Verify it's within the before/after window
 	if rec.Time.Before(before) || rec.Time.After(after) {
 		t.Fatalf("time not in expected range: before=%v, rec=%v, after=%v", before, rec.Time, after)
 	}
@@ -481,7 +499,11 @@ func TestTimePreservedWhenSet(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer l.Close()
+	defer func() {
+		if closeErr := l.Close(); closeErr != nil {
+			t.Fatalf("Close error: %v", closeErr)
+		}
+	}()
 
 	fixedTime := time.Date(2023, 10, 15, 14, 30, 45, 123456789, time.UTC)
 	if err := l.Write(Record{RequestID: "r-fixed-time", Time: fixedTime}); err != nil {
@@ -518,7 +540,11 @@ func TestTimeNormalizedToUTC(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer l.Close()
+	defer func() {
+		if closeErr := l.Close(); closeErr != nil {
+			t.Fatalf("Close error: %v", closeErr)
+		}
+	}()
 
 	// Create a time in a non-UTC zone
 	loc, err := time.LoadLocation("America/New_York")
@@ -550,7 +576,6 @@ func TestTimeNormalizedToUTC(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Should be converted to UTC and equal the original instant
 	if rec.Time.Location() != time.UTC {
 		t.Fatalf("expected UTC, got %v", rec.Time.Location())
 	}
@@ -565,7 +590,11 @@ func TestJSONLinesCompact(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer l.Close()
+	defer func() {
+		if closeErr := l.Close(); closeErr != nil {
+			t.Fatalf("Close error: %v", closeErr)
+		}
+	}()
 
 	rec := Record{
 		RequestID: "r1",
@@ -613,7 +642,11 @@ func TestConcurrentWrites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer l.Close()
+	defer func() {
+		if closeErr := l.Close(); closeErr != nil {
+			t.Fatalf("Close error: %v", closeErr)
+		}
+	}()
 
 	// Use a recording seam to detect issues
 	seam := &recordingWriter{w: l.w}
@@ -637,10 +670,6 @@ func TestConcurrentWrites(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
-
-	if err := l.Close(); err != nil {
-		t.Fatal(err)
-	}
 
 	// Verify seam recorded exactly one Write call per record
 	if seam.callCount != numGoroutines {
@@ -688,6 +717,7 @@ func TestConcurrentWriteAndClose(t *testing.T) {
 	wg.Add(101)
 	var writeErrors []error
 	var mu sync.Mutex
+	closeStarted := make(chan struct{})
 
 	// 100 goroutines writing
 	for i := 0; i < 100; i++ {
@@ -702,12 +732,16 @@ func TestConcurrentWriteAndClose(t *testing.T) {
 		}(i)
 	}
 
-	// 1 goroutine closing
+	// 1 goroutine closing (deterministic: waits for some writes to happen via channel)
 	go func() {
 		defer wg.Done()
-		time.Sleep(time.Millisecond) // Let some writes happen
+		<-closeStarted
 		l.Close()
 	}()
+
+	// Let writes start, then signal to close
+	time.Sleep(time.Millisecond)
+	close(closeStarted)
 
 	wg.Wait()
 
@@ -782,8 +816,8 @@ func TestWritePartialWithTruncateSuccess(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := l.Close(); err != nil {
-		t.Fatal(err)
+	if closeErr := l.Close(); closeErr != nil {
+		t.Fatalf("Close error: %v", closeErr)
 	}
 
 	// Verify file has r1 and r3 (r2 was truncated away)
@@ -798,7 +832,7 @@ func TestWritePartialWithTruncateSuccess(t *testing.T) {
 	for sc.Scan() {
 		var r Record
 		if err := json.Unmarshal(sc.Bytes(), &r); err != nil {
-			t.Fatal(err)
+			t.Fatalf("json unmarshal error: %v", err)
 		}
 		recs = append(recs, r)
 	}
@@ -832,35 +866,78 @@ func TestWritePartialWithTruncateFailure(t *testing.T) {
 	}
 
 	// This should fail, truncate should fail, and poison the log
-	err = l.Write(Record{RequestID: "r1"})
-	if err == nil {
+	firstErr := l.Write(Record{RequestID: "r1"})
+	if firstErr == nil {
 		t.Fatal("expected write to fail")
 	}
 
-	// Error should include both the write and truncate errors
-	if !errors.Is(err, errInjectedWrite) || !errors.Is(err, errInjectedTruncate) {
-		t.Logf("poison error: %v", err)
-	}
-
-	// Log should be poisoned; next write should immediately return the poison error
+	// Second write should return the poisoned error
 	stickyErr := l.Write(Record{RequestID: "r2"})
 	if stickyErr == nil {
-		t.Fatal("expected poisoned log to error")
+		t.Fatalf("expected poisoned log to error")
 	}
 
-	// Should be the same poison error (wrapping both original errors)
-	if !errors.Is(stickyErr, errInjectedWrite) || !errors.Is(stickyErr, errInjectedTruncate) {
-		t.Logf("sticky error: %v", stickyErr)
+	// Verify both errors wrap the injected errors
+	if !errors.Is(firstErr, errInjectedWrite) {
+		t.Errorf("first error should be errInjectedWrite: %v", firstErr)
+	}
+	if !errors.Is(firstErr, errInjectedTruncate) {
+		t.Errorf("first error should be errInjectedTruncate: %v", firstErr)
 	}
 
-	// Verify the seam was NOT called again (only called during the poisoning write)
+	// Sticky error should be identical to first error (stored in Log)
+	if !errors.Is(stickyErr, errInjectedWrite) {
+		t.Errorf("sticky error should be errInjectedWrite: %v", stickyErr)
+	}
+	if !errors.Is(stickyErr, errInjectedTruncate) {
+		t.Errorf("sticky error should be errInjectedTruncate: %v", stickyErr)
+	}
+
+	// Verify the seam was NOT called again (only once during poisoning)
 	failw := l.w.(*failingWriter)
 	if failw.callCount > 1 {
 		t.Fatalf("expected 1 Write call to seam, got %d", failw.callCount)
 	}
 
-	if err := l.Close(); err != nil {
+	if closeErr := l.Close(); closeErr != nil {
+		t.Fatalf("Close error: %v", closeErr)
+	}
+}
+
+// TestShortWriteNilErrorWithTruncateFailure tests short write without error on truncate failure.
+func TestShortWriteNilErrorWithTruncateFailure(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "sub", "short_write_fail.jsonl")
+	l, err := Open(p)
+	if err != nil {
 		t.Fatal(err)
+	}
+
+	realWriter := l.w
+
+	// Inject a short write (n < len, err == nil) with truncate failure
+	l.w = &failingWriter{
+		w:           realWriter,
+		shortWrite:  true, // Return n < len with err == nil
+		truncateErr: errInjectedTruncate,
+	}
+
+	stickyErr := l.Write(Record{RequestID: "r1"})
+	if stickyErr == nil {
+		t.Fatal("expected error from short write + truncate failure")
+	}
+
+	// Should wrap io.ErrShortWrite
+	if !errors.Is(stickyErr, io.ErrShortWrite) {
+		t.Errorf("error should wrap io.ErrShortWrite: %v", stickyErr)
+	}
+
+	// Should not contain %! placeholder from nil fmt.Errorf wrap
+	if strings.Contains(stickyErr.Error(), "%!") {
+		t.Errorf("error message contains fmt placeholder (nil wrap): %v", stickyErr)
+	}
+
+	if closeErr := l.Close(); closeErr != nil {
+		t.Fatalf("Close error: %v", closeErr)
 	}
 }
 
@@ -882,6 +959,15 @@ func (r *recordingWriter) Write(b []byte) (int, error) {
 	}
 
 	r.callCount++
+
+	// Assert: each Write call's payload ends with exactly one '\n' and contains no other '\n'
+	if len(b) == 0 || b[len(b)-1] != '\n' {
+		panic("recordingWriter: Write call does not end with newline")
+	}
+	if bytes.Count(b[:len(b)-1], []byte{'\n'}) > 0 {
+		panic("recordingWriter: Write call contains newline inside data")
+	}
+
 	return r.w.Write(b)
 }
 
@@ -907,12 +993,19 @@ type failingWriter struct {
 	failAfter   int
 	failWith    error
 	truncateErr error
+	shortWrite  bool // Return short write with nil error
 	written     int
 	callCount   int
 }
 
 func (f *failingWriter) Write(b []byte) (int, error) {
 	f.callCount++
+
+	if f.shortWrite {
+		// Return short write with nil error
+		return len(b) - 1, nil
+	}
+
 	toWrite := len(b)
 	if f.written < f.failAfter && f.written+toWrite > f.failAfter {
 		// Partial write

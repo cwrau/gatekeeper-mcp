@@ -52,7 +52,7 @@ func Open(path string) (*Log, error) {
 
 	// Use Lstat to walk upward and find which ancestors don't exist yet.
 	// This allows us to chmod only the newly created directories, never touching pre-existing ones.
-	// TOCTOU note: A race between this Lstat walk and MkdirAll is accepted; the log directory is operator-owned.
+	// TOCTOU note: A race between this Lstat walk and mkdir is accepted; the log directory is operator-owned.
 	var toCreate []string // Directories we will create (bottom-up from dirPath)
 	current := dirPath
 	for {
@@ -74,28 +74,40 @@ func Open(path string) (*Log, error) {
 		current = parent
 	}
 
-	// Create all parent directories
-	if err := os.MkdirAll(dirPath, 0o700); err != nil {
-		return nil, err
-	}
+	// Check if the final directory existed
+	finalDirExisted := len(toCreate) == 0 || toCreate[0] != dirPath
 
-	// If the final directory existed, validate its permissions
-	if len(toCreate) == 0 || toCreate[len(toCreate)-1] != dirPath {
-		// Final directory was pre-existing; check it's not group/world accessible
+	if !finalDirExisted {
+		// We need to create the final directory.
+		// Create directories top-down (reverse toCreate order) with explicit chmod.
+		// This works correctly under restrictive umasks (e.g., 0o277).
+		for i := len(toCreate) - 1; i >= 0; i-- {
+			dir := toCreate[i]
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				// Mkdir failed; check if it's because parent doesn't exist or perms
+				if _, err := os.Stat(dir); err == nil {
+					// Directory exists now, chmod it
+					if err := os.Chmod(dir, 0o700); err != nil {
+						return nil, fmt.Errorf("chmod audit directory %q: %w", dir, err)
+					}
+				} else {
+					return nil, fmt.Errorf("mkdir audit directory %q: %w", dir, err)
+				}
+			} else {
+				// Mkdir succeeded; explicitly chmod to be umask-independent
+				if err := os.Chmod(dir, 0o700); err != nil {
+					return nil, fmt.Errorf("chmod audit directory %q: %w", dir, err)
+				}
+			}
+		}
+	} else {
+		// Final directory existed; validate its permissions
 		st, err := os.Stat(dirPath)
 		if err != nil {
 			return nil, err
 		}
 		if st.Mode().Perm()&0o077 != 0 {
 			return nil, fmt.Errorf("audit log directory %q is accessible by group or others", dirPath)
-		}
-	} else {
-		// We created the final directory. Chmod only the newly created directories to 0o700.
-		// Walk through toCreate (which are in bottom-up order, so we reverse to go top-down)
-		for i := len(toCreate) - 1; i >= 0; i-- {
-			if err := os.Chmod(toCreate[i], 0o700); err != nil {
-				return nil, fmt.Errorf("chmod audit directory %q: %w", toCreate[i], err)
-			}
 		}
 	}
 
@@ -147,20 +159,23 @@ func (l *Log) Write(r Record) error {
 	// Write the line
 	n, err := l.w.Write(line)
 	if err != nil || n != len(line) {
-		// Write failed or partial. Try to truncate back to pre-write state.
+		// Write failed or partial. Build the underlying write error.
+		writeErr := err
+		if writeErr == nil && n != len(line) {
+			// Short write with no error; use io.ErrShortWrite
+			writeErr = io.ErrShortWrite
+		}
+
+		// Try to truncate back to pre-write state.
 		// (Single-writer assumption: only one Write holds the lock at a time.)
 		truncErr := l.w.Truncate(sizeBefore)
 		if truncErr != nil {
 			// Truncate failed; poison the log
-			l.poisErr = fmt.Errorf("audit: write failed and truncate failed: write=%w, truncate=%w", err, truncErr)
+			l.poisErr = fmt.Errorf("audit: write failed and truncate failed: write=%w, truncate=%w", writeErr, truncErr)
 			return l.poisErr
 		}
 		// Truncate succeeded, return the original write error
-		if err == nil && n != len(line) {
-			// Short write with no error; wrap as io.ErrShortWrite
-			return fmt.Errorf("audit: write failed: %w", io.ErrShortWrite)
-		}
-		return fmt.Errorf("audit: write failed: %w", err)
+		return fmt.Errorf("audit: write failed: %w", writeErr)
 	}
 
 	return nil
