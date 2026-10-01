@@ -16,6 +16,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode"
 )
 
 const (
@@ -972,8 +973,8 @@ func TestValueHTMLMarkersForDangerousRunes(t *testing.T) {
 		})
 	}
 	// The same function renders keys, tool, ids on one line: newline is a marker there.
-	if got := plainText("a\nb\u202e"); got != "a⟦U+000A⟧b⟦U+202E⟧" {
-		t.Fatalf("plainText = %q", got)
+	if got := string(inlineHTML("a\nb\u202e")); got != "a⟦U+000A⟧b⟦U+202E⟧" {
+		t.Fatalf("inlineHTML = %q", got)
 	}
 }
 
@@ -999,10 +1000,8 @@ func TestPageNeverContainsRawDangerousRunes(t *testing.T) {
 		}
 	}
 	marked := "a⟦U+202E⟧txt.exe⟦U+200B⟧⟦U+200D⟧⟦U+FEFF⟧⟦U+2028⟧⟦U+2029⟧⟦U+2066⟧⟦U+2067⟧⟦U+2068⟧⟦U+2069⟧⟦U+001B⟧[2J⟦U+0000⟧⟦U+007F⟧⟦0xFF⟧end"
-	// html/template writes "+" as &#43; in text context; same rendered text.
-	enc := strings.ReplaceAll(marked, "+", "&#43;")
 	flat := strings.ReplaceAll(body, "<wbr>", "")
-	for _, want := range []string{"<h1>tool" + enc + "</h1>", "Session sess" + enc + "</p>", "<th>key" + enc + " (", "<td>val" + marked + "</td>"} {
+	for _, want := range []string{"<h1>tool" + marked + "</h1>", "Session sess" + marked + "</p>", "<th>key" + marked + " (", "<td>val" + marked + "</td>"} {
 		if !strings.Contains(flat, want) {
 			t.Errorf("body lacks %q", want)
 		}
@@ -1109,5 +1108,151 @@ func TestRateLimitKeyHeaderListIsUsedAsGiven(t *testing.T) {
 	}
 	if c := do("10.0.0.1:1", "1.2.3.4, 9.9.9.9"); c != 404 {
 		t.Fatalf("different list = %d", c)
+	}
+}
+
+func cellBetween(t *testing.T, body, open, close string) string {
+	t.Helper()
+	i := strings.Index(body, open)
+	if i < 0 {
+		t.Fatalf("%q not found", open)
+	}
+	i += len(open)
+	j := strings.Index(body[i:], close)
+	if j < 0 {
+		t.Fatalf("%q not found after %q", close, open)
+	}
+	return body[i : i+j]
+}
+
+func assertChunked(t *testing.T, what, cell, want string) {
+	t.Helper()
+	chunks := strings.Split(cell, "<wbr>")
+	for i, c := range chunks {
+		if n := len([]rune(c)); n > chunkRunes {
+			t.Fatalf("%s: chunk %d has %d runes", what, i, n)
+		}
+	}
+	if strings.Join(chunks, "") != want {
+		t.Fatalf("%s: rendered text is not the complete input (%d chunks)", what, len(chunks))
+	}
+}
+
+func TestInlineHTMLEscapesAndNeverBreaksLines(t *testing.T) {
+	got := string(inlineHTML("<script></th><wbr><br>&nbsp;\"'"))
+	want := "&lt;script&gt;&lt;/th&gt;&lt;wbr&gt;&lt;br&gt;&amp;nbsp;&#34;&#39;"
+	if got != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+	if got := string(inlineHTML("a\nb")); got != "a⟦U+000A⟧b" || strings.Contains(got, "<br>") {
+		t.Fatalf("newline in key: %q", got)
+	}
+	if a, b := inlineHTML("a b"), inlineHTML("a  b"); a == b || string(b) != "a&nbsp;&nbsp;b" || string(a) != "a b" {
+		t.Fatalf("spaces not distinguishable: %q vs %q", a, b)
+	}
+}
+
+func TestLongKeyToolAndSessionAreChunked(t *testing.T) {
+	const n = 100 << 10
+	key := strings.Repeat("x", n)
+	tool := strings.Repeat("t", 5000)
+	sess := strings.Repeat("s", 5000)
+	body, err := renderView(View{ID: "id1", SessionID: sess, Desc: Desc{Tool: tool, Facts: map[string]string{key: "valuetail"}}, ExpiresAt: time.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(body)
+	assertChunked(t, "key", cellBetween(t, s, "<th>", " (9 chars)</th>"), key)
+	assertChunked(t, "tool", cellBetween(t, s, "<h1>", "</h1>"), tool)
+	assertChunked(t, "session", cellBetween(t, s, "<p>Session ", "</p>"), sess)
+	if !strings.Contains(s, "<td>valuetail</td>") {
+		t.Error("value cell missing")
+	}
+	if !strings.Contains(s, "<wbr>") || strings.Count(s, "<wbr>") < n/chunkRunes {
+		t.Error("key not chunked")
+	}
+}
+
+func TestInvisibleRunesAreMarked(t *testing.T) {
+	var all []rune
+	all = append(all, 0x3164, 0xFFA0, 0x115F, 0x1160, 0x2800, 0x034F, 0x17B4, 0x17B5, 0xFE0F)
+	for r := rune(0x180B); r <= 0x180F; r++ {
+		all = append(all, r)
+	}
+	for r := rune(0xFE00); r <= 0xFE0F; r++ {
+		all = append(all, r)
+	}
+	for r := rune(0xE0100); r <= 0xE01EF; r++ {
+		all = append(all, r)
+	}
+	for _, rng := range unicode.Other_Default_Ignorable_Code_Point.R16 {
+		for r := rune(rng.Lo); r <= rune(rng.Hi); r += rune(rng.Stride) {
+			all = append(all, r)
+		}
+	}
+	for _, rng := range unicode.Other_Default_Ignorable_Code_Point.R32 {
+		for r := rune(rng.Lo); r <= rune(rng.Hi); r += rune(rng.Stride) {
+			all = append(all, r)
+		}
+	}
+	for _, r := range all {
+		want := fmt.Sprintf("⟦U+%04X⟧", r)
+		for name, got := range map[string]string{
+			"value": string(valueHTML("a" + string(r) + "b")),
+			"key":   string(inlineHTML("a" + string(r) + "b")),
+		} {
+			if got != "a"+want+"b" {
+				t.Errorf("%s: U+%04X rendered %q, want %q", name, r, got, "a"+want+"b")
+			}
+		}
+	}
+	for _, kept := range []string{"日本語", "e" + string(rune(0x301)), "🚀", "-_.:/"} {
+		if got := string(valueHTML(kept)); got != kept {
+			t.Errorf("%q altered to %q", kept, got)
+		}
+	}
+}
+
+func TestFactsAreRenderedInSortedKeyOrder(t *testing.T) {
+	body, err := renderView(View{ID: "i", SessionID: "s", Desc: Desc{Tool: "t", Facts: map[string]string{"b": "2", "c": "3", "a": "1", "A": "0"}}, ExpiresAt: time.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(body)
+	last := -1
+	for _, k := range []string{"<th>A (", "<th>a (", "<th>b (", "<th>c ("} {
+		i := strings.Index(s, k)
+		if i < 0 || i <= last {
+			t.Fatalf("row %q at %d not after previous %d", k, i, last)
+		}
+		last = i
+	}
+}
+
+func TestLengthDisplayCountsRunesNotBytes(t *testing.T) {
+	v := strings.Repeat("日", 3) // 3 runes, 9 bytes
+	body, err := renderView(View{ID: "i", SessionID: "s", Desc: Desc{Tool: "t", Facts: map[string]string{"k": v}}, ExpiresAt: time.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), "<th>k (3 chars)</th>") {
+		t.Fatalf("length display wrong: %s", body)
+	}
+}
+
+func TestIdentifiersAreSanitized(t *testing.T) {
+	rlo := string(rune(0x202e))
+	body, err := renderView(View{ID: "ab" + rlo + "cd", SessionID: "se" + rlo + "ss", Desc: Desc{Tool: "to" + rlo + "ol"}, ExpiresAt: time.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(body)
+	for _, want := range []string{"<p>Approval ab⟦U+202E⟧cd</p>", "<p>Session se⟦U+202E⟧ss</p>", "<h1>to⟦U+202E⟧ol</h1>"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	if strings.Contains(s, rlo) {
+		t.Error("raw RLO in page")
 	}
 }

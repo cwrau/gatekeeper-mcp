@@ -116,7 +116,7 @@ var pageTmpl = template.Must(template.New("page").Parse(`<!doctype html>
 `))
 
 type fact struct {
-	K   string
+	K   template.HTML
 	Len int
 	V   template.HTML
 }
@@ -244,6 +244,17 @@ func (m *Manager) servePage(w http.ResponseWriter, r *http.Request) {
 		notFound(w)
 		return
 	}
+	body, err := renderView(v)
+	if err != nil {
+		plain(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	respond(w, http.StatusOK, "text/html; charset=utf-8", body)
+}
+
+// renderView renders the approval page; every untrusted string in v goes
+// through inlineHTML or valueHTML.
+func renderView(v View) ([]byte, error) {
 	keys := make([]string, 0, len(v.Desc.Facts))
 	for k := range v.Desc.Facts {
 		keys = append(keys, k)
@@ -251,18 +262,17 @@ func (m *Manager) servePage(w http.ResponseWriter, r *http.Request) {
 	sort.Strings(keys)
 	facts := make([]fact, 0, len(keys))
 	for _, k := range keys {
-		facts = append(facts, fact{plainText(k), utf8.RuneCountInString(v.Desc.Facts[k]), valueHTML(v.Desc.Facts[k])})
+		facts = append(facts, fact{inlineHTML(k), utf8.RuneCountInString(v.Desc.Facts[k]), valueHTML(v.Desc.Facts[k])})
 	}
 	var buf bytes.Buffer
 	err := pageTmpl.Execute(&buf, map[string]any{
-		"Tool": plainText(v.Desc.Tool), "ID": plainText(v.ID), "Session": plainText(v.SessionID),
+		"Tool": inlineHTML(v.Desc.Tool), "ID": inlineHTML(v.ID), "Session": inlineHTML(v.SessionID),
 		"Expires": v.ExpiresAt.UTC().Format(time.RFC3339), "Facts": facts,
 	})
 	if err != nil {
-		plain(w, http.StatusInternalServerError, "internal error")
-		return
+		return nil, err
 	}
-	respond(w, http.StatusOK, "text/html; charset=utf-8", buf.Bytes())
+	return buf.Bytes(), nil
 }
 
 // parseDecision accepts exactly one field, decision, with exactly one value
@@ -354,7 +364,7 @@ func tokenize(s string, multiline bool) []tok {
 			out = append(out, tok{s: "⟦TAB⟧"})
 		case r == ' ':
 			out = append(out, tok{s: " "})
-		case r == '⟦' || r == '⟧' || !unicode.IsPrint(r):
+		case r == '⟦' || r == '⟧' || !unicode.IsPrint(r) || invisible(r):
 			out = append(out, tok{s: fmt.Sprintf("⟦U+%04X⟧", r)})
 		default:
 			out = append(out, tok{s: string(r)})
@@ -364,25 +374,22 @@ func tokenize(s string, multiline bool) []tok {
 	return out
 }
 
-// plainText is the single-line sanitized form of s; escape it when rendering.
-func plainText(s string) string {
-	var b strings.Builder
-	for _, t := range tokenize(s, false) {
-		b.WriteString(t.s)
-	}
-	return b.String()
-}
-
-// valueHTML renders an untrusted fact value as complete, escaped HTML: text
+// valueHTML renders an untrusted multi-line fact value as complete, escaped HTML: text
 // is sanitized by tokenize, every token is HTML-escaped, spaces that HTML
 // would collapse or hide (runs, line edges) are written as &nbsp;, lines are
 // joined with <br> and lines are cut into chunks of at most chunkRunes runes
 // joined with <wbr>. The only unescaped markup is the <br>, <wbr> and &nbsp;
 // emitted here, which is why this is the one place that returns template.HTML.
-func valueHTML(s string) template.HTML {
+func valueHTML(s string) template.HTML { return renderHTML(s, true) }
+
+// inlineHTML renders untrusted single-line text (keys, tool, ids): same as
+// valueHTML, but a newline is a visible marker and no <br> is ever emitted.
+func inlineHTML(s string) template.HTML { return renderHTML(s, false) }
+
+func renderHTML(s string, multiline bool) template.HTML {
 	var lines [][]tok
 	var cur []tok
-	for _, t := range tokenize(s, true) {
+	for _, t := range tokenize(s, multiline) {
 		if t.nl {
 			lines = append(lines, cur)
 			cur = nil
@@ -412,4 +419,17 @@ func valueHTML(s string) template.HTML {
 		}
 	}
 	return template.HTML(b.String())
+}
+
+// invisible reports default-ignorable runes that unicode.IsPrint lets through
+// but that render as nothing (fillers, braille blank, joiners, variation
+// selectors). Emoji presentation selectors therefore show as markers too.
+func invisible(r rune) bool {
+	switch r {
+	case 0x3164, 0xFFA0, 0x115F, 0x1160, 0x2800, 0x034F, 0x17B4, 0x17B5:
+		return true
+	}
+	return (r >= 0x180B && r <= 0x180F) ||
+		unicode.Is(unicode.Variation_Selector, r) ||
+		unicode.Is(unicode.Other_Default_Ignorable_Code_Point, r)
 }
