@@ -115,14 +115,44 @@ func (f *fakeForge) state() (merged, created, commented []string, calls int) {
 	return append([]string(nil), f.merged...), append([]string(nil), f.created...), append([]string(nil), f.commented...), f.approvalCalls
 }
 
-// countingRunner counts every git invocation that goes through gitexec.
+// countingRunner counts every git invocation that goes through gitexec; before,
+// if set, runs ahead of each invocation with its git subcommand.
 type countingRunner struct {
-	n atomic.Int32
+	n      atomic.Int32
+	mu     sync.Mutex
+	before func(sub string)
+	subs   []string
 }
 
 func (c *countingRunner) Run(ctx context.Context, dir string, env []string, name string, args ...string) (gitexec.Result, error) {
 	c.n.Add(1)
+	sub := subcommand(args)
+	c.mu.Lock()
+	c.subs = append(c.subs, sub)
+	before := c.before
+	c.mu.Unlock()
+	if before != nil {
+		before(sub)
+	}
 	return gitexec.OSRunner{}.Run(ctx, dir, env, name, args...)
+}
+
+func (c *countingRunner) subcommands() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.subs...)
+}
+
+// subcommand returns the first argument after gitexec's "-c k=v" safety prefix.
+func subcommand(args []string) string {
+	for i := 0; i < len(args); i++ {
+		if args[i] == "-c" {
+			i++
+			continue
+		}
+		return args[i]
+	}
+	return ""
 }
 
 type fixture struct {
@@ -274,7 +304,7 @@ func (f *fixture) writeGlobalConfig(t *testing.T, extra string) {
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
 	root := resolvedTemp(t)
-	f := &fixture{root: root, hostDir: filepath.Join(root, "proj"), bare: filepath.Join(root, "bare.git"),
+	f := &fixture{root: root, hostDir: filepath.Join(root, "proj"), bare: filepath.Join(root, "home", "bare.git"),
 		upBare: filepath.Join(root, "up.git"), home: filepath.Join(root, "home")}
 	if err := os.MkdirAll(f.hostDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -412,6 +442,9 @@ func (f *fixture) assertDeniedAudit(t *testing.T, tool, want string) audit.Recor
 // assertPathFree fails if s contains any host temp-dir or home prefix.
 func (f *fixture) assertPathFree(t *testing.T, s string) {
 	t.Helper()
+	if strings.Contains(s, "~/") {
+		t.Fatalf("home-relative path leaked to the agent: %q", s)
+	}
 	forbidden := []string{os.TempDir(), f.root, f.hostDir, f.home}
 	if r, err := filepath.EvalSymlinks(os.TempDir()); err == nil {
 		forbidden = append(forbidden, r)

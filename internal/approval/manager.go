@@ -86,7 +86,9 @@ type pending struct {
 	desc                  Desc
 	hash                  string
 	expires               time.Time
+	tier                  int
 	decided               bool
+	announced             bool
 	outcome               Outcome
 	channel               string
 	done                  chan struct{}
@@ -147,12 +149,19 @@ type Handle struct {
 	p  *pending
 }
 
-// Create registers a pending approval and notifies asynchronously; it never
-// blocks on the notifier. The URL secret goes only to the notifier.
+// Create is Reserve followed by Announce.
 func (m *Manager) Create(sessionID string, tier int, desc Desc) *Handle {
+	h := m.Reserve(sessionID, tier, desc)
+	h.Announce()
+	return h
+}
+
+// Reserve registers a pending approval without notifying anyone: it counts in
+// PendingViews, can be decided and its TTL starts now. Announce sends the notification.
+func (m *Manager) Reserve(sessionID string, tier int, desc Desc) *Handle {
 	desc.Facts = cloneFacts(desc.Facts)
 	p := &pending{
-		id: randHex(6), secret: newUUID(), sessionID: sessionID, desc: desc, hash: desc.Hash(),
+		id: randHex(6), secret: newUUID(), sessionID: sessionID, desc: desc, hash: desc.Hash(), tier: tier,
 		done: make(chan struct{}),
 	}
 	m.mu.Lock()
@@ -162,11 +171,25 @@ func (m *Manager) Create(sessionID string, tier int, desc Desc) *Handle {
 	m.byID[p.id] = p
 	m.bySecret[p.secret] = p
 	m.mu.Unlock()
+	return &Handle{ID: p.id, m: m, p: p}
+}
+
+// Announce notifies asynchronously (never blocking on the notifier), at most
+// once per approval and only while it is still pending and unexpired. The URL
+// secret goes only to the notifier.
+func (h *Handle) Announce() {
+	m, p := h.m, h.p
+	m.mu.Lock()
+	if p.announced || p.decided || !m.now().Before(p.expires) {
+		m.mu.Unlock()
+		return
+	}
+	p.announced = true
+	m.mu.Unlock()
 	if m.notifier != nil {
-		n := Notification{Kind: "approval", ID: p.id, Summary: Summarize(desc), URL: m.baseURL + "/a/" + p.secret, Tier: tier}
+		n := Notification{Kind: "approval", ID: p.id, Summary: Summarize(p.desc), URL: m.baseURL + "/a/" + p.secret, Tier: p.tier}
 		go m.notify(n, p.secret)
 	}
-	return &Handle{ID: p.id, m: m, p: p}
 }
 
 func (m *Manager) notify(n Notification, secret string) {

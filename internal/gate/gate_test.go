@@ -653,10 +653,200 @@ func TestNegativeCapRefusesTier2(t *testing.T) {
 	e := newEnv(t, policy.Tier2, time.Second)
 	e.g.MaxPendingGlobal = -1
 	cnt, run := runCounter()
-	if _, err := e.g.Do(context.Background(), req(run)); err == nil || !strings.Contains(err.Error(), "invalid pending approval cap") || cnt.Load() != 0 {
+	if _, err := e.g.Do(context.Background(), req(run)); !errors.Is(err, ErrBadConfig) || cnt.Load() != 0 {
 		t.Fatalf("err=%v ran=%d", err, cnt.Load())
 	}
 	if len(e.mgr.PendingViews()) != 0 {
 		t.Fatal("approval created despite invalid cap")
 	}
+}
+
+func TestBrokenAuditSendsNoApprovalNotification(t *testing.T) {
+	e := newEnv(t, policy.Tier2, time.Second)
+	if err := e.g.Audit.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cnt, run := runCounter()
+	if _, err := e.g.Do(context.Background(), req(run)); !errors.Is(err, ErrAudit) || cnt.Load() != 0 {
+		t.Fatalf("err=%v ran=%d", err, cnt.Load())
+	}
+	time.Sleep(50 * time.Millisecond)
+	e.notif.mu.Lock()
+	n := len(e.notif.list)
+	e.notif.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("%d notifications sent although the pending record could not be audited", n)
+	}
+	if len(e.mgr.PendingViews()) != 0 {
+		t.Fatal("reservation left pending")
+	}
+}
+
+// auditPeekNotifier records, at notification time, which decisions the audit log already holds.
+type auditPeekNotifier struct {
+	e    *env
+	t    *testing.T
+	seen chan string
+}
+
+func (a *auditPeekNotifier) Notify(_ context.Context, n approval.Notification) error {
+	f, err := os.ReadFile(a.e.audit)
+	if err != nil {
+		a.seen <- "read error: " + err.Error()
+		return nil
+	}
+	a.seen <- string(f)
+	return nil
+}
+
+func TestPendingRecordIsWrittenBeforeTheNotification(t *testing.T) {
+	e := newEnv(t, policy.Tier2, 2*time.Second)
+	peek := &auditPeekNotifier{e: e, t: t, seen: make(chan string, 1)}
+	e.mgr = approval.NewManager(2*time.Second, "https://g", peek)
+	e.g.Approval = e.mgr
+	cnt, run := runCounter()
+	done := make(chan error, 1)
+	go func() { _, err := e.g.Do(context.Background(), req(run)); done <- err }()
+	var logged string
+	select {
+	case logged = <-peek.seen:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no notification")
+	}
+	if !strings.Contains(logged, `"decision":"pending-approval"`) {
+		t.Fatalf("audit at notification time = %q", logged)
+	}
+	v := e.mgr.PendingViews()
+	if len(v) != 1 {
+		t.Fatalf("pending = %+v", v)
+	}
+	if err := e.mgr.DecideID(v[0].ID, false, "admin-cli"); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, ErrApprovalDenied) || cnt.Load() != 0 {
+		t.Fatalf("err=%v ran=%d", err, cnt.Load())
+	}
+}
+
+func TestCapRefusalHasNoCounts(t *testing.T) {
+	e := newEnv(t, policy.Tier2, 5*time.Second)
+	e.g.MaxPendingPerSession, e.g.MaxPendingGlobal = 1, 2
+	_, run := runCounter()
+	done := make(chan error, 2)
+	go func() { _, err := e.g.Do(context.Background(), reqFor("a", run)); done <- err }()
+	go func() { _, err := e.g.Do(context.Background(), reqFor("b", run)); done <- err }()
+	notes := e.notif.waitN(t, "approval", 2)
+	for _, sess := range []string{"a", "c"} {
+		_, err := e.g.Do(context.Background(), reqFor(sess, run))
+		if !errors.Is(err, ErrTooManyPending) || strings.ContainsAny(err.Error(), "0123456789") {
+			t.Fatalf("%s: err = %v", sess, err)
+		}
+	}
+	for _, n := range notes {
+		if err := e.mgr.DecideID(n.ID, false, "admin-cli"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		if err := <-done; !errors.Is(err, ErrApprovalDenied) {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestRequestPolicySnapshotIsUsed(t *testing.T) {
+	e := newEnv(t, policy.Deny, time.Second)
+	cnt, run := runCounter()
+	r := req(run)
+	r.Policy = rules(policy.Tier0)
+	if _, err := e.g.Do(context.Background(), r); err != nil || cnt.Load() != 1 {
+		t.Fatalf("snapshot ignored: err=%v ran=%d", err, cnt.Load())
+	}
+	e2 := newEnv(t, policy.Tier0, time.Second)
+	r2 := req(run)
+	r2.Policy = rules(policy.Deny)
+	if _, err := e2.g.Do(context.Background(), r2); !errors.Is(err, ErrDenied) || cnt.Load() != 1 {
+		t.Fatalf("snapshot ignored: err=%v ran=%d", err, cnt.Load())
+	}
+}
+
+// blockingNotifier holds every notification until its context ends.
+type blockingNotifier struct {
+	inFlight, maxInFlight, started, finished atomic.Int32
+}
+
+func (b *blockingNotifier) Notify(ctx context.Context, _ approval.Notification) error {
+	b.started.Add(1)
+	n := b.inFlight.Add(1)
+	for {
+		m := b.maxInFlight.Load()
+		if n <= m || b.maxInFlight.CompareAndSwap(m, n) {
+			break
+		}
+	}
+	<-ctx.Done()
+	b.inFlight.Add(-1)
+	b.finished.Add(1)
+	return ctx.Err()
+}
+
+func TestTier1NotificationsAreBoundedAndStopOnClose(t *testing.T) {
+	logs := &lockedWriter{w: &bytes.Buffer{}}
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+	e := newEnv(t, policy.Tier1, time.Second)
+	bn := &blockingNotifier{}
+	e.g.Notifier = bn
+	for range 20 {
+		if _, err := e.g.Do(context.Background(), req(ok)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for bn.started.Load() < maxInfoInFlight && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if s, m := bn.started.Load(), bn.maxInFlight.Load(); s != maxInfoInFlight || m != maxInfoInFlight {
+		t.Fatalf("started %d, max in flight %d, want %d", s, m, maxInfoInFlight)
+	}
+	e.g.Close()
+	for bn.finished.Load() < maxInfoInFlight && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if f := bn.finished.Load(); f != maxInfoInFlight {
+		t.Fatalf("finished %d after Close", f)
+	}
+	if _, err := e.g.Do(context.Background(), req(ok)); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if s := bn.started.Load(); s != maxInfoInFlight {
+		t.Fatalf("notification started after Close (%d)", s)
+	}
+	out := logs.String()
+	if c := strings.Count(out, "too many in flight"); c != 20-maxInfoInFlight {
+		t.Fatalf("%d drops logged, want %d:\n%s", c, 20-maxInfoInFlight, out)
+	}
+	if !strings.Contains(out, "gate closed") {
+		t.Fatalf("drop after Close not logged:\n%s", out)
+	}
+}
+
+type lockedWriter struct {
+	mu sync.Mutex
+	w  *bytes.Buffer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
+
+func (l *lockedWriter) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.String()
 }

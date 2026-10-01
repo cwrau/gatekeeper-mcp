@@ -204,6 +204,18 @@ var kinds = []repoKind{
 	{"linked-worktree", linkedWorktree, "feat/wt"},
 }
 
+// stdoutRunner delegates to r and replaces the stdout of every call.
+type stdoutRunner struct {
+	r      Runner
+	stdout string
+}
+
+func (s stdoutRunner) Run(ctx context.Context, dir string, env []string, name string, args ...string) (Result, error) {
+	res, err := s.r.Run(ctx, dir, env, name, args...)
+	res.Stdout = s.stdout
+	return res, err
+}
+
 type fakeCall struct {
 	dir, name string
 	env, args []string
@@ -275,6 +287,11 @@ func ctx(t *testing.T) context.Context {
 	t.Cleanup(cancel)
 	return c
 }
+
+const (
+	fakeSHA  = "0123456789abcdef0123456789abcdef01234567"
+	otherSHA = "89abcdef0123456789abcdef0123456789abcdef"
+)
 
 // origHome is the real HOME before any test isolates it.
 var origHome = os.Getenv("HOME")
@@ -610,7 +627,7 @@ func TestPushRealGit(t *testing.T) {
 			}
 			tip := commitFile(t, repo.WorkTree, "b", "2", "two")
 			bare := initBare(t)
-			res, err := Push(ctx(t), OSRunner{}, repo, bare, branch, false)
+			res, err := Push(ctx(t), OSRunner{}, repo, bare, branch, tip, nil)
 			if err != nil || res.ExitCode != 0 {
 				t.Fatalf("Push: %v %+v", err, res)
 			}
@@ -620,11 +637,15 @@ func TestPushRealGit(t *testing.T) {
 			// diverge: rewrite the tip; non-force push is rejected, force push lands
 			runGit(t, repo.WorkTree, "-c", "user.name=S", "-c", "user.email=s@example.com", "commit", "-q", "--amend", "-m", "two'")
 			newTip := runGit(t, repo.WorkTree, "rev-parse", "HEAD")
-			res, err = Push(ctx(t), OSRunner{}, repo, bare, branch, false)
+			res, err = Push(ctx(t), OSRunner{}, repo, bare, branch, newTip, nil)
 			if err != nil || res.ExitCode == 0 {
 				t.Fatalf("non-force push of rewritten branch: want non-zero exit, got %v %+v", err, res)
 			}
-			res, err = Push(ctx(t), OSRunner{}, repo, bare, branch, true)
+			res, err = Push(ctx(t), OSRunner{}, repo, bare, branch, newTip, &Lease{Expected: newTip})
+			if err != nil || res.ExitCode == 0 {
+				t.Fatalf("force push with a stale lease: want non-zero exit, got %v %+v", err, res)
+			}
+			res, err = Push(ctx(t), OSRunner{}, repo, bare, branch, newTip, &Lease{Expected: tip})
 			if err != nil || res.ExitCode != 0 {
 				t.Fatalf("force Push: %v %+v", err, res)
 			}
@@ -642,7 +663,7 @@ func TestPushDetachedHeadAccepted(t *testing.T) {
 	tip := commitFile(t, repo.WorkTree, "a", "1", "one")
 	runGit(t, repo.WorkTree, "switch", "-q", "--detach")
 	bare := initBare(t)
-	res, err := Push(ctx(t), OSRunner{}, repo, bare, "main", false)
+	res, err := Push(ctx(t), OSRunner{}, repo, bare, "main", tip, nil)
 	if err != nil || res.ExitCode != 0 {
 		t.Fatalf("Push: %v %+v", err, res)
 	}
@@ -839,7 +860,7 @@ func TestHostileRepoPushIsInert(t *testing.T) {
 			good, evil := initBare(t), initBare(t)
 			goodURL, evilURL := "ssh://fakehost"+good, "ssh://fakehost"+evil
 			poison(t, repo, markers, goodURL, evilURL)
-			res, err := Push(ctx(t), OSRunner{}, repo, goodURL, k.branch, false)
+			res, err := Push(ctx(t), OSRunner{}, repo, goodURL, k.branch, tip, nil)
 			assertNoMarkers(t, markers)
 			if err != nil || res.ExitCode != 0 {
 				t.Fatalf("Push: %v %+v", err, res)
@@ -923,7 +944,7 @@ func TestHostileURLInsteadOfIgnored(t *testing.T) {
 	good, evil := initBare(t), initBare(t)
 	runGit(t, repo.WorkTree, "push", "-q", evil, "main:evilbranch")
 	mustAppend(t, filepath.Join(repo.CommonDir, "config"), fmt.Sprintf("[url %q]\n\tinsteadOf = %s\n", evil, good))
-	res, err := Push(ctx(t), OSRunner{}, repo, good, "main", false)
+	res, err := Push(ctx(t), OSRunner{}, repo, good, "main", tip, nil)
 	if err != nil || res.ExitCode != 0 {
 		t.Fatalf("Push: %v %+v", err, res)
 	}
@@ -983,10 +1004,27 @@ func TestArgvEnvAndShadowContents(t *testing.T) {
 					[]string{"commit", "--no-verify", "--no-gpg-sign", "-m", "-m x"}, true},
 				{"commit-signed", func(r Runner) (Result, error) { return Commit(ctx(t), r, repo, "feat: s", true) },
 					[]string{"commit", "--no-verify", "-S", "-m", "feat: s"}, true},
-				{"push", func(r Runner) (Result, error) { return Push(ctx(t), r, repo, "https://h/o/r", "feat/x", false) },
-					[]string{"push", "--no-verify", "--no-recurse-submodules", "--", "https://h/o/r", "refs/heads/feat/x:refs/heads/feat/x"}, false},
-				{"push-force", func(r Runner) (Result, error) { return Push(ctx(t), r, repo, "/with space/r.git", "main", true) },
-					[]string{"push", "--no-verify", "--no-recurse-submodules", "--force", "--", "/with space/r.git", "refs/heads/main:refs/heads/main"}, false},
+				{"push", func(r Runner) (Result, error) { return Push(ctx(t), r, repo, "https://h/o/r", "feat/x", fakeSHA, nil) },
+					[]string{"push", "--no-verify", "--no-recurse-submodules", "--", "https://h/o/r", fakeSHA + ":refs/heads/feat/x"}, false},
+				{"push-force-new", func(r Runner) (Result, error) {
+					return Push(ctx(t), r, repo, "/with space/r.git", "main", fakeSHA, &Lease{})
+				},
+					[]string{"push", "--no-verify", "--no-recurse-submodules", "--force-with-lease=refs/heads/main:", "--", "/with space/r.git", fakeSHA + ":refs/heads/main"}, false},
+				{"push-force", func(r Runner) (Result, error) {
+					return Push(ctx(t), r, repo, "/r", "main", fakeSHA, &Lease{Expected: otherSHA})
+				},
+					[]string{"push", "--no-verify", "--no-recurse-submodules", "--force-with-lease=refs/heads/main:" + otherSHA, "--", "/r", fakeSHA + ":refs/heads/main"}, false},
+				{"rev-parse", func(r Runner) (Result, error) {
+					sha, err := ResolveBranchTip(ctx(t), stdoutRunner{r, fakeSHA + "\n"}, repo, "feat/x")
+					if err == nil && sha != fakeSHA {
+						err = fmt.Errorf("sha = %q", sha)
+					}
+					return Result{}, err
+				}, []string{"rev-parse", "--verify", "--quiet", "--end-of-options", "refs/heads/feat/x^{commit}"}, false},
+				{"ls-remote", func(r Runner) (Result, error) {
+					_, err := RemoteTip(ctx(t), r, repo, "https://h/o/r", "feat/x")
+					return Result{}, err
+				}, []string{"ls-remote", "--exit-code", "--", "https://h/o/r", "refs/heads/feat/x"}, false},
 				{"fetch", func(r Runner) (Result, error) { return Fetch(ctx(t), r, repo, "ssh://git@h/o/r.git", "fork") },
 					[]string{"fetch", "--no-recurse-submodules", "--no-tags", "--", "ssh://git@h/o/r.git", "+refs/heads/*:refs/remotes/fork/*"}, false},
 			} {
@@ -1080,11 +1118,11 @@ func TestShadowLinksPackedRefsOnlyWhenPresent(t *testing.T) {
 	commitFile(t, repo.WorkTree, "a", "1", "one")
 	var seen [][]string
 	f := &fakeRunner{inspect: func(c fakeCall) { seen = append(seen, dirNames(t, envOne(t, c.env, "GIT_DIR"))) }}
-	if _, err := Push(ctx(t), f, repo, "/r", "main", false); err != nil {
+	if _, err := Push(ctx(t), f, repo, "/r", "main", fakeSHA, nil); err != nil {
 		t.Fatal(err)
 	}
 	runGit(t, repo.WorkTree, "pack-refs", "--all")
-	if _, err := Push(ctx(t), f, repo, "/r", "main", false); err != nil {
+	if _, err := Push(ctx(t), f, repo, "/r", "main", fakeSHA, nil); err != nil {
 		t.Fatal(err)
 	}
 	want := [][]string{{"HEAD", "config", "objects", "refs"}, {"HEAD", "config", "objects", "packed-refs", "refs"}}
@@ -1126,7 +1164,7 @@ func TestShadowConfigFromEntries(t *testing.T) {
 				shadow := envOne(t, c.env, "GIT_DIR")
 				cfg = runGit(t, shadow, "config", "--file", filepath.Join(shadow, "config"), "--list")
 			}}
-			if _, err := Push(ctx(t), f, repo, "/r", "main", false); err != nil {
+			if _, err := Push(ctx(t), f, repo, "/r", "main", fakeSHA, nil); err != nil {
 				t.Fatal(err)
 			}
 			if cfg != tc.want {
@@ -1167,11 +1205,32 @@ func TestArgumentsRejectedBeforeAnyExec(t *testing.T) {
 	}
 	var calls []call
 	for _, b := range []string{"-f", "--upload-pack=x", "a..b", "", "main\n", "main:evil", "refs/heads/../x", "x.lock", "a b"} {
-		calls = append(calls, call{"push branch " + fmt.Sprintf("%q", b), func(r Runner) (Result, error) { return Push(ctx(t), r, repo, "https://h/o/r", b, false) }})
+		calls = append(calls,
+			call{"push branch " + fmt.Sprintf("%q", b), func(r Runner) (Result, error) { return Push(ctx(t), r, repo, "https://h/o/r", b, fakeSHA, nil) }},
+			call{"rev-parse branch " + fmt.Sprintf("%q", b), func(r Runner) (Result, error) {
+				_, err := ResolveBranchTip(ctx(t), r, repo, b)
+				return Result{}, err
+			}},
+			call{"ls-remote branch " + fmt.Sprintf("%q", b), func(r Runner) (Result, error) {
+				_, err := RemoteTip(ctx(t), r, repo, "https://h/o/r", b)
+				return Result{}, err
+			}})
+	}
+	for _, sha := range []string{"", "main", "HEAD", "-f", fakeSHA[:39], strings.ToUpper(fakeSHA), fakeSHA + "0", "g" + fakeSHA[1:], fakeSHA + ":refs/heads/x"} {
+		calls = append(calls, call{"push sha " + fmt.Sprintf("%q", sha), func(r Runner) (Result, error) { return Push(ctx(t), r, repo, "https://h/o/r", "main", sha, nil) }})
+		if sha != "" {
+			calls = append(calls, call{"push lease " + fmt.Sprintf("%q", sha), func(r Runner) (Result, error) {
+				return Push(ctx(t), r, repo, "https://h/o/r", "main", fakeSHA, &Lease{Expected: sha})
+			}})
+		}
 	}
 	for _, u := range badURLs {
 		calls = append(calls,
-			call{"push url " + fmt.Sprintf("%q", u), func(r Runner) (Result, error) { return Push(ctx(t), r, repo, u, "main", false) }},
+			call{"push url " + fmt.Sprintf("%q", u), func(r Runner) (Result, error) { return Push(ctx(t), r, repo, u, "main", fakeSHA, nil) }},
+			call{"ls-remote url " + fmt.Sprintf("%q", u), func(r Runner) (Result, error) {
+				_, err := RemoteTip(ctx(t), r, repo, u, "main")
+				return Result{}, err
+			}},
 			call{"fetch url " + fmt.Sprintf("%q", u), func(r Runner) (Result, error) { return Fetch(ctx(t), r, repo, u, "fork") }})
 	}
 	for _, n := range []string{"-x", "", "a/b", "a..b", "--all"} {
@@ -1249,7 +1308,7 @@ func TestHeadValidation(t *testing.T) {
 				}
 				shadowHead = string(b)
 			}}
-			_, err := Push(ctx(t), f, repo, "/r", "main", false)
+			_, err := Push(ctx(t), f, repo, "/r", "main", fakeSHA, nil)
 			if !tc.ok {
 				if !errors.Is(err, ErrInvalidHead) {
 					t.Fatalf("want ErrInvalidHead, got %v", err)
@@ -1279,7 +1338,7 @@ func TestHeadOversizeMessage(t *testing.T) {
 	isolateHome(t, "")
 	repo := plainRepo(t)
 	mustWrite(t, filepath.Join(repo.GitDir, "HEAD"), strings.Repeat("a", maxHead+1), 0o644)
-	_, err := Push(ctx(t), &fakeRunner{}, repo, "/r", "main", false)
+	_, err := Push(ctx(t), &fakeRunner{}, repo, "/r", "main", fakeSHA, nil)
 	if !errors.Is(err, ErrInvalidHead) || !strings.Contains(err.Error(), "too large") {
 		t.Fatalf("want too-large ErrInvalidHead, got %v", err)
 	}
@@ -1299,7 +1358,7 @@ func TestHeadSymlinkRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := &fakeRunner{}
-	_, err := Push(ctx(t), f, repo, "/r", "main", false)
+	_, err := Push(ctx(t), f, repo, "/r", "main", fakeSHA, nil)
 	if !errors.Is(err, ErrInvalidHead) || !errors.Is(err, syscall.ELOOP) {
 		t.Fatalf("want ErrInvalidHead wrapping ELOOP, got %v", err)
 	}
@@ -1330,7 +1389,7 @@ func TestHeadFIFOAndDirRejectedWithoutHanging(t *testing.T) {
 			}
 			done := make(chan error, 1)
 			go func() {
-				_, err := Push(context.Background(), &fakeRunner{}, repo, "/r", "main", false)
+				_, err := Push(context.Background(), &fakeRunner{}, repo, "/r", "main", fakeSHA, nil)
 				done <- err
 			}()
 			select {
@@ -1424,7 +1483,7 @@ func TestRepoLayoutRejected(t *testing.T) {
 			if tc.commit {
 				_, err = Commit(ctx(t), f, repo, "feat: x", false)
 			} else {
-				_, err = Push(ctx(t), f, repo, "/r", "main", false)
+				_, err = Push(ctx(t), f, repo, "/r", "main", fakeSHA, nil)
 			}
 			if !errors.Is(err, ErrInvalidRepo) {
 				t.Fatalf("want ErrInvalidRepo, got %v", err)
@@ -1453,7 +1512,7 @@ func TestRepoPathsMustBeAbsoluteAndClean(t *testing.T) {
 		repo := base
 		mut(&repo)
 		f := &fakeRunner{}
-		_, err := Push(ctx(t), f, repo, "/r", "main", false)
+		_, err := Push(ctx(t), f, repo, "/r", "main", fakeSHA, nil)
 		if !errors.Is(err, ErrInvalidRepo) {
 			t.Errorf("%+v: want ErrInvalidRepo, got %v", repo, err)
 		} else {
@@ -1525,7 +1584,7 @@ func TestShadowBaseRejected(t *testing.T) {
 				repo.ShadowBase = tc.base(t, repo)
 				before := runGit(t, repo.WorkTree, "status", "--porcelain", "--ignored")
 				f := &fakeRunner{}
-				_, err := Push(ctx(t), f, repo, "/r", k.branch, false)
+				_, err := Push(ctx(t), f, repo, "/r", k.branch, fakeSHA, nil)
 				if !errors.Is(err, ErrShadowBase) {
 					t.Fatalf("want ErrShadowBase, got %v", err)
 				}
@@ -1550,7 +1609,7 @@ func TestShadowBaseCreated0700(t *testing.T) {
 	t.Cleanup(func() { syscall.Umask(old) })
 	repo := plainRepo(t)
 	assertNotExist(t, repo.ShadowBase)
-	if _, err := Push(ctx(t), &fakeRunner{}, repo, "/r", "main", false); err != nil {
+	if _, err := Push(ctx(t), &fakeRunner{}, repo, "/r", "main", fakeSHA, nil); err != nil {
 		t.Fatal(err)
 	}
 	fi, err := os.Lstat(repo.ShadowBase)
@@ -1561,7 +1620,7 @@ func TestShadowBaseCreated0700(t *testing.T) {
 		t.Fatalf("ShadowBase mode = %v", fi.Mode())
 	}
 	// reused on the next call
-	if _, err := Push(ctx(t), &fakeRunner{}, repo, "/r", "main", false); err != nil {
+	if _, err := Push(ctx(t), &fakeRunner{}, repo, "/r", "main", fakeSHA, nil); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -1580,7 +1639,7 @@ func TestShadowBaseCreated0700UnderRestrictiveUmask(t *testing.T) {
 		}
 		shadowMode = fi.Mode().Perm()
 	}}
-	if _, err := Push(ctx(t), f, repo, "/r", "main", false); err != nil {
+	if _, err := Push(ctx(t), f, repo, "/r", "main", fakeSHA, nil); err != nil {
 		t.Fatal(err)
 	}
 	if shadowMode != 0o700 {
@@ -1670,7 +1729,7 @@ func TestConcurrentCallsUseDistinctShadows(t *testing.T) {
 			case 0:
 				_, err = Commit(c, b, repo, "feat: c", false)
 			case 1:
-				_, err = Push(c, b, repo, "/r", "main", false)
+				_, err = Push(c, b, repo, "/r", "main", fakeSHA, nil)
 			default:
 				_, err = Fetch(c, b, repo, "/r", "fork")
 			}
@@ -1813,7 +1872,7 @@ func TestNestedSymlinksRefused(t *testing.T) {
 				case "commit":
 					_, err = Commit(context.Background(), f, repo, "feat: x", false)
 				case "push":
-					_, err = Push(context.Background(), f, repo, "/r", "main", false)
+					_, err = Push(context.Background(), f, repo, "/r", "main", fakeSHA, nil)
 				default:
 					_, err = Fetch(context.Background(), f, repo, "/r", "fork")
 				}
@@ -1872,7 +1931,7 @@ func TestManyLooseRefsAccepted(t *testing.T) {
 	for i := range 2000 {
 		mustWrite(t, filepath.Join(repo.CommonDir, "refs", "heads", "b", fmt.Sprint(i/100), fmt.Sprint(i)), strings.Repeat("a", 40)+"\n", 0o644)
 	}
-	if _, err := Push(ctx(t), &fakeRunner{}, repo, "/r", "main", false); err != nil {
+	if _, err := Push(ctx(t), &fakeRunner{}, repo, "/r", "main", fakeSHA, nil); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -1890,7 +1949,7 @@ func TestRefWalkBounded(t *testing.T) {
 		mustWrite(t, filepath.Join(repo.CommonDir, "refs", "heads", fmt.Sprint(i)), strings.Repeat("a", 40)+"\n", 0o644)
 	}
 	f := &fakeRunner{}
-	_, err := Push(ctx(t), f, repo, "/r", "main", false)
+	_, err := Push(ctx(t), f, repo, "/r", "main", fakeSHA, nil)
 	if !errors.Is(err, ErrInvalidRepo) || !strings.Contains(err.Error(), "more than 50 entries under <commondir>/refs") {
 		t.Fatalf("want bounded-walk error, got %v", err)
 	}
@@ -1972,7 +2031,7 @@ func TestShadowConfigWriteErrorScrubbed(t *testing.T) {
 	script(t, fake, "git", `echo "error: could not lock config file $3: Permission denied" >&2; exit 255`)
 	t.Setenv("PATH", fake+":"+os.Getenv("PATH"))
 	f := &fakeRunner{}
-	_, err := Push(ctx(t), f, repo, "/r", "main", false)
+	_, err := Push(ctx(t), f, repo, "/r", "main", fakeSHA, nil)
 	if err == nil || !strings.Contains(err.Error(), "write shadow config") || !strings.Contains(err.Error(), "<shadow>/config") {
 		t.Fatalf("want scrubbed shadow config error, got %v", err)
 	}
@@ -1989,7 +2048,7 @@ func TestScrubbedErrorKeepsSentinelsDropsPathErrors(t *testing.T) {
 	if err := os.Remove(filepath.Join(repo.GitDir, "HEAD")); err != nil {
 		t.Fatal(err)
 	}
-	_, err := Push(ctx(t), &fakeRunner{}, repo, "/r", "main", false)
+	_, err := Push(ctx(t), &fakeRunner{}, repo, "/r", "main", fakeSHA, nil)
 	if !errors.Is(err, ErrInvalidHead) || !errors.Is(err, fs.ErrNotExist) || !errors.Is(err, syscall.ENOENT) {
 		t.Fatalf("sentinels lost: %v", err)
 	}
@@ -2006,7 +2065,7 @@ func TestScrubbedErrorKeepsSentinelsDropsPathErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := &fakeRunner{err: fmt.Errorf("run git: %w", &fs.PathError{Op: "chdir", Path: repo.WorkTree, Err: syscall.ENOENT})}
-	_, err = Push(ctx(t), f, repo, "/r", "main", false)
+	_, err = Push(ctx(t), f, repo, "/r", "main", fakeSHA, nil)
 	if !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("errno lost: %v", err)
 	}
@@ -2070,7 +2129,7 @@ func TestProductionRefusesNonNetworkTransports(t *testing.T) {
 			var res Result
 			var err error
 			if op == "push" {
-				res, err = Push(ctx(t), OSRunner{}, repo, url, "main", false)
+				res, err = Push(ctx(t), OSRunner{}, repo, url, "main", runGit(t, repo.WorkTree, "rev-parse", "HEAD"), nil)
 			} else {
 				res, err = Fetch(ctx(t), OSRunner{}, repo, url, "fork")
 			}
@@ -2100,7 +2159,7 @@ func TestConcurrentFirstUseOfShadowBase(t *testing.T) {
 	for range n {
 		go func() {
 			<-start
-			_, err := Push(c, &fakeRunner{}, repo, "/r", "main", false)
+			_, err := Push(c, &fakeRunner{}, repo, "/r", "main", fakeSHA, nil)
 			errs <- err
 		}()
 	}
@@ -2225,7 +2284,7 @@ func TestDirtySubmoduleHooksDoNotRun(t *testing.T) {
 	}
 	assertNoMarkers(t, markers)
 	bare := initBare(t)
-	if res, err := Push(ctx(t), OSRunner{}, repo, bare, "main", false); err != nil || res.ExitCode != 0 {
+	if res, err := Push(ctx(t), OSRunner{}, repo, bare, "main", runGit(t, repo.WorkTree, "rev-parse", "HEAD"), nil); err != nil || res.ExitCode != 0 {
 		t.Fatalf("Push: %v %+v", err, res)
 	}
 	if res, err := Fetch(ctx(t), OSRunner{}, repo, bare, "fork"); err != nil || res.ExitCode != 0 {
@@ -2238,7 +2297,7 @@ func TestDirtySubmoduleHooksDoNotRun(t *testing.T) {
 
 func allOps(c context.Context, r Runner, repo Repo) map[string]error {
 	_, cerr := Commit(c, r, repo, "feat: x", false)
-	_, perr := Push(c, r, repo, "/r", "main", false)
+	_, perr := Push(c, r, repo, "/r", "main", fakeSHA, nil)
 	_, ferr := Fetch(c, r, repo, "/r", "fork")
 	return map[string]error{"commit": cerr, "push": perr, "fetch": ferr}
 }
@@ -2281,7 +2340,7 @@ func TestRealDeadlineIsDeadlineExceeded(t *testing.T) {
 			case "commit":
 				_, err = Commit(c, sleepRunner{}, repo, "feat: x", false)
 			case "push":
-				_, err = Push(c, sleepRunner{}, repo, "/r", "main", false)
+				_, err = Push(c, sleepRunner{}, repo, "/r", "main", fakeSHA, nil)
 			default:
 				_, err = Fetch(c, sleepRunner{}, repo, "/r", "fork")
 			}
@@ -2348,7 +2407,7 @@ func TestRefsWalkSkipsConcurrentlyPrunedDir(t *testing.T) {
 		}
 	}
 	t.Cleanup(func() { testWalkHook = nil })
-	if _, err := Push(ctx(t), &fakeRunner{}, repo, "/r", "main", false); err != nil {
+	if _, err := Push(ctx(t), &fakeRunner{}, repo, "/r", "main", fakeSHA, nil); err != nil {
 		t.Fatalf("pruned dir mid-walk must be skipped: %v", err)
 	}
 	if !removed {
@@ -2375,7 +2434,7 @@ func TestRefsWalkPermissionDeniedFailsClosed(t *testing.T) {
 		}
 	})
 	f := &fakeRunner{}
-	_, err := Push(ctx(t), f, repo, "/r", "main", false)
+	_, err := Push(ctx(t), f, repo, "/r", "main", fakeSHA, nil)
 	if !errors.Is(err, ErrInvalidRepo) || !errors.Is(err, fs.ErrPermission) {
 		t.Fatalf("want ErrInvalidRepo + ErrPermission, got %v", err)
 	}
@@ -2454,7 +2513,7 @@ func TestAllowLocalTransportsForTestingRestores(t *testing.T) {
 	ext := "ext::sh -c touch% " + marker
 
 	restore := AllowLocalTransportsForTesting()
-	res, err := Push(ctx(t), OSRunner{}, repo, "file://"+bare, "main", false)
+	res, err := Push(ctx(t), OSRunner{}, repo, "file://"+bare, "main", runGit(t, repo.WorkTree, "rev-parse", "HEAD"), nil)
 	if err != nil || res.ExitCode != 0 {
 		t.Fatalf("push with local transports allowed: %v %+v", err, res)
 	}
@@ -2468,7 +2527,7 @@ func TestAllowLocalTransportsForTestingRestores(t *testing.T) {
 
 	commitFile(t, repo.WorkTree, "b", "2", "two")
 	for _, url := range []string{bare, "file://" + bare, ext} {
-		res, err := Push(ctx(t), OSRunner{}, repo, url, "main", false)
+		res, err := Push(ctx(t), OSRunner{}, repo, url, "main", runGit(t, repo.WorkTree, "rev-parse", "HEAD"), nil)
 		if err != nil || res.ExitCode == 0 || !strings.Contains(res.Stderr, "not allowed") {
 			t.Errorf("push %q after restore: want transport refused, got %v %+v", url, err, res)
 		}
@@ -2480,5 +2539,184 @@ func TestAllowLocalTransportsForTestingRestores(t *testing.T) {
 	assertNotExist(t, marker)
 	if got, want := runGit(t, bare, "rev-parse", "refs/heads/main"), runGit(t, repo.WorkTree, "rev-parse", "HEAD~1"); got != want {
 		t.Fatalf("bare main = %s, want first commit %s (second push must not land)", got, want)
+	}
+}
+
+// ---------------------------------------------------------------- commit-bound pushes
+
+func TestResolveBranchTipAndRemoteTipRealGit(t *testing.T) {
+	for _, k := range kinds {
+		t.Run(k.name, func(t *testing.T) {
+			isolateHome(t, "")
+			repo := k.make(t)
+			tip := commitFile(t, repo.WorkTree, "a", "1", "one")
+			got, err := ResolveBranchTip(ctx(t), OSRunner{}, repo, k.branch)
+			if err != nil || got != tip {
+				t.Fatalf("ResolveBranchTip = %q, %v; want %s", got, err, tip)
+			}
+			if _, err := ResolveBranchTip(ctx(t), OSRunner{}, repo, "nope"); !errors.Is(err, ErrUnknownBranch) {
+				t.Fatalf("unknown branch: %v", err)
+			}
+			bare := initBare(t)
+			if got, err := RemoteTip(ctx(t), OSRunner{}, repo, bare, k.branch); err != nil || got != "" {
+				t.Fatalf("RemoteTip before push = %q, %v", got, err)
+			}
+			if res, err := Push(ctx(t), OSRunner{}, repo, bare, k.branch, tip, nil); err != nil || res.ExitCode != 0 {
+				t.Fatalf("Push: %v %+v", err, res)
+			}
+			// ls-remote patterns match ref name suffixes: this ref matches too and must be ignored.
+			runGit(t, bare, "update-ref", "refs/x/refs/heads/"+k.branch, initialCommit(t, bare, tip))
+			if got, err := RemoteTip(ctx(t), OSRunner{}, repo, bare, k.branch); err != nil || got != tip {
+				t.Fatalf("RemoteTip after push = %q, %v; want %s", got, err, tip)
+			}
+			assertNoShadows(t, repo.ShadowBase)
+		})
+	}
+}
+
+func TestRemoteTipKeepsProductionProtocols(t *testing.T) {
+	isolateHome(t, "")
+	productionProtocols(t)
+	repo := plainRepo(t)
+	commitFile(t, repo.WorkTree, "a", "1", "one")
+	marker := filepath.Join(resolved(t, t.TempDir()), "ext-ran")
+	for _, url := range []string{initBare(t), "ext::sh -c touch% " + marker} {
+		if got, err := RemoteTip(ctx(t), OSRunner{}, repo, url, "main"); !errors.Is(err, ErrRemote) || !strings.Contains(err.Error(), "not allowed") || got != "" {
+			t.Errorf("%q: got %q, %v", url, got, err)
+		}
+	}
+	assertNotExist(t, marker)
+}
+
+func TestPushOfUnknownCommitFails(t *testing.T) {
+	isolateHome(t, "")
+	repo := plainRepo(t)
+	commitFile(t, repo.WorkTree, "a", "1", "one")
+	bare := initBare(t)
+	res, err := Push(ctx(t), OSRunner{}, repo, bare, "main", fakeSHA, nil)
+	if err != nil || res.ExitCode == 0 {
+		t.Fatalf("push of a missing commit: %v %+v", err, res)
+	}
+	if got := runGit(t, bare, "for-each-ref"); got != "" {
+		t.Fatalf("bare got %q", got)
+	}
+}
+
+// Push sends the given commit, not whatever the branch points to now.
+func TestPushSendsTheGivenCommitNotTheBranchTip(t *testing.T) {
+	isolateHome(t, "")
+	repo := plainRepo(t)
+	first := commitFile(t, repo.WorkTree, "a", "1", "one")
+	commitFile(t, repo.WorkTree, "b", "2", "two")
+	bare := initBare(t)
+	if res, err := Push(ctx(t), OSRunner{}, repo, bare, "main", first, nil); err != nil || res.ExitCode != 0 {
+		t.Fatalf("Push: %v %+v", err, res)
+	}
+	if got := runGit(t, bare, "rev-parse", "refs/heads/main"); got != first {
+		t.Fatalf("remote main = %s, want %s", got, first)
+	}
+}
+
+func TestPushLeaseForNewBranch(t *testing.T) {
+	isolateHome(t, "")
+	repo := plainRepo(t)
+	tip := commitFile(t, repo.WorkTree, "a", "1", "one")
+	bare := initBare(t)
+	if res, err := Push(ctx(t), OSRunner{}, repo, bare, "main", tip, &Lease{}); err != nil || res.ExitCode != 0 {
+		t.Fatalf("lease push of a new branch: %v %+v", err, res)
+	}
+	next := commitFile(t, repo.WorkTree, "b", "2", "two")
+	if res, err := Push(ctx(t), OSRunner{}, repo, bare, "main", next, &Lease{}); err != nil || res.ExitCode == 0 {
+		t.Fatalf("must-not-exist lease on an existing branch: want non-zero exit, got %v %+v", err, res)
+	}
+	if got := runGit(t, bare, "rev-parse", "refs/heads/main"); got != tip {
+		t.Fatalf("remote main = %s, want %s", got, tip)
+	}
+}
+
+// initialCommit returns a commit in bare different from not (a root commit of an empty tree).
+func initialCommit(t *testing.T, bare, not string) string {
+	t.Helper()
+	tree := runGit(t, bare, "hash-object", "-t", "tree", "-w", "--stdin")
+	c := runGit(t, bare, "-c", "user.name=X", "-c", "user.email=x@example.com", "commit-tree", tree, "-m", "other")
+	if c == not {
+		t.Fatal("commit collision")
+	}
+	return c
+}
+
+// ---------------------------------------------------------------- path swap after the caller's check
+
+// swapForSymlink replaces dir by a symlink to target (the original moves aside).
+func swapForSymlink(t *testing.T, dir, target string) {
+	t.Helper()
+	if err := os.Rename(dir, dir+".orig"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, dir); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type countRunner struct {
+	n atomic.Int32
+}
+
+func (c *countRunner) Run(ctx context.Context, dir string, env []string, name string, args ...string) (Result, error) {
+	c.n.Add(1)
+	return OSRunner{}.Run(ctx, dir, env, name, args...)
+}
+
+func TestRepoPathSwappedAfterCheckIsRefused(t *testing.T) {
+	for _, k := range kinds {
+		for _, which := range []string{"work tree", "git dir", "common dir"} {
+			t.Run(k.name+"/"+which, func(t *testing.T) {
+				isolateHome(t, "")
+				repo := k.make(t)
+				commitFile(t, repo.WorkTree, "a", "1", "one")
+				other := plainRepo(t)
+				otherTip := commitFile(t, other.WorkTree, "secret", "s", "other repo")
+				switch which {
+				case "work tree":
+					swapForSymlink(t, repo.WorkTree, other.WorkTree)
+				case "git dir":
+					swapForSymlink(t, repo.GitDir, other.GitDir)
+				case "common dir":
+					swapForSymlink(t, repo.CommonDir, other.CommonDir)
+				}
+				bare := initBare(t)
+				r := &countRunner{}
+				stage(t, other.WorkTree, "staged", "x")
+				ops := map[string]func() error{
+					"commit": func() error { _, err := Commit(ctx(t), r, repo, "feat: x", false); return err },
+					"push":   func() error { _, err := Push(ctx(t), r, repo, bare, k.branch, otherTip, nil); return err },
+					"fetch":  func() error { _, err := Fetch(ctx(t), r, repo, bare, "fork"); return err },
+					"rev-parse": func() error {
+						_, err := ResolveBranchTip(ctx(t), r, repo, k.branch)
+						return err
+					},
+					"ls-remote": func() error { _, err := RemoteTip(ctx(t), r, repo, bare, k.branch); return err },
+				}
+				for name, op := range ops {
+					err := op()
+					// A swapped common dir under a linked worktree also changes the git dir path.
+					if !errors.Is(err, ErrInvalidRepo) {
+						t.Errorf("%s: want ErrInvalidRepo, got %v", name, err)
+						continue
+					}
+					assertPathFree(t, err.Error())
+				}
+				if r.n.Load() != 0 {
+					t.Fatalf("git ran %d times on a swapped repo", r.n.Load())
+				}
+				if got := runGit(t, bare, "for-each-ref"); got != "" {
+					t.Fatalf("other repo's commit pushed: %q", got)
+				}
+				if got := runGit(t, other.WorkTree, "rev-parse", "HEAD"); got != otherTip {
+					t.Fatalf("other repo changed: HEAD %s", got)
+				}
+				assertNoShadows(t, repo.ShadowBase)
+			})
+		}
 	}
 }

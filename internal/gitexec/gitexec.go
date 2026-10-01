@@ -7,6 +7,15 @@
 // with objects/info/alternates is refused. Commit uses the real index via GIT_INDEX_FILE.
 // Only the https and ssh transports are allowed.
 //
+// Repo paths are re-resolved right before the shadow is built and must still equal the resolved
+// paths the caller checked; a component swapped for a symlink in the meantime (e.g. .git now
+// pointing at another host repo) is refused. Residual window: a swap between that re-check and
+// git opening the paths is not detected (an fd-based openat2 design is future hardening). At worst
+// host git then operates on another host repo the host user can reach (that repo's integrity, or
+// pushing its objects to the policy-allowed remote); never code execution or credential exposure,
+// because git only ever sees the generated shadow config with hooks disabled. Pushes name an
+// explicit commit, so a pushed foreign repo would have to contain the approved commit.
+//
 // Before git starts, the whole refs/ tree and the top level of objects/ are checked to contain
 // only real directories and regular files (no symlinks, FIFOs, devices), so git cannot be steered
 // into another host repo. Residual window: the sandbox can still swap an entry for a symlink
@@ -56,6 +65,8 @@ var (
 	ErrInvalidHead     = errors.New("invalid HEAD")
 	ErrDetachedHead    = errors.New("refusing to commit on a detached HEAD (the commit would be lost)")
 	ErrShadowBase      = errors.New("invalid shadow base")
+	ErrUnknownBranch   = errors.New("unknown branch")
+	ErrRemote          = errors.New("remote query failed")
 )
 
 // Repo describes a verified repository. All paths are absolute and already symlink-resolved.
@@ -214,17 +225,87 @@ func checkURL(url string) error {
 	return nil
 }
 
-func Push(ctx context.Context, r Runner, repo Repo, url, branch string, force bool) (Result, error) {
-	argErr := checkURL(url)
+// Lease turns Push into a force push that only succeeds while the remote branch is still at
+// Expected; an empty Expected means the remote branch must not exist.
+type Lease struct{ Expected string }
+
+func validSHA(s string) bool { return (len(s) == 40 || len(s) == 64) && isLowerHex(s) }
+
+func checkSHA(what, s string) error {
+	if !validSHA(s) {
+		return fmt.Errorf("%w: %s must be a full lowercase hex object id", ErrInvalidArgument, what)
+	}
+	return nil
+}
+
+// Push sends exactly commit sha to refs/heads/<branch> at url. A nil lease is a normal
+// (fast-forward only) push; a non-nil lease is a --force-with-lease push.
+func Push(ctx context.Context, r Runner, repo Repo, url, branch, sha string, lease *Lease) (Result, error) {
+	argErr := errors.Join(checkURL(url), checkSHA("commit", sha))
+	if err := gitsafe.ValidRef(branch); err != nil {
+		argErr = errors.Join(argErr, fmt.Errorf("%w: %w", ErrInvalidArgument, err))
+	}
+	args := []string{"push", "--no-verify", "--no-recurse-submodules"}
+	if lease != nil {
+		if lease.Expected != "" {
+			argErr = errors.Join(argErr, checkSHA("lease", lease.Expected))
+		}
+		args = append(args, "--force-with-lease=refs/heads/"+branch+":"+lease.Expected)
+	}
+	spec := sha + ":refs/heads/" + branch
+	return run(ctx, r, repo, false, append(args, "--", url, spec), argErr)
+}
+
+// ResolveBranchTip returns the commit refs/heads/<branch> points to in repo.
+func ResolveBranchTip(ctx context.Context, r Runner, repo Repo, branch string) (string, error) {
+	var argErr error
 	if err := gitsafe.ValidRef(branch); err != nil {
 		argErr = fmt.Errorf("%w: %w", ErrInvalidArgument, err)
 	}
-	args := []string{"push", "--no-verify", "--no-recurse-submodules"}
-	if force {
-		args = append(args, "--force")
+	res, err := run(ctx, r, repo, false, []string{"rev-parse", "--verify", "--quiet", "--end-of-options", "refs/heads/" + branch + "^{commit}"}, argErr)
+	if err != nil {
+		return "", err
 	}
-	spec := "refs/heads/" + branch + ":refs/heads/" + branch
-	return run(ctx, r, repo, false, append(args, "--", url, spec), argErr)
+	if res.ExitCode != 0 {
+		return "", fmt.Errorf("%w: %q is not a local branch pointing at a commit", ErrUnknownBranch, branch)
+	}
+	sha := strings.TrimSuffix(res.Stdout, "\n")
+	if !validSHA(sha) {
+		return "", fmt.Errorf("%w: unexpected rev-parse output", ErrInvalidRepo)
+	}
+	return sha, nil
+}
+
+// RemoteTip returns the commit refs/heads/<branch> points to at url, or "" if it does not exist.
+func RemoteTip(ctx context.Context, r Runner, repo Repo, url, branch string) (string, error) {
+	argErr := checkURL(url)
+	if err := gitsafe.ValidRef(branch); err != nil {
+		argErr = errors.Join(argErr, fmt.Errorf("%w: %w", ErrInvalidArgument, err))
+	}
+	ref := "refs/heads/" + branch
+	res, err := run(ctx, r, repo, false, []string{"ls-remote", "--exit-code", "--", url, ref}, argErr)
+	if err != nil {
+		return "", err
+	}
+	switch res.ExitCode {
+	case 0:
+	case 2:
+		return "", nil
+	default:
+		return "", fmt.Errorf("%w: ls-remote exit %d: %s", ErrRemote, res.ExitCode, strings.TrimSpace(res.Stderr))
+	}
+	tip := ""
+	for _, line := range strings.Split(strings.TrimSuffix(res.Stdout, "\n"), "\n") {
+		sha, name, ok := strings.Cut(line, "\t")
+		if !ok || name != ref {
+			continue
+		}
+		if tip != "" || !validSHA(sha) {
+			return "", fmt.Errorf("%w: unexpected ls-remote output", ErrRemote)
+		}
+		tip = sha
+	}
+	return tip, nil
 }
 
 func Fetch(ctx context.Context, r Runner, repo Repo, url, remoteName string) (Result, error) {
@@ -271,6 +352,9 @@ func runShadow(ctx context.Context, r Runner, repo Repo, commit bool, args []str
 	if commit && detached {
 		return Result{}, ErrDetachedHead
 	}
+	if err := repo.checkResolved(); err != nil {
+		return Result{}, err
+	}
 
 	shadow, err := os.MkdirTemp(base, "gk-")
 	if err != nil {
@@ -309,6 +393,23 @@ func (repo Repo) checkPaths() error {
 	} {
 		if !filepath.IsAbs(p.path) || filepath.Clean(p.path) != p.path {
 			return fmt.Errorf("%w: %s path must be absolute and clean", ErrInvalidRepo, p.name)
+		}
+	}
+	return nil
+}
+
+// checkResolved refuses a repo whose paths no longer resolve to themselves: a component was
+// swapped for a symlink after the caller resolved and checked them.
+func (repo Repo) checkResolved() error {
+	for _, p := range []struct{ name, path string }{
+		{"work tree", repo.WorkTree}, {"git dir", repo.GitDir}, {"common dir", repo.CommonDir},
+	} {
+		rp, err := filepath.EvalSymlinks(p.path)
+		if err != nil {
+			return fmt.Errorf("%w: re-resolve %s: %w", ErrInvalidRepo, p.name, osCause(err))
+		}
+		if rp != p.path {
+			return fmt.Errorf("%w: %s changed since it was checked (it now resolves elsewhere)", ErrInvalidRepo, p.name)
 		}
 	}
 	return nil
@@ -750,7 +851,7 @@ func (e *scrubbedError) Error() string   { return e.msg }
 func (e *scrubbedError) Unwrap() []error { return e.causes }
 
 var sentinels = []error{
-	ErrInvalidArgument, ErrInvalidRepo, ErrInvalidHead, ErrDetachedHead, ErrShadowBase,
+	ErrInvalidArgument, ErrInvalidRepo, ErrInvalidHead, ErrDetachedHead, ErrShadowBase, ErrUnknownBranch, ErrRemote,
 	context.Canceled, context.DeadlineExceeded, exec.ErrNotFound,
 }
 

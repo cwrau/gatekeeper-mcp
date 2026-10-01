@@ -967,3 +967,98 @@ func TestFactsMutationRaceWithReaders(t *testing.T) {
 	close(stop)
 	wg.Wait()
 }
+
+func (f *fakeNotifier) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.list)
+}
+
+// settleNotifications gives notifier goroutines time to run, then returns the count.
+func settleNotifications(f *fakeNotifier) int {
+	time.Sleep(50 * time.Millisecond)
+	return f.count()
+}
+
+func TestReserveCountsWithoutNotifying(t *testing.T) {
+	fn := &fakeNotifier{}
+	m := NewManager(time.Second, "https://g", fn)
+	h := m.Reserve("s1", 2, desc())
+	v := m.PendingViews()
+	if len(v) != 1 || v[0].ID != h.ID || v[0].SessionID != "s1" || v[0].Desc.Facts["branch"] != "x" {
+		t.Fatalf("pending = %+v", v)
+	}
+	if n := settleNotifications(fn); n != 0 {
+		t.Fatalf("Reserve notified %d times", n)
+	}
+	h.Announce()
+	n := fn.last(t)
+	if n.Kind != "approval" || n.ID != h.ID || n.Tier != 2 || !strings.HasPrefix(n.URL, "https://g/a/") || n.Summary != Summarize(desc()) {
+		t.Fatalf("notification = %+v", n)
+	}
+	h.Announce()
+	if c := settleNotifications(fn); c != 1 {
+		t.Fatalf("Announce twice sent %d notifications", c)
+	}
+	if err := m.DecideSecret(secretOf(t, n, "https://g"), true, "page"); err != nil {
+		t.Fatal(err)
+	}
+	if res := h.Wait(context.Background()); res.Outcome != Approved || res.Channel != "page" {
+		t.Fatalf("res = %+v", res)
+	}
+}
+
+func TestReserveCancelNeverNotifies(t *testing.T) {
+	fn := &fakeNotifier{}
+	m := NewManager(time.Second, "https://g", fn)
+	h := m.Reserve("s1", 2, desc())
+	h.Cancel()
+	h.Announce()
+	if n := settleNotifications(fn); n != 0 {
+		t.Fatalf("canceled reservation notified %d times", n)
+	}
+	if len(m.PendingViews()) != 0 {
+		t.Fatal("canceled reservation still pending")
+	}
+	if res := h.Wait(context.Background()); res.Outcome != Canceled {
+		t.Fatalf("res = %+v", res)
+	}
+}
+
+func TestAnnounceAfterDecideIsNoop(t *testing.T) {
+	fn := &fakeNotifier{}
+	m := NewManager(time.Second, "https://g", fn)
+	h := m.Reserve("s1", 2, desc())
+	if err := m.DecideID(h.ID, false, "admin-cli"); err != nil {
+		t.Fatal(err)
+	}
+	h.Announce()
+	if n := settleNotifications(fn); n != 0 {
+		t.Fatalf("decided reservation notified %d times", n)
+	}
+	if res := h.Wait(context.Background()); res.Outcome != Denied {
+		t.Fatalf("res = %+v", res)
+	}
+}
+
+func TestReserveStartsTTL(t *testing.T) {
+	fn := &fakeNotifier{}
+	clk := newFakeClock()
+	m := NewManager(time.Minute, "https://g", fn)
+	m.now = clk.Now
+	h := m.Reserve("s1", 2, desc())
+	clk.Advance(time.Minute)
+	if len(m.PendingViews()) != 0 {
+		t.Fatal("expired reservation still pending")
+	}
+	h.Announce()
+	if n := settleNotifications(fn); n != 0 {
+		t.Fatalf("expired reservation notified %d times", n)
+	}
+	if err := m.DecideID(h.ID, true, "admin-cli"); !errors.Is(err, ErrNotPending) {
+		t.Fatalf("decide after expiry: %v", err)
+	}
+	if res := h.Wait(context.Background()); res.Outcome != TimedOut {
+		t.Fatalf("res = %+v", res)
+	}
+}

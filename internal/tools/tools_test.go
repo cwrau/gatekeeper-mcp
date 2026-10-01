@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/cwrau/gatekeeper-mcp/internal/forge"
 	"github.com/cwrau/gatekeeper-mcp/internal/gate"
+	"github.com/cwrau/gatekeeper-mcp/internal/gitexec"
 	"github.com/cwrau/gatekeeper-mcp/internal/pathmap"
 	"github.com/cwrau/gatekeeper-mcp/internal/policy"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
@@ -47,7 +49,8 @@ func TestCommitThenPushTier1(t *testing.T) {
 		t.Fatalf("pushed %q, want %q", got, want)
 	}
 	r := f.lastRecord(t, "git_push")
-	if r.Decision != "executed" || r.Tier != "1" || r.Facts["url"] != "example.test/me/proj" || r.Facts["protected"] != "false" {
+	if r.Decision != "executed" || r.Tier != "1" || r.Facts["url"] != "example.test/me/proj" || r.Facts["protected"] != "false" ||
+		r.Facts["commit"] != sh(t, f.hostDir, "rev-parse", "HEAD") {
 		t.Fatalf("push audit = %+v", r)
 	}
 	deadline := time.Now().Add(5 * time.Second)
@@ -71,6 +74,9 @@ func TestPushProtectedBranchNeedsApproval(t *testing.T) {
 		done <- err
 	}()
 	id := f.approvalID(t)
+	if v := f.mgr.PendingViews(); len(v) != 1 || v[0].Desc.Facts["commit"] != head || len(head) != 40 {
+		t.Fatalf("pending = %+v, want commit %s", v, head)
+	}
 	if err := f.mgr.DecideID(id, false, "admin-cli"); err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +117,8 @@ func TestForcePushNeedsApproval(t *testing.T) {
 		done <- err
 	}()
 	id := f.approvalID(t)
-	if v := f.mgr.PendingViews(); len(v) != 1 || v[0].Desc.Facts["force"] != "true" || v[0].Desc.Facts["branch"] != "feat/x" {
+	if v := f.mgr.PendingViews(); len(v) != 1 || v[0].Desc.Facts["force"] != "true" || v[0].Desc.Facts["branch"] != "feat/x" ||
+		v[0].Desc.Facts["remote_tip"] != noRemoteBranch || v[0].Desc.Facts["commit"] != sh(t, f.hostDir, "rev-parse", "HEAD") {
 		t.Fatalf("pending = %+v", v)
 	}
 	if err := f.mgr.DecideID(id, false, "admin-cli"); err != nil {
@@ -125,22 +132,34 @@ func TestForcePushNeedsApproval(t *testing.T) {
 	}
 }
 
+// ForkExists comes from the policy (a fork remote on the same host), so the
+// sandbox cannot lower the tier by deleting its fork remote.
 func TestPushUpstreamTiersFollowForkExists(t *testing.T) {
 	f := newFixture(t)
 	f.commitOnBranch(t, "feat/x")
-	_, err := f.deps.GitPush(bg(), f.sess, PushInput{RepoPath: "/workspace", Remote: "origin", Branch: "feat/x"})
-	if !errors.Is(err, gate.ErrDenied) {
-		t.Fatalf("upstream push with a fork: err = %v", err)
-	}
-	f.assertErrPathFree(t, err)
-	if r := f.assertDeniedAudit(t, "git_push", "matched rule"); r.Tier != "deny" || r.Facts["role"] != "upstream" {
-		t.Fatalf("audit = %+v", r)
+	for _, removeFork := range []bool{false, true} {
+		if removeFork {
+			sh(t, f.hostDir, "remote", "remove", "fork")
+		}
+		_, err := f.deps.GitPush(bg(), f.sess, PushInput{RepoPath: "/workspace", Remote: "origin", Branch: "feat/x"})
+		if !errors.Is(err, gate.ErrDenied) {
+			t.Fatalf("upstream push (fork remote removed: %v): err = %v", removeFork, err)
+		}
+		f.assertErrPathFree(t, err)
+		if r := f.assertDeniedAudit(t, "git_push", "matched rule"); r.Tier != "deny" || r.Facts["role"] != "upstream" {
+			t.Fatalf("audit = %+v", r)
+		}
 	}
 	if len(f.notif.byKind("approval")) != 0 || f.runner.n.Load() != 0 {
-		t.Fatal("denied push notified or ran git")
+		t.Fatalf("denied push notified or ran git: %v", f.runner.subcommands())
 	}
 
-	sh(t, f.hostDir, "remote", "remove", "fork")
+	// The policy's fork lives on another host: no fork on this host, the upstream tier applies.
+	for i := range f.cfg.Remotes {
+		if f.cfg.Remotes[i].Role == "fork" {
+			f.cfg.Remotes[i].Host = "other.test"
+		}
+	}
 	done := make(chan error, 1)
 	go func() {
 		_, err := f.deps.GitPush(bg(), f.sess, PushInput{RepoPath: "/workspace", Remote: "origin", Branch: "feat/x"})
@@ -177,10 +196,19 @@ func TestFetchUpdatesRemoteTrackingRefs(t *testing.T) {
 
 func TestGitFailureIsReportedPathFree(t *testing.T) {
 	f := newFixture(t)
-	f.commitOnBranch(t, "main")
-	out, err := f.deps.GitPush(bg(), f.sess, PushInput{RepoPath: "/workspace", Remote: "fork", Branch: "nope"})
-	if !errors.Is(err, gate.ErrExitCode) || out.ExitCode == 0 {
-		t.Fatalf("%v %+v", err, out)
+	f.commitOnBranch(t, "feat/x")
+	_, err := f.deps.GitPush(bg(), f.sess, PushInput{RepoPath: "/workspace", Remote: "fork", Branch: "nope"})
+	if !errors.Is(err, gitexec.ErrUnknownBranch) || !errors.Is(err, gate.ErrRejected) {
+		t.Fatalf("unknown branch: %v", err)
+	}
+	f.assertErrPathFree(t, err)
+	if _, err := f.deps.GitPush(bg(), f.sess, PushInput{RepoPath: "/workspace", Remote: "fork", Branch: "feat/x"}); err != nil {
+		t.Fatal(err)
+	}
+	sh(t, f.hostDir, "commit", "-q", "--amend", "-m", "rewritten")
+	out, err := f.deps.GitPush(bg(), f.sess, PushInput{RepoPath: "/workspace", Remote: "fork", Branch: "feat/x"})
+	if !errors.Is(err, gate.ErrExitCode) || out.ExitCode == 0 || !strings.Contains(out.Stderr, "rejected") {
+		t.Fatalf("non-fast-forward push: %v %+v", err, out)
 	}
 	f.assertErrPathFree(t, err)
 	f.assertOutPathFree(t, out)
@@ -276,7 +304,7 @@ func TestShadowBase(t *testing.T) {
 		t.Fatal(err)
 	}
 	proj := filepath.Join(root, "a", "proj")
-	got, err := shadowBase([]session.PathPair{{Container: "/w", Host: proj}, {Container: "/b", Host: filepath.Join(root, "b")}}, proj)
+	got, err := shadowBase([]session.PathPair{{Container: "/w", Host: proj}, {Container: "/b", Host: filepath.Join(root, "b")}}, nil, proj)
 	if err != nil || got != filepath.Join(root, "a", shadowDirName) {
 		t.Fatalf("got %q %v", got, err)
 	}
@@ -287,11 +315,20 @@ func TestShadowBase(t *testing.T) {
 		"inside shadow mapped":      {{Container: "/w", Host: proj}, {Container: "/s", Host: filepath.Join(root, "a", shadowDirName, "x")}},
 		"root mapped":               {{Container: "/w", Host: proj}, {Container: "/r", Host: "/"}},
 	} {
-		if got, err := shadowBase(pm, proj); !errors.Is(err, errShadowReachable) || got != "" {
+		if got, err := shadowBase(pm, nil, proj); !errors.Is(err, errShadowReachable) || got != "" {
 			t.Errorf("%s: got %q %v", name, got, err)
 		}
 	}
-	if _, err := shadowBase([]session.PathPair{{Container: "/w", Host: proj}}, filepath.Join(root, "b")); !errors.Is(err, pathmap.ErrOutside) {
+	if got, err := shadowBase([]session.PathPair{{Container: "/w", Host: proj}}, []string{filepath.Join(root, "a")}, proj); !errors.Is(err, errShadowReachable) || got != "" {
+		t.Errorf("other session maps the parent: got %q %v", got, err)
+	}
+	if got, err := shadowBase([]session.PathPair{{Container: "/w", Host: proj}}, []string{filepath.Join(root, "b")}, proj); err != nil || got != filepath.Join(root, "a", shadowDirName) {
+		t.Errorf("unrelated other root: got %q %v", got, err)
+	}
+	if _, err := shadowBase([]session.PathPair{{Container: "/w", Host: proj}}, []string{"relative"}, proj); err == nil {
+		t.Error("relative other root accepted")
+	}
+	if _, err := shadowBase([]session.PathPair{{Container: "/w", Host: proj}}, nil, filepath.Join(root, "b")); !errors.Is(err, pathmap.ErrOutside) {
 		t.Errorf("unmapped repo: %v", err)
 	}
 }
@@ -620,7 +657,7 @@ func TestWorktreeOutsideRootsRejected(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 	f.assertErrPathFree(t, err)
-	if r := f.assertDeniedAudit(t, "git_commit", "outside"); r.Facts != nil {
+	if r := f.assertDeniedAudit(t, "git_commit", "outside"); r.Facts["repo_path"] != "/workspace/wt" || r.Facts["message_bytes"] != "1" {
 		t.Fatalf("audit = %+v", r)
 	}
 }
@@ -1012,20 +1049,20 @@ func TestCheckFacts(t *testing.T) {
 func TestDoRejectsOversizedFacts(t *testing.T) {
 	f := newFixture(t)
 	ran := false
-	_, err := f.deps.do(bg(), gate.Request{
-		Session: f.sess, Tool: "git_commit", Action: policy.Action{Tool: "git_commit"},
-		Run: func(context.Context) (gate.Output, error) { ran = true; return gate.Output{}, nil },
+	_, err := f.deps.begin(f.sess, "git_commit").do(bg(), f.cfg, gate.Request{
+		Action: policy.Action{Tool: "git_commit"},
+		Run:    func(context.Context) (gate.Output, error) { ran = true; return gate.Output{}, nil },
 	})
 	if err != nil || !ran {
 		t.Fatalf("empty desc: %v ran=%v", err, ran)
 	}
 	ran = false
 	r := gate.Request{
-		Session: f.sess, Tool: "git_commit", Action: policy.Action{Tool: "git_commit"},
-		Run: func(context.Context) (gate.Output, error) { ran = true; return gate.Output{}, nil },
+		Action: policy.Action{Tool: "git_commit"},
+		Run:    func(context.Context) (gate.Output, error) { ran = true; return gate.Output{}, nil },
 	}
 	r.Desc.Facts = map[string]string{"k": strings.Repeat("a", maxFactValueBytes+1)}
-	if _, err := f.deps.do(bg(), r); !errors.Is(err, errInput) || ran {
+	if _, err := f.deps.begin(f.sess, "git_commit").do(bg(), f.cfg, r); !errors.Is(err, errInput) || ran {
 		t.Fatalf("oversized: %v ran=%v", err, ran)
 	}
 	if rec := f.assertDeniedAudit(t, "git_commit", "longer than"); rec.Facts != nil {
@@ -1046,7 +1083,9 @@ func TestContainerize(t *testing.T) {
 		t.Fatal(err)
 	}
 	a, ab := filepath.Join(root, "h", "a"), filepath.Join(root, "h", "a", "b")
+	t.Setenv("HOME", filepath.Join(root, "h"))
 	sess := session.Session{PathMap: []session.PathPair{
+		{Container: "/m", Host: filepath.Join(root, "h", "m", "b")},
 		{Container: "/x", Host: a},
 		{Container: "/y/", Host: ab + "/"},
 		{Container: "/l", Host: filepath.Join(root, "link")},
@@ -1064,7 +1103,11 @@ func TestContainerize(t *testing.T) {
 		{"other /etc/passwd: denied", "other <host path>: denied"},
 		{"git: " + root + "/elsewhere/.git", "git: <host path>"},
 		{"url https://example.test/me/proj.git kept", "url https://example.test/me/proj.git kept"},
-		{"scrubbed <worktree>/sub and ~/x and refs/heads/main kept", "scrubbed <worktree>/sub and ~/x and refs/heads/main kept"},
+		{"scrubbed <worktree>/sub and <gitdir>/x and refs/heads/main kept", "scrubbed <worktree>/sub and <gitdir>/x and refs/heads/main kept"},
+		{"To ~/elsewhere/bare.git", "To <host path>"},
+		{"home '~' and ~", "home '<host path>' and <host path>"},
+		{"from ~/m/b/f:1", "from /m/f:1"},
+		{"a~b and x~/y kept", "a~b and x~/y kept"},
 		{"file://" + os.TempDir() + "/zz", "file://<host path>/zz"},
 		{"quoted '/" + "srv/x'", "quoted '<host path>'"},
 		{"nul \x00/etc", "nul ?<host path>"},
@@ -1073,6 +1116,12 @@ func TestContainerize(t *testing.T) {
 		if got := containerize(sess, tc.in); got != tc.want {
 			t.Errorf("containerize(%q)\n got %q\nwant %q", tc.in, got, tc.want)
 		}
+	}
+	if got := containerizeIn(sess, ab+"/w", "error: <worktree>/f and <worktree>"); got != "error: /y/w/f and /y/w" {
+		t.Errorf("worktree mapping: %q", got)
+	}
+	if got := containerizeIn(sess, root+"/unmapped", "error: <worktree>/f"); got != "error: <worktree>/f" {
+		t.Errorf("unmapped worktree: %q", got)
 	}
 	if got := containerize(session.Session{}, "resolve "+ab+"/c: x"); got != "resolve <host path>: x" {
 		t.Errorf("empty map: %q", got)
@@ -1097,5 +1146,352 @@ func TestAgentErrorKeepsOnlySentinels(t *testing.T) {
 	}
 	if toAgent(sess, nil) != nil {
 		t.Fatal("nil error wrapped")
+	}
+}
+
+// ---------------------------------------------------------------- fix round 1: binding and races
+
+func tier2For(f *fixture, tools ...string) {
+	var rules []policy.Rule
+	for _, tool := range tools {
+		rules = append(rules, policy.Rule{Tool: tool, Tier: policy.TierPtr(policy.Tier2)})
+	}
+	f.cfg.Rules = append(rules, f.cfg.Rules...)
+}
+
+// The sandbox swaps proj/.git for a symlink to another host repo's .git while
+// the action waits for approval: the action must fail closed.
+func TestRepoSwappedWhileWaitingIsRefused(t *testing.T) {
+	for _, op := range []string{"commit", "push", "fetch"} {
+		t.Run(op, func(t *testing.T) {
+			f := newFixture(t)
+			tier2For(f, "git_commit", "git_fetch")
+			f.commitOnBranch(t, "main")
+			f.stageFile(t, "staged")
+			other := resolvedTemp(t)
+			sh(t, other, "init", "-q", "-b", "main")
+			mustWrite(t, filepath.Join(other, "secret"), "s", 0o644)
+			sh(t, other, "add", "secret")
+			sh(t, other, "-c", "user.name=O", "-c", "user.email=o@example.com", "commit", "-q", "-m", "other")
+			otherHead := sh(t, other, "rev-parse", "HEAD")
+			mustWrite(t, filepath.Join(other, "staged2"), "x", 0o644)
+			sh(t, other, "add", "staged2")
+			sh(t, f.hostDir, "push", "-q", f.bare, "main")
+			if op == "push" {
+				// upstream push without a fork on that host: tier 2
+				f.cfg.Remotes = slices.DeleteFunc(f.cfg.Remotes, func(r policy.Remote) bool { return r.Role == "fork" })
+			}
+
+			done := make(chan error, 1)
+			go func() {
+				var err error
+				switch op {
+				case "commit":
+					_, err = f.deps.GitCommit(bg(), f.sess, CommitInput{RepoPath: "/workspace", Message: "feat: x"})
+				case "push":
+					_, err = f.deps.GitPush(bg(), f.sess, PushInput{RepoPath: "/workspace", Remote: "origin", Branch: "main"})
+				case "fetch":
+					_, err = f.deps.GitFetch(bg(), f.sess, FetchInput{RepoPath: "/workspace", Remote: "fork"})
+				}
+				done <- err
+			}()
+			id := f.approvalID(t)
+			if err := os.Rename(filepath.Join(f.hostDir, ".git"), filepath.Join(f.hostDir, ".git.orig")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(other, ".git"), filepath.Join(f.hostDir, ".git")); err != nil {
+				t.Fatal(err)
+			}
+			before := slices.Clone(f.runner.subcommands())
+			if err := f.mgr.DecideID(id, true, "admin-cli"); err != nil {
+				t.Fatal(err)
+			}
+			err := <-done
+			if !errors.Is(err, gitexec.ErrInvalidRepo) {
+				t.Fatalf("err = %v", err)
+			}
+			f.assertErrPathFree(t, err)
+			if after := f.runner.subcommands(); len(after) != len(before) {
+				t.Fatalf("git ran after the swap: %v", after[len(before):])
+			}
+			if got := sh(t, other, "rev-parse", "HEAD"); got != otherHead {
+				t.Fatal("other repo got a commit")
+			}
+			if execGit(f.upBare, "for-each-ref") != "" {
+				t.Fatal("other repo pushed")
+			}
+			if execGit(other, "for-each-ref", "refs/remotes") != "" {
+				t.Fatal("other repo fetched into")
+			}
+			// push re-resolves its commit in Verify, which already trips over the swap;
+			// commit and fetch reach gitexec's own re-check.
+			want := "failed"
+			if op == "push" {
+				want = "state-changed"
+			}
+			if r := f.lastRecord(t, "git_"+op); r.Decision != want {
+				t.Fatalf("audit = %+v", r)
+			}
+		})
+	}
+}
+
+func TestPushBranchMovedAfterApprovalIsRefused(t *testing.T) {
+	f := newFixture(t)
+	head := f.commitOnBranch(t, "main")
+	done := make(chan error, 1)
+	go func() {
+		_, err := f.deps.GitPush(bg(), f.sess, PushInput{RepoPath: "/workspace", Remote: "fork", Branch: "main"})
+		done <- err
+	}()
+	id := f.approvalID(t)
+	if v := f.mgr.PendingViews(); len(v) != 1 || v[0].Desc.Facts["commit"] != head {
+		t.Fatalf("pending = %+v", v)
+	}
+	f.stageFile(t, "sneaky")
+	sh(t, f.hostDir, "commit", "-q", "-m", "sneaky")
+	if err := f.mgr.DecideID(id, true, "admin-cli"); err != nil {
+		t.Fatal(err)
+	}
+	err := <-done
+	if !errors.Is(err, gate.ErrStateChanged) {
+		t.Fatalf("err = %v", err)
+	}
+	f.assertErrPathFree(t, err)
+	if execGit(f.bare, "for-each-ref") != "" {
+		t.Fatal("pushed after the branch moved")
+	}
+	if slices.Contains(f.runner.subcommands(), "push") {
+		t.Fatal("git push ran")
+	}
+}
+
+// forcePushSetup pushes feat/x at A to the fork, then rewrites it locally to B.
+func forcePushSetup(t *testing.T, f *fixture) (a, b string) {
+	t.Helper()
+	a = f.commitOnBranch(t, "feat/x")
+	sh(t, f.hostDir, "push", "-q", f.bare, "feat/x")
+	sh(t, f.hostDir, "commit", "-q", "--amend", "-m", "rewritten")
+	return a, sh(t, f.hostDir, "rev-parse", "HEAD")
+}
+
+// newClone makes a commit in a separate repo that can later be force-pushed over the fork's feat/x.
+func newClone(t *testing.T) (dir, head string) {
+	t.Helper()
+	dir = resolvedTemp(t)
+	sh(t, dir, "init", "-q", "-b", "main")
+	mustWrite(t, filepath.Join(dir, "c"), "c", 0o644)
+	sh(t, dir, "add", "c")
+	sh(t, dir, "-c", "user.name=C", "-c", "user.email=c@example.com", "commit", "-q", "-m", "someone else")
+	return dir, sh(t, dir, "rev-parse", "HEAD")
+}
+
+// moveRemote force-pushes clone's main over the fork's feat/x. It does not use t,
+// so it is safe to call from the gate's goroutine.
+func moveRemote(f *fixture, clone string) error {
+	cmd := exec.Command("git", "-C", clone, "push", "-q", "--force", f.bare, "main:feat/x")
+	cmd.Env = gitEnv()
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("move remote: %v: %s", err, out)
+	}
+	return nil
+}
+
+func forcePushAsync(f *fixture) chan error {
+	done := make(chan error, 1)
+	go func() {
+		_, err := f.deps.GitPush(bg(), f.sess, PushInput{RepoPath: "/workspace", Remote: "fork", Branch: "feat/x", Force: true})
+		done <- err
+	}()
+	return done
+}
+
+func TestForcePushWithLease(t *testing.T) {
+	t.Run("approved lands", func(t *testing.T) {
+		f := newFixture(t)
+		a, b := forcePushSetup(t, f)
+		done := forcePushAsync(f)
+		id := f.approvalID(t)
+		if v := f.mgr.PendingViews(); len(v) != 1 || v[0].Desc.Facts["remote_tip"] != a || v[0].Desc.Facts["commit"] != b {
+			t.Fatalf("pending = %+v", v)
+		}
+		if err := f.mgr.DecideID(id, true, "admin-cli"); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if got := execGit(f.bare, "rev-parse", "refs/heads/feat/x"); got != b {
+			t.Fatalf("remote = %s, want %s", got, b)
+		}
+	})
+	t.Run("remote moved after approval", func(t *testing.T) {
+		f := newFixture(t)
+		forcePushSetup(t, f)
+		done := forcePushAsync(f)
+		id := f.approvalID(t)
+		clone, c := newClone(t)
+		if err := moveRemote(f, clone); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.mgr.DecideID(id, true, "admin-cli"); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; !errors.Is(err, gate.ErrStateChanged) {
+			t.Fatalf("err = %v", err)
+		}
+		if got := execGit(f.bare, "rev-parse", "refs/heads/feat/x"); got != c {
+			t.Fatalf("remote overwritten: %s, want %s", got, c)
+		}
+	})
+	t.Run("remote moved between check and push", func(t *testing.T) {
+		f := newFixture(t)
+		forcePushSetup(t, f)
+		clone, c := newClone(t)
+		hookErr := make(chan error, 1)
+		f.runner.mu.Lock()
+		f.runner.before = func(sub string) {
+			if sub == "push" {
+				hookErr <- moveRemote(f, clone)
+			}
+		}
+		f.runner.mu.Unlock()
+		done := forcePushAsync(f)
+		id := f.approvalID(t)
+		if err := f.mgr.DecideID(id, true, "admin-cli"); err != nil {
+			t.Fatal(err)
+		}
+		err := <-done
+		if !errors.Is(err, gate.ErrExitCode) || !strings.Contains(err.Error(), "stale info") {
+			t.Fatalf("err = %v", err)
+		}
+		f.assertErrPathFree(t, err)
+		if err := <-hookErr; err != nil {
+			t.Fatal(err)
+		}
+		if got := execGit(f.bare, "rev-parse", "refs/heads/feat/x"); got != c {
+			t.Fatalf("remote overwritten despite the lease: %s, want %s", got, c)
+		}
+	})
+	t.Run("new branch must not exist", func(t *testing.T) {
+		f := newFixture(t)
+		f.commitOnBranch(t, "feat/x")
+		clone, c := newClone(t)
+		hookErr := make(chan error, 1)
+		f.runner.mu.Lock()
+		f.runner.before = func(sub string) {
+			if sub == "push" {
+				hookErr <- moveRemote(f, clone)
+			}
+		}
+		f.runner.mu.Unlock()
+		done := forcePushAsync(f)
+		id := f.approvalID(t)
+		if v := f.mgr.PendingViews(); len(v) != 1 || v[0].Desc.Facts["remote_tip"] != noRemoteBranch {
+			t.Fatalf("pending = %+v", v)
+		}
+		if err := f.mgr.DecideID(id, true, "admin-cli"); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; !errors.Is(err, gate.ErrExitCode) {
+			t.Fatalf("err = %v", err)
+		}
+		if err := <-hookErr; err != nil {
+			t.Fatal(err)
+		}
+		if got := execGit(f.bare, "rev-parse", "refs/heads/feat/x"); got != c {
+			t.Fatalf("remote overwritten despite the must-not-exist lease: %s, want %s", got, c)
+		}
+	})
+}
+
+func TestPushOutputHasNoHomePaths(t *testing.T) {
+	f := newFixture(t)
+	if !strings.HasPrefix(f.bare, f.home+"/") {
+		t.Fatalf("fixture bare %s is not under HOME %s", f.bare, f.home)
+	}
+	f.commitOnBranch(t, "feat/x")
+	out, err := f.deps.GitPush(bg(), f.sess, PushInput{RepoPath: "/workspace", Remote: "fork", Branch: "feat/x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.assertOutPathFree(t, out)
+	if !strings.Contains(out.Stderr, "To <host path>") {
+		t.Fatalf("stderr = %q", out.Stderr)
+	}
+}
+
+func TestShadowReachableFromOtherSessionIsRefused(t *testing.T) {
+	f := newFixture(t)
+	other := session.Session{ID: "s2", PathMap: []session.PathPair{{Container: "/all", Host: f.root}}}
+	f.deps.AllRoots = func() []string {
+		var out []string
+		for _, s := range []session.Session{f.sess, other} {
+			for _, p := range s.PathMap {
+				out = append(out, p.Host)
+			}
+		}
+		return out
+	}
+	f.stageFile(t, "a")
+	_, err := f.deps.GitCommit(bg(), f.sess, CommitInput{RepoPath: "/workspace", Message: "feat: a"})
+	if !errors.Is(err, errShadowReachable) {
+		t.Fatalf("err = %v", err)
+	}
+	if f.runner.n.Load() != 0 {
+		t.Fatal("git ran")
+	}
+	other.PathMap[0].Host = filepath.Join(f.root, "unrelated")
+	if _, err := f.deps.GitCommit(bg(), f.sess, CommitInput{RepoPath: "/workspace", Message: "feat: a"}); err != nil {
+		t.Fatalf("unrelated other session: %v", err)
+	}
+}
+
+func TestRejectsAuditBoundedInputs(t *testing.T) {
+	f := newFixture(t)
+	huge := strings.Repeat("é", 1<<19)
+	_, err := f.deps.GitPush(bg(), f.sess, PushInput{RepoPath: "/workspace", Remote: "fork", Branch: huge})
+	if !errors.Is(err, errInput) {
+		t.Fatalf("err = %v", err)
+	}
+	r := f.assertDeniedAudit(t, "git_push", "branch")
+	if r.Facts["repo_path"] != "/workspace" || r.Facts["remote"] != "fork" || r.Facts["force"] != "false" ||
+		len(r.Facts["branch"]) > maxAuditInput+32 || !strings.HasPrefix(r.Facts["branch"], "éé") ||
+		!strings.HasSuffix(r.Facts["branch"], fmt.Sprintf("...[%d bytes]", len(huge))) {
+		t.Fatalf("audit facts = %q", r.Facts)
+	}
+	_, err = f.deps.PRCreate(bg(), f.sess, PRCreateInput{RepoPath: "/workspace", Remote: "nope", Title: "t", Body: huge, Base: "main", Head: "x"})
+	if !errors.Is(err, gate.ErrRejected) {
+		t.Fatalf("err = %v", err)
+	}
+	if r := f.assertDeniedAudit(t, "pr_create", "longer than"); r.Facts["body_bytes"] != strconv.Itoa(len(huge)) || r.Facts["remote"] != "nope" || r.Facts["body"] != "" {
+		t.Fatalf("audit facts = %q", r.Facts)
+	}
+
+	f.forge.review.Author = strings.Repeat("a", 10000)
+	f.forge.review.Approvers = []string{strings.Repeat("a", 10000)}
+	if _, err := f.deps.PRMerge(bg(), f.sess, PRMergeInput{RepoPath: "/workspace", Remote: "origin", Number: 7, Method: "merge"}); !errors.Is(err, gate.ErrRejected) {
+		t.Fatalf("err = %v", err)
+	}
+	r = f.assertDeniedAudit(t, "pr_merge", "four-eyes")
+	for k, v := range r.Facts {
+		if len(v) > maxAuditInput+32 {
+			t.Fatalf("unbounded forge value %s (%d bytes) audited", k, len(v))
+		}
+	}
+}
+
+// The gate decides with the same policy snapshot the handler built the request
+// from, not with a fresh (possibly reloaded) one.
+func TestGateUsesTheHandlersPolicySnapshot(t *testing.T) {
+	f := newFixture(t)
+	denyAll := &policy.Config{Remotes: f.cfg.Remotes}
+	f.deps.Gate.Policy = func() *policy.Config { return denyAll }
+	f.stageFile(t, "a")
+	if _, err := f.deps.GitCommit(bg(), f.sess, CommitInput{RepoPath: "/workspace", Message: "feat: a"}); err != nil {
+		t.Fatalf("snapshot not used: %v", err)
+	}
+	if r := f.lastRecord(t, "git_commit"); r.Decision != "executed" || r.Tier != "0" {
+		t.Fatalf("audit = %+v", r)
 	}
 }

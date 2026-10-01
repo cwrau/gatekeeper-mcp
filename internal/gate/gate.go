@@ -27,7 +27,11 @@ const (
 	DefaultMaxPendingGlobal     = 20
 )
 
-const notifyTimeout = 30 * time.Second
+const (
+	notifyTimeout = 30 * time.Second
+	// maxInfoInFlight bounds concurrent tier 1 notifications; more are dropped (and logged).
+	maxInfoInFlight = 8
+)
 
 var (
 	ErrDenied          = errors.New("denied by policy")
@@ -39,6 +43,7 @@ var (
 	ErrStateChanged    = errors.New("state changed since approval was granted")
 	ErrAudit           = errors.New("audit log unavailable, refusing")
 	ErrExitCode        = errors.New("command failed")
+	ErrBadConfig       = errors.New("invalid gate configuration")
 )
 
 type Output struct {
@@ -49,8 +54,10 @@ type Output struct {
 
 // Request is one tool action. Desc is what a human approves; for tier 2,
 // Verify (if set) recomputes it after approval and the action only runs when
-// its hash equals the approved one.
+// its hash equals the approved one. Policy, if set, is the snapshot the caller
+// already used to build the request; otherwise Gate.Policy is asked.
 type Request struct {
+	Policy  *policy.Config
 	Session session.Session
 	Tool    string
 	Action  policy.Action
@@ -60,7 +67,8 @@ type Request struct {
 }
 
 // Gate needs Policy, Approval and Audit; Notifier is optional (tier 1 info
-// notifications). Zero caps mean the defaults; negative caps refuse every tier 2 request.
+// notifications). Zero caps mean the defaults; negative caps refuse every tier 2
+// request. Close stops pending tier 1 notifications.
 type Gate struct {
 	Policy               func() *policy.Config
 	Approval             *approval.Manager
@@ -69,7 +77,25 @@ type Gate struct {
 	MaxPendingPerSession int
 	MaxPendingGlobal     int
 
-	mu sync.Mutex // held across the pending-cap check and approval.Create
+	mu sync.Mutex // held across the pending-cap check and approval.Reserve
+
+	initOnce sync.Once
+	ctx      context.Context
+	cancel   context.CancelFunc
+	infoSem  chan struct{}
+}
+
+func (g *Gate) init() {
+	g.initOnce.Do(func() {
+		g.ctx, g.cancel = context.WithCancel(context.Background())
+		g.infoSem = make(chan struct{}, maxInfoInFlight)
+	})
+}
+
+// Close cancels in-flight tier 1 notifications and drops later ones.
+func (g *Gate) Close() {
+	g.init()
+	g.cancel()
 }
 
 func newRequestID() (string, error) {
@@ -114,15 +140,15 @@ func (g *Gate) Reject(sess session.Session, tool string, facts map[string]string
 
 // decide never returns a permissive tier on an internal problem: a missing
 // policy or a tier outside deny/0/1/2 is Deny.
-func (g *Gate) decide(a policy.Action) policy.Decision {
-	if g.Policy == nil {
-		return policy.Decision{Tier: policy.Deny, Reason: "no policy configured"}
+func (g *Gate) decide(r Request) policy.Decision {
+	cfg := r.Policy
+	if cfg == nil && g.Policy != nil {
+		cfg = g.Policy()
 	}
-	cfg := g.Policy()
 	if cfg == nil {
 		return policy.Decision{Tier: policy.Deny, Reason: "no policy loaded"}
 	}
-	dec := cfg.Evaluate(a)
+	dec := cfg.Evaluate(r.Action)
 	switch dec.Tier {
 	case policy.Deny, policy.Tier0, policy.Tier1, policy.Tier2:
 		return dec
@@ -139,15 +165,15 @@ func (g *Gate) caps() (perSession, global int, err error) {
 		global = DefaultMaxPendingGlobal
 	}
 	if perSession < 0 || global < 0 {
-		return 0, 0, errors.New("invalid pending approval cap")
+		return 0, 0, fmt.Errorf("%w: negative pending approval cap", ErrBadConfig)
 	}
 	return perSession, global, nil
 }
 
-// createApproval registers the approval unless a pending cap is hit. The cap
-// check and Create happen under one lock, so concurrent requests cannot both
-// see room for one more.
-func (g *Gate) createApproval(r Request) (*approval.Handle, error) {
+// reserveApproval registers (without notifying) the approval unless a pending
+// cap is hit. The cap check and Reserve happen under one lock, so concurrent
+// requests cannot both see room for one more.
+func (g *Gate) reserveApproval(r Request) (*approval.Handle, error) {
 	if g.Approval == nil {
 		return nil, errors.New("no approval manager configured")
 	}
@@ -165,12 +191,12 @@ func (g *Gate) createApproval(r Request) (*approval.Handle, error) {
 		}
 	}
 	if mine >= perSession {
-		return nil, fmt.Errorf("%w: %d approvals of this session are waiting (max %d); wait for a decision", ErrTooManyPending, mine, perSession)
+		return nil, fmt.Errorf("%w for this session; wait for a decision", ErrTooManyPending)
 	}
 	if len(views) >= global {
-		return nil, fmt.Errorf("%w: %d approvals are waiting (max %d); wait for a decision", ErrTooManyPending, len(views), global)
+		return nil, fmt.Errorf("%w; wait for a decision", ErrTooManyPending)
 	}
-	return g.Approval.Create(r.Session.ID, int(policy.Tier2), r.Desc), nil
+	return g.Approval.Reserve(r.Session.ID, int(policy.Tier2), r.Desc), nil
 }
 
 func (g *Gate) Do(ctx context.Context, r Request) (Output, error) {
@@ -178,7 +204,7 @@ func (g *Gate) Do(ctx context.Context, r Request) (Output, error) {
 	if err != nil {
 		return Output{}, err
 	}
-	dec := g.decide(r.Action)
+	dec := g.decide(r)
 	tier := dec.Tier.String()
 	rec := record(r, id, tier, "decision")
 
@@ -190,7 +216,7 @@ func (g *Gate) Do(ctx context.Context, r Request) (Output, error) {
 	var h *approval.Handle
 	rec.Decision = "allowed"
 	if dec.Tier == policy.Tier2 {
-		h, err = g.createApproval(r)
+		h, err = g.reserveApproval(r)
 		if err != nil {
 			rec.Decision, rec.Error = "denied", err.Error()
 			return Output{}, errors.Join(err, g.write(rec))
@@ -199,12 +225,13 @@ func (g *Gate) Do(ctx context.Context, r Request) (Output, error) {
 	}
 	if err := g.write(rec); err != nil {
 		if h != nil {
-			h.Cancel()
+			h.Cancel() // never announced: the human is not notified
 		}
 		return Output{}, err
 	}
 
 	if h != nil {
+		h.Announce()
 		if err := g.awaitApproval(ctx, r, id, tier, h); err != nil {
 			return Output{}, err
 		}
@@ -284,11 +311,31 @@ func (g *Gate) run(ctx context.Context, r Request, id string, dec policy.Decisio
 		err = errors.Join(err, fmt.Errorf("action ran but its result could not be audited: %w", werr))
 	}
 	if dec.Tier == policy.Tier1 && g.Notifier != nil {
-		go g.notifyInfo(approval.Notification{
+		g.startInfo(approval.Notification{
 			Kind: "info", ID: id, Summary: approval.Summarize(r.Desc) + " -> " + res.Decision, Tier: int(policy.Tier1),
 		})
 	}
 	return out, err
+}
+
+// startInfo sends a tier 1 notification in the background unless the gate is
+// closed or maxInfoInFlight are already running (then it is dropped and logged).
+func (g *Gate) startInfo(n approval.Notification) {
+	g.init()
+	if g.ctx.Err() != nil {
+		slog.Warn("tier 1 notification dropped: gate closed", "request_id", n.ID)
+		return
+	}
+	select {
+	case g.infoSem <- struct{}{}:
+	default:
+		slog.Warn("tier 1 notification dropped: too many in flight", "request_id", n.ID)
+		return
+	}
+	go func() {
+		defer func() { <-g.infoSem }()
+		g.notifyInfo(n)
+	}()
 }
 
 func (g *Gate) notifyInfo(n approval.Notification) {
@@ -297,7 +344,7 @@ func (g *Gate) notifyInfo(n approval.Notification) {
 			slog.Error("tier 1 notifier panicked", "request_id", n.ID, "panic_type", fmt.Sprintf("%T", p))
 		}
 	}()
-	ctx, cancel := context.WithTimeout(context.Background(), notifyTimeout)
+	ctx, cancel := context.WithTimeout(g.ctx, notifyTimeout)
 	defer cancel()
 	if err := g.Notifier.Notify(ctx, n); err != nil {
 		slog.Warn("tier 1 notification failed", "request_id", n.ID, "error", err)
