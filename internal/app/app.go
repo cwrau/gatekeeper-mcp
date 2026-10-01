@@ -1,0 +1,453 @@
+// Package app wires the gatekeeper components into the long-running serve
+// command: the MCP listener for the sandbox, the loopback approval page, the
+// admin unix socket, config reloads, the shadow-dir janitor and an orderly
+// shutdown. It adds no policy of its own; every decision stays in the packages
+// it wires.
+package app
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/cwrau/gatekeeper-mcp/internal/admin"
+	"github.com/cwrau/gatekeeper-mcp/internal/approval"
+	"github.com/cwrau/gatekeeper-mcp/internal/audit"
+	"github.com/cwrau/gatekeeper-mcp/internal/forge"
+	"github.com/cwrau/gatekeeper-mcp/internal/gate"
+	"github.com/cwrau/gatekeeper-mcp/internal/gitexec"
+	"github.com/cwrau/gatekeeper-mcp/internal/mcpserver"
+	"github.com/cwrau/gatekeeper-mcp/internal/policy"
+	"github.com/cwrau/gatekeeper-mcp/internal/session"
+	"github.com/cwrau/gatekeeper-mcp/internal/tools"
+)
+
+const (
+	shutdownTimeout = 10 * time.Second
+	// sweepAge must exceed the longest git run (gate.DefaultRunTimeout).
+	sweepAge      = time.Hour
+	sweepInterval = time.Hour
+	alertTimeout  = 30 * time.Second
+	maxAlerts     = 8
+	pageWindow    = time.Minute
+)
+
+// Addrs are the addresses actually bound, so callers can use port 0.
+type Addrs struct {
+	MCP, Approval, AdminSocket string
+}
+
+// Options configures RunWith. Zero values select the production behavior.
+type Options struct {
+	ConfigPath string
+	// Forges defaults to GitHub (gh) and GitLab (glab) through forge.OSRunner.
+	Forges map[string]forge.Forge
+	// Git defaults to gitexec.OSRunner.
+	Git gitexec.Runner
+	// Notifier defaults to approval.ExecNotifier running the config's notify_command.
+	Notifier approval.Notifier
+	// Ready, if set, is called once all listeners are bound and served.
+	Ready func(Addrs)
+	// Reload, if set, triggers config reloads instead of SIGHUP.
+	Reload <-chan struct{}
+	// Reloaded, if set, is called after every reload attempt with its result.
+	Reloaded func(error)
+	// Listen, if set, replaces the config's listen addresses at startup (the
+	// config validation rejects port 0; tests bind port 0 through this).
+	// Empty fields keep the configured value.
+	Listen *Addrs
+}
+
+// Run serves with the production defaults until ctx is canceled. SIGHUP
+// reloads the config.
+func Run(ctx context.Context, configPath string) error {
+	return RunWith(ctx, Options{ConfigPath: configPath})
+}
+
+type app struct {
+	o        Options
+	cfg      atomic.Pointer[policy.Config]
+	sessions *session.Store
+	mgr      *approval.Manager
+	notifier approval.Notifier
+
+	alertSem chan struct{}
+	bgMu     sync.Mutex
+	bgClosed bool
+	bg       sync.WaitGroup
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
+}
+
+func (a *app) policy() *policy.Config { return a.cfg.Load() }
+
+// RunWith serves until ctx is canceled and then shuts down: request contexts
+// are canceled (blocked approval waits end), the gate is closed (running
+// actions are canceled), servers get shutdownTimeout to finish, and finally
+// the audit log is closed and the admin socket removed. A clean shutdown
+// returns nil. A startup or serve error is returned after everything started
+// so far has been released.
+func RunWith(ctx context.Context, o Options) (err error) {
+	cfg, err := policy.Load(o.ConfigPath)
+	if err != nil {
+		return err
+	}
+	a := &app{o: o, alertSem: make(chan struct{}, maxAlerts)}
+	a.cfg.Store(cfg)
+	a.bgCtx, a.bgCancel = context.WithCancel(context.Background())
+	defer a.stopBackground()
+
+	if a.sessions, err = session.Open(cfg.SessionsPath); err != nil {
+		return err
+	}
+	al, err := audit.Open(cfg.AuditPath)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if cerr := al.Close(); cerr != nil {
+			err = errors.Join(err, fmt.Errorf("close audit log: %w", cerr))
+		}
+	}()
+
+	a.notifier = o.Notifier
+	if a.notifier == nil {
+		a.notifier = approval.ExecNotifier{Argv: slices.Clone(cfg.NotifyCommand)}
+	}
+	a.mgr = approval.NewManager(cfg.Approval.Timeout, cfg.Approval.BaseURL, a.notifier)
+	g := &gate.Gate{Policy: a.policy, Approval: a.mgr, Notifier: a.notifier, Audit: al}
+	defer g.Close()
+
+	git := o.Git
+	if git == nil {
+		git = gitexec.OSRunner{}
+	}
+	forges := o.Forges
+	if forges == nil {
+		forges = map[string]forge.Forge{
+			"github": forge.GitHub{R: forge.OSRunner{}},
+			"gitlab": forge.GitLab{R: forge.OSRunner{}},
+		}
+	}
+	deps := &tools.Deps{
+		Gate: g, Policy: a.policy, Git: git, Forges: forges, Sign: true, OnTamper: a.onTamper,
+	}
+
+	listen := Addrs{MCP: cfg.Listen.MCP, Approval: cfg.Listen.Approval, AdminSocket: cfg.Listen.AdminSocket}
+	if ov := o.Listen; ov != nil {
+		listen.MCP = cmp.Or(ov.MCP, listen.MCP)
+		listen.Approval = cmp.Or(ov.Approval, listen.Approval)
+		listen.AdminSocket = cmp.Or(ov.AdminSocket, listen.AdminSocket)
+	}
+	var lns []net.Listener
+	closeListeners := func() error {
+		var errs []error
+		for _, ln := range lns {
+			errs = append(errs, ln.Close())
+		}
+		return errors.Join(errs...)
+	}
+	mcpLn, err := net.Listen("tcp", listen.MCP)
+	if err != nil {
+		return fmt.Errorf("listen mcp: %w", err)
+	}
+	lns = append(lns, mcpLn)
+	apprLn, err := listenLoopback(listen.Approval)
+	if err != nil {
+		return errors.Join(fmt.Errorf("listen approval: %w", err), closeListeners())
+	}
+	lns = append(lns, apprLn)
+	adminLn, err := admin.Listen(listen.AdminSocket)
+	if err != nil {
+		return errors.Join(fmt.Errorf("listen admin: %w", err), closeListeners())
+	}
+	lns = append(lns, adminLn)
+
+	// Before any git runs: leftovers of an earlier process are removed.
+	a.sweep()
+
+	reqCtx, cancelRequests := context.WithCancel(context.Background())
+	defer cancelRequests()
+	base := func(net.Listener) context.Context { return reqCtx }
+	mcpSrv := &http.Server{
+		Handler:           mcpserver.Handler(deps, a.sessions),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		// A tool call may block for the whole approval timeout.
+		WriteTimeout:   0,
+		MaxHeaderBytes: 16 << 10,
+		ErrorLog:       serverLog("mcp"),
+		BaseContext:    base,
+	}
+	apprSrv := &http.Server{
+		Handler:           a.mgr.PageHandler(approval.NewRateLimiter(cfg.Approval.RateLimit, pageWindow), cfg.Approval.ClientIPHeader),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    8 << 10,
+		ErrorLog:          serverLog("approval"),
+		BaseContext:       base,
+	}
+	adminSrv := (&admin.API{
+		Sessions: a.sessions, Approvals: a.mgr,
+		ForbiddenRoots: []string{
+			filepath.Dir(listen.AdminSocket), filepath.Dir(cfg.SessionsPath), filepath.Dir(cfg.AuditPath),
+		},
+	}).Server()
+	adminSrv.ErrorLog = serverLog("admin")
+	adminSrv.BaseContext = base
+
+	servers := []*http.Server{mcpSrv, apprSrv, adminSrv}
+	errc := make(chan error, len(servers))
+	for i, s := range servers {
+		go func(s *http.Server, ln net.Listener) { errc <- s.Serve(ln) }(s, lns[i])
+	}
+	addrs := Addrs{MCP: mcpLn.Addr().String(), Approval: apprLn.Addr().String(), AdminSocket: listen.AdminSocket}
+	slog.Info("gatekeeper listening", "mcp", addrs.MCP, "approval", addrs.Approval, "admin_socket", addrs.AdminSocket)
+
+	loopCtx, stopLoops := context.WithCancel(context.Background())
+	var loops sync.WaitGroup
+	loops.Add(2)
+	go func() { defer loops.Done(); a.sweepLoop(loopCtx) }()
+	go func() { defer loops.Done(); a.reloadLoop(loopCtx) }()
+	if o.Ready != nil {
+		o.Ready(addrs)
+	}
+
+	var serveErr error
+	select {
+	case <-ctx.Done():
+	case serr := <-errc:
+		// Nothing has called Shutdown yet, so even ErrServerClosed is unexpected.
+		serveErr = fmt.Errorf("server stopped unexpectedly: %w", serr)
+	}
+	stopLoops()
+	cancelRequests()
+	g.Close()
+	shutdownErr := shutdown(servers)
+	loops.Wait()
+	slog.Info("gatekeeper stopped")
+	return errors.Join(serveErr, shutdownErr)
+}
+
+// shutdown stops all servers concurrently, forcing those that do not finish in time.
+func shutdown(servers []*http.Server) error {
+	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	errs := make([]error, len(servers))
+	var wg sync.WaitGroup
+	for i, s := range servers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := s.Shutdown(ctx); err != nil {
+				errs[i] = errors.Join(fmt.Errorf("shutdown: %w", err), s.Close())
+			}
+		}()
+	}
+	wg.Wait()
+	return errors.Join(errs...)
+}
+
+// listenLoopback binds the approval listener. localhost is bound as
+// 127.0.0.1 explicitly, never through name resolution, and the bound address
+// is re-checked to be loopback.
+func listenLoopback(addr string) (net.Listener, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	if strings.EqualFold(host, "localhost") {
+		host = "127.0.0.1"
+	}
+	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+		return nil, fmt.Errorf("%q is not a loopback address", addr)
+	}
+	ln, err := net.Listen("tcp", net.JoinHostPort(host, port))
+	if err != nil {
+		return nil, err
+	}
+	if tcp, ok := ln.Addr().(*net.TCPAddr); !ok || !tcp.IP.IsLoopback() {
+		return nil, errors.Join(fmt.Errorf("bound %s, which is not loopback", ln.Addr()), ln.Close())
+	}
+	return ln, nil
+}
+
+// serverLog is the http.Server error log. net/http error lines can carry
+// request details, so their text is dropped and only the event is logged.
+func serverLog(name string) *log.Logger {
+	return log.New(serverLogWriter(name), "", 0)
+}
+
+type serverLogWriter string
+
+func (w serverLogWriter) Write(p []byte) (int, error) {
+	slog.Warn("http server error (details suppressed)", "server", string(w))
+	return len(p), nil
+}
+
+// restartOnly lists the settings a reload cannot apply to the running process.
+func restartOnly(prev, next *policy.Config) []string {
+	var out []string
+	for _, f := range []struct {
+		name    string
+		changed bool
+	}{
+		{"listen.mcp", prev.Listen.MCP != next.Listen.MCP},
+		{"listen.approval", prev.Listen.Approval != next.Listen.Approval},
+		{"listen.admin_socket", prev.Listen.AdminSocket != next.Listen.AdminSocket},
+		{"audit_path", prev.AuditPath != next.AuditPath},
+		{"sessions_path", prev.SessionsPath != next.SessionsPath},
+		{"notify_command", !slices.Equal(prev.NotifyCommand, next.NotifyCommand)},
+		{"approval.timeout", prev.Approval.Timeout != next.Approval.Timeout},
+		{"approval.base_url", prev.Approval.BaseURL != next.Approval.BaseURL},
+		{"approval.client_ip_header", prev.Approval.ClientIPHeader != next.Approval.ClientIPHeader},
+		{"approval.rate_limit", prev.Approval.RateLimit != next.Approval.RateLimit},
+	} {
+		if f.changed {
+			out = append(out, f.name)
+		}
+	}
+	return out
+}
+
+// reload swaps in the config file's current content; an invalid file keeps
+// the previous config. Rules, remotes, profiles and repo_config_allow apply to
+// the next tool call; the settings listed by restartOnly need a restart (only
+// their names are logged, never values).
+func (a *app) reload() error {
+	next, err := policy.Load(a.o.ConfigPath)
+	if err != nil {
+		slog.Error("config reload failed, keeping the previous config", "error", err)
+		return err
+	}
+	if changed := restartOnly(a.cfg.Load(), next); len(changed) > 0 {
+		slog.Warn("config reloaded, but these settings only take effect after a restart", "settings", strings.Join(changed, ","))
+	}
+	a.cfg.Store(next)
+	slog.Info("config reloaded")
+	return nil
+}
+
+func (a *app) reloadLoop(ctx context.Context) {
+	trigger := a.o.Reload
+	var sig chan os.Signal
+	if trigger == nil {
+		sig = make(chan os.Signal, 1)
+		signal.Notify(sig, syscall.SIGHUP)
+		defer signal.Stop(sig)
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-trigger:
+		case <-sig:
+		}
+		err := a.reload()
+		if a.o.Reloaded != nil {
+			a.o.Reloaded(err)
+		}
+	}
+}
+
+// sweep removes stale shadow dirs under every base the stored sessions can use.
+// Errors are logged, never fatal.
+func (a *app) sweep() {
+	for _, base := range tools.ShadowBases(a.sessions.List()) {
+		if err := gitexec.SweepShadows(base, sweepAge); err != nil {
+			slog.Warn("shadow sweep failed", "base", base, "error", err)
+		}
+	}
+}
+
+func (a *app) sweepLoop(ctx context.Context) {
+	t := time.NewTicker(sweepInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			a.sweep()
+		}
+	}
+}
+
+// onTamper revokes the session whose repository changed while in use, cancels
+// its pending approvals and alerts the human.
+func (a *app) onTamper(sess session.Session, reason string) {
+	ok, err := a.sessions.Revoke(sess.ID)
+	canceled := a.mgr.CancelSession(sess.ID)
+	var summary string
+	switch {
+	case err != nil:
+		slog.Error("tampering detected, revoking the session FAILED", "session_id", sess.ID, "session_label", sess.Label, "error", err)
+		summary = fmt.Sprintf("session %s could NOT be revoked, revoke it manually: %s", sess.Label, reason)
+	case !ok:
+		slog.Warn("tampering detected, session was already revoked", "session_id", sess.ID, "session_label", sess.Label)
+		summary = fmt.Sprintf("session %s revoked: %s", sess.Label, reason)
+	default:
+		slog.Warn("tampering detected, session revoked", "session_id", sess.ID, "session_label", sess.Label,
+			"canceled_approvals", canceled, "reason", reason)
+		summary = fmt.Sprintf("session %s revoked: %s", sess.Label, reason)
+	}
+	a.alert(approval.Notification{Kind: "alert", ID: sess.ID, Summary: summary})
+}
+
+// alert sends n in the background, at most maxAlerts at a time (more are
+// dropped and logged); shutdown cancels and waits for them.
+func (a *app) alert(n approval.Notification) {
+	select {
+	case a.alertSem <- struct{}{}:
+	default:
+		slog.Warn("alert notification dropped: too many in flight", "id", n.ID)
+		return
+	}
+	a.bgMu.Lock()
+	if a.bgClosed {
+		a.bgMu.Unlock()
+		<-a.alertSem
+		slog.Warn("alert notification dropped: shutting down", "id", n.ID)
+		return
+	}
+	a.bg.Add(1)
+	a.bgMu.Unlock()
+	go func() {
+		defer a.bg.Done()
+		defer func() { <-a.alertSem }()
+		defer func() {
+			if p := recover(); p != nil {
+				slog.Error("alert notifier panicked", "id", n.ID, "panic_type", fmt.Sprintf("%T", p))
+			}
+		}()
+		ctx, cancel := context.WithTimeout(a.bgCtx, alertTimeout)
+		defer cancel()
+		if err := a.notifier.Notify(ctx, n); err != nil {
+			slog.Warn("alert notification failed", "id", n.ID, "error", err)
+		}
+	}()
+}
+
+func (a *app) stopBackground() {
+	a.bgMu.Lock()
+	a.bgClosed = true
+	a.bgMu.Unlock()
+	a.bgCancel()
+	a.bg.Wait()
+}
