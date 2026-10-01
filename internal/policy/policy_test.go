@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -604,5 +605,28 @@ func TestRemotePathGlobRejectsClassesAndEscapes(t *testing.T) {
 	}
 	if _, ok := c.MatchRemote(remote.Info{Host: "github.com", Path: "cwr/u/project"}); ok {
 		t.Fatal("? crossed a separator")
+	}
+}
+
+func TestStatePathsMustBeAbsoluteAndClean(t *testing.T) {
+	for _, tc := range []struct{ line, bad string }{
+		{"audit_path: /tmp/audit.jsonl", "audit_path: audit.jsonl"},
+		{"audit_path: /tmp/audit.jsonl", "audit_path: /tmp/../tmp/audit.jsonl"},
+		{"audit_path: /tmp/audit.jsonl", "audit_path: /tmp/state/"},
+		{"sessions_path: /tmp/sessions.json", "sessions_path: ./sessions.json"},
+		{"sessions_path: /tmp/sessions.json", "sessions_path: /tmp//sessions.json"},
+		{"admin_socket: /tmp/g.sock", "admin_socket: run/g.sock"},
+		{"admin_socket: /tmp/g.sock", "admin_socket: /tmp/./g.sock"},
+	} {
+		y := strings.Replace(sample, tc.line, tc.bad, 1)
+		if y == sample {
+			t.Fatalf("replacement %q not applied", tc.line)
+		}
+		key, _, _ := strings.Cut(tc.bad, ":")
+		loadErr(t, y, key+" must be an absolute, clean path")
+	}
+	for _, key := range []string{"audit_path", "sessions_path", "admin_socket"} {
+		y := regexp.MustCompile(`(?m)^(\s*`+key+`): \S+$`).ReplaceAllString(sample, "$1: /")
+		loadErr(t, y, key+" must be an absolute, clean path")
 	}
 }

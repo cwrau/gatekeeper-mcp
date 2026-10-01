@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -271,6 +272,13 @@ func (c *Config) validate() error {
 	} {
 		if v == "" {
 			return fmt.Errorf("%s is required", name)
+		}
+	}
+	for _, p := range []struct{ name, v string }{
+		{"audit_path", c.AuditPath}, {"sessions_path", c.SessionsPath}, {"admin_socket", c.Listen.AdminSocket},
+	} {
+		if !filepath.IsAbs(p.v) || filepath.Clean(p.v) != p.v || p.v == "/" {
+			return fmt.Errorf("%s must be an absolute, clean path, got %q", p.name, p.v)
 		}
 	}
 	if c.Approval.Timeout < minTimeout {
