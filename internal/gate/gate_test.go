@@ -1,0 +1,662 @@
+package gate
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/cwrau/gatekeeper-mcp/internal/approval"
+	"github.com/cwrau/gatekeeper-mcp/internal/audit"
+	"github.com/cwrau/gatekeeper-mcp/internal/policy"
+	"github.com/cwrau/gatekeeper-mcp/internal/session"
+)
+
+type memNotifier struct {
+	mu   sync.Mutex
+	list []approval.Notification
+}
+
+func (n *memNotifier) Notify(_ context.Context, x approval.Notification) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.list = append(n.list, x)
+	return nil
+}
+
+func (n *memNotifier) byKind(kind string) []approval.Notification {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	var out []approval.Notification
+	for _, x := range n.list {
+		if x.Kind == kind {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+// waitN waits until at least want notifications of kind arrived and returns them.
+func (n *memNotifier) waitN(t *testing.T, kind string, want int) []approval.Notification {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		got := n.byKind(kind)
+		if len(got) >= want {
+			return got
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("got %d %q notifications, want %d", len(got), kind, want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func (n *memNotifier) waitFor(t *testing.T, kind string) approval.Notification {
+	t.Helper()
+	return n.waitN(t, kind, 1)[0]
+}
+
+type env struct {
+	g     *Gate
+	notif *memNotifier
+	mgr   *approval.Manager
+	audit string
+}
+
+func rules(tier policy.Tier) *policy.Config {
+	return &policy.Config{Rules: []policy.Rule{{Tool: "t", Tier: policy.TierPtr(tier)}}}
+}
+
+func newEnv(t *testing.T, tier policy.Tier, timeout time.Duration) *env {
+	t.Helper()
+	n := &memNotifier{}
+	mgr := approval.NewManager(timeout, "https://g", n)
+	ap := filepath.Join(t.TempDir(), "audit", "a.jsonl")
+	al, err := audit.Open(ap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := al.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
+			t.Error(err)
+		}
+	})
+	cfg := rules(tier)
+	return &env{g: &Gate{Policy: func() *policy.Config { return cfg }, Approval: mgr, Notifier: n, Audit: al}, notif: n, mgr: mgr, audit: ap}
+}
+
+func (e *env) records(t *testing.T) []audit.Record {
+	t.Helper()
+	f, err := os.Open(e.audit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	var out []audit.Record
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		var r audit.Record
+		if err := json.Unmarshal(sc.Bytes(), &r); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, r)
+	}
+	if err := sc.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func decisions(recs []audit.Record) string {
+	var seen []string
+	for _, r := range recs {
+		seen = append(seen, r.Phase+":"+r.Decision)
+	}
+	return strings.Join(seen, ",")
+}
+
+func reqFor(sessID string, run func(context.Context) (Output, error)) Request {
+	return Request{
+		Session: session.Session{ID: sessID, Label: "lab"}, Tool: "t", Action: policy.Action{Tool: "t"},
+		Desc: approval.Desc{Tool: "t", Facts: map[string]string{"k": "v"}}, Run: run,
+	}
+}
+
+func req(run func(context.Context) (Output, error)) Request { return reqFor("s1", run) }
+
+func ok(context.Context) (Output, error) { return Output{Stdout: "done"}, nil }
+
+// runCounter returns a Run func that records how often it ran.
+func runCounter() (*atomic.Int32, func(context.Context) (Output, error)) {
+	var n atomic.Int32
+	return &n, func(context.Context) (Output, error) { n.Add(1); return Output{Stdout: "done"}, nil }
+}
+
+func TestTier0RunsAndLogs(t *testing.T) {
+	e := newEnv(t, policy.Tier0, time.Second)
+	out, err := e.g.Do(context.Background(), req(ok))
+	if err != nil || out.Stdout != "done" {
+		t.Fatalf("%v %+v", err, out)
+	}
+	recs := e.records(t)
+	if decisions(recs) != "decision:allowed,result:executed" {
+		t.Fatalf("records = %+v", recs)
+	}
+	r := recs[1]
+	if r.ExitCode == nil || *r.ExitCode != 0 || r.DurationMS == nil || r.Tier != "0" || r.SessionID != "s1" ||
+		r.SessionLabel != "lab" || r.Tool != "t" || r.Facts["k"] != "v" || r.RequestID == "" || r.RequestID != recs[0].RequestID {
+		t.Fatalf("result record = %+v", r)
+	}
+	if len(e.notif.byKind("info")) != 0 {
+		t.Fatal("tier 0 notified")
+	}
+}
+
+func TestDenyDoesNotRun(t *testing.T) {
+	e := newEnv(t, policy.Deny, time.Second)
+	n, run := runCounter()
+	_, err := e.g.Do(context.Background(), req(run))
+	if !errors.Is(err, ErrDenied) || n.Load() != 0 {
+		t.Fatalf("err=%v ran=%d", err, n.Load())
+	}
+	if recs := e.records(t); len(recs) != 1 || recs[0].Decision != "denied" || recs[0].Tier != "deny" || recs[0].Error == "" {
+		t.Fatalf("records = %+v", recs)
+	}
+}
+
+func TestUnmatchedToolIsDenied(t *testing.T) {
+	e := newEnv(t, policy.Tier0, time.Second)
+	n, run := runCounter()
+	r := req(run)
+	r.Action.Tool, r.Tool = "other", "other"
+	if _, err := e.g.Do(context.Background(), r); !errors.Is(err, ErrDenied) || n.Load() != 0 {
+		t.Fatalf("err=%v ran=%d", err, n.Load())
+	}
+}
+
+func TestMissingPolicyOrBadTierDenies(t *testing.T) {
+	for name, mod := range map[string]func(*Gate){
+		"nil policy func": func(g *Gate) { g.Policy = nil },
+		"nil config":      func(g *Gate) { g.Policy = func() *policy.Config { return nil } },
+		"tier 3":          func(g *Gate) { c := rules(policy.Tier(3)); g.Policy = func() *policy.Config { return c } },
+		"tier -2":         func(g *Gate) { c := rules(policy.Tier(-2)); g.Policy = func() *policy.Config { return c } },
+		"rule without tier": func(g *Gate) {
+			c := &policy.Config{Rules: []policy.Rule{{Tool: "t"}}}
+			g.Policy = func() *policy.Config { return c }
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t, policy.Tier0, time.Second)
+			mod(e.g)
+			n, run := runCounter()
+			if _, err := e.g.Do(context.Background(), req(run)); !errors.Is(err, ErrDenied) || n.Load() != 0 {
+				t.Fatalf("err=%v ran=%d", err, n.Load())
+			}
+			if recs := e.records(t); len(recs) != 1 || recs[0].Decision != "denied" {
+				t.Fatalf("records = %+v", recs)
+			}
+		})
+	}
+}
+
+func TestTier1NotifiesAfterRun(t *testing.T) {
+	e := newEnv(t, policy.Tier1, time.Second)
+	var ranBeforeNotify atomic.Bool
+	_, err := e.g.Do(context.Background(), req(func(context.Context) (Output, error) {
+		ranBeforeNotify.Store(len(e.notif.byKind("info")) == 0)
+		return Output{}, nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := e.notif.waitFor(t, "info")
+	if !ranBeforeNotify.Load() || n.Tier != 1 || n.URL != "" || n.Summary != `t k="v" -> executed` {
+		t.Fatalf("notification = %+v (ran before notify: %v)", n, ranBeforeNotify.Load())
+	}
+	if recs := e.records(t); decisions(recs) != "decision:allowed,result:executed" || recs[0].Tier != "1" {
+		t.Fatalf("records = %+v", recs)
+	}
+}
+
+func TestTier2BlocksUntilApproved(t *testing.T) {
+	e := newEnv(t, policy.Tier2, 2*time.Second)
+	ran := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		_, err := e.g.Do(context.Background(), req(func(context.Context) (Output, error) { close(ran); return Output{}, nil }))
+		done <- err
+	}()
+	n := e.notif.waitFor(t, "approval")
+	select {
+	case <-ran:
+		t.Fatal("ran before approval")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if err := e.mgr.DecideID(n.ID, true, "admin-cli"); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-ran:
+	default:
+		t.Fatal("did not run after approval")
+	}
+	recs := e.records(t)
+	if decisions(recs) != "decision:pending-approval,decision:approved,result:executed" {
+		t.Fatalf("decisions = %s", decisions(recs))
+	}
+	if recs[0].ApprovalID != n.ID || recs[1].ApprovalID != n.ID || recs[1].Channel != "admin-cli" || recs[0].Tier != "2" {
+		t.Fatalf("records = %+v", recs)
+	}
+}
+
+func TestTier2DenyTimeoutAndCancel(t *testing.T) {
+	t.Run("denied", func(t *testing.T) {
+		e := newEnv(t, policy.Tier2, 2*time.Second)
+		cnt, run := runCounter()
+		done := make(chan error, 1)
+		go func() { _, err := e.g.Do(context.Background(), req(run)); done <- err }()
+		n := e.notif.waitFor(t, "approval")
+		if err := e.mgr.DecideID(n.ID, false, "admin-cli"); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; !errors.Is(err, ErrApprovalDenied) || cnt.Load() != 0 {
+			t.Fatalf("err=%v ran=%d", err, cnt.Load())
+		}
+		if d := decisions(e.records(t)); d != "decision:pending-approval,decision:approval-denied" {
+			t.Fatalf("decisions = %s", d)
+		}
+	})
+	t.Run("timeout", func(t *testing.T) {
+		e := newEnv(t, policy.Tier2, 40*time.Millisecond)
+		cnt, run := runCounter()
+		if _, err := e.g.Do(context.Background(), req(run)); !errors.Is(err, ErrApprovalTimeout) || cnt.Load() != 0 {
+			t.Fatalf("err=%v ran=%d", err, cnt.Load())
+		}
+		if d := decisions(e.records(t)); d != "decision:pending-approval,decision:approval-timeout" {
+			t.Fatalf("decisions = %s", d)
+		}
+	})
+	t.Run("context canceled", func(t *testing.T) {
+		e := newEnv(t, policy.Tier2, 2*time.Second)
+		cnt, run := runCounter()
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { _, err := e.g.Do(ctx, req(run)); done <- err }()
+		e.notif.waitFor(t, "approval")
+		cancel()
+		err := <-done
+		if !errors.Is(err, ErrApprovalCancel) || !errors.Is(err, context.Canceled) || cnt.Load() != 0 {
+			t.Fatalf("err=%v ran=%d", err, cnt.Load())
+		}
+		if d := decisions(e.records(t)); d != "decision:pending-approval,decision:approval-canceled" {
+			t.Fatalf("decisions = %s", d)
+		}
+		if v := e.mgr.PendingViews(); len(v) != 0 {
+			t.Fatalf("approval still pending after cancel: %+v", v)
+		}
+	})
+}
+
+func TestStateChangedAfterApprovalIsRefused(t *testing.T) {
+	e := newEnv(t, policy.Tier2, 2*time.Second)
+	cnt, run := runCounter()
+	r := req(run)
+	r.Verify = func(context.Context) (approval.Desc, error) {
+		return approval.Desc{Tool: "t", Facts: map[string]string{"k": "CHANGED"}}, nil
+	}
+	done := make(chan error, 1)
+	go func() { _, err := e.g.Do(context.Background(), r); done <- err }()
+	n := e.notif.waitFor(t, "approval")
+	if err := e.mgr.DecideID(n.ID, true, "admin-cli"); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, ErrStateChanged) || cnt.Load() != 0 {
+		t.Fatalf("err=%v ran=%d", err, cnt.Load())
+	}
+	recs := e.records(t)
+	if d := decisions(recs); d != "decision:pending-approval,decision:state-changed" || recs[1].Error == "" {
+		t.Fatalf("records = %+v", recs)
+	}
+}
+
+func TestVerifySameStateRuns(t *testing.T) {
+	e := newEnv(t, policy.Tier2, 2*time.Second)
+	cnt, run := runCounter()
+	r := req(run)
+	var verified atomic.Int32
+	r.Verify = func(context.Context) (approval.Desc, error) {
+		verified.Add(1)
+		return approval.Desc{Tool: "t", Facts: map[string]string{"k": "v"}}, nil
+	}
+	done := make(chan error, 1)
+	go func() { _, err := e.g.Do(context.Background(), r); done <- err }()
+	n := e.notif.waitFor(t, "approval")
+	if verified.Load() != 0 {
+		t.Fatal("Verify ran before the approval")
+	}
+	if err := e.mgr.DecideID(n.ID, true, "admin-cli"); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil || cnt.Load() != 1 || verified.Load() != 1 {
+		t.Fatalf("err=%v ran=%d verified=%d", err, cnt.Load(), verified.Load())
+	}
+}
+
+func TestVerifyErrorIsRefused(t *testing.T) {
+	e := newEnv(t, policy.Tier2, 2*time.Second)
+	cnt, run := runCounter()
+	r := req(run)
+	r.Verify = func(context.Context) (approval.Desc, error) { return approval.Desc{}, errors.New("forge down") }
+	done := make(chan error, 1)
+	go func() { _, err := e.g.Do(context.Background(), r); done <- err }()
+	n := e.notif.waitFor(t, "approval")
+	if err := e.mgr.DecideID(n.ID, true, "admin-cli"); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, ErrStateChanged) || !strings.Contains(err.Error(), "forge down") || cnt.Load() != 0 {
+		t.Fatalf("err=%v ran=%d", err, cnt.Load())
+	}
+}
+
+// The approval is bound to the facts it was created with: if the request's
+// Desc differs from what the human approved, it must not run (checked in-package
+// because a concurrent mutation through Do would be a data race by itself).
+func TestApprovedHashMustMatchRequestDesc(t *testing.T) {
+	e := newEnv(t, policy.Tier2, 2*time.Second)
+	r := req(ok)
+	h := e.mgr.Create("s1", 2, approval.Desc{Tool: "t", Facts: map[string]string{"k": "other"}})
+	if err := e.mgr.DecideID(h.ID, true, "admin-cli"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.g.awaitApproval(context.Background(), r, "id", "2", h); !errors.Is(err, ErrStateChanged) {
+		t.Fatalf("err = %v", err)
+	}
+	h2 := e.mgr.Create("s1", 2, r.Desc)
+	if err := e.mgr.DecideID(h2.ID, true, "admin-cli"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.g.awaitApproval(context.Background(), r, "id2", "2", h2); err != nil {
+		t.Fatalf("matching desc refused: %v", err)
+	}
+}
+
+func TestNonZeroExitIsError(t *testing.T) {
+	e := newEnv(t, policy.Tier0, time.Second)
+	out, err := e.g.Do(context.Background(), req(func(context.Context) (Output, error) {
+		return Output{ExitCode: 3, Stderr: "  boom\n"}, nil
+	}))
+	if !errors.Is(err, ErrExitCode) || err.Error() != "command failed: exit 3: boom" || out.ExitCode != 3 {
+		t.Fatalf("%v %+v", err, out)
+	}
+	recs := e.records(t)
+	last := recs[len(recs)-1]
+	if last.Decision != "failed" || last.ExitCode == nil || *last.ExitCode != 3 || !strings.Contains(last.Error, "boom") {
+		t.Fatalf("records = %+v", recs)
+	}
+}
+
+func TestAuditFailureRefusesAction(t *testing.T) {
+	for _, tier := range []policy.Tier{policy.Tier0, policy.Tier1, policy.Tier2} {
+		t.Run(tier.String(), func(t *testing.T) {
+			e := newEnv(t, tier, time.Second)
+			if err := e.g.Audit.Close(); err != nil {
+				t.Fatal(err)
+			}
+			cnt, run := runCounter()
+			_, err := e.g.Do(context.Background(), req(run))
+			if !errors.Is(err, ErrAudit) || cnt.Load() != 0 {
+				t.Fatalf("err=%v ran=%d", err, cnt.Load())
+			}
+			if v := e.mgr.PendingViews(); len(v) != 0 {
+				t.Fatalf("approval left pending: %+v", v)
+			}
+		})
+	}
+}
+
+func TestDenyWithBrokenAuditReportsBoth(t *testing.T) {
+	e := newEnv(t, policy.Deny, time.Second)
+	if err := e.g.Audit.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, err := e.g.Do(context.Background(), req(ok))
+	if !errors.Is(err, ErrDenied) || !errors.Is(err, ErrAudit) {
+		t.Fatalf("err = %v", err)
+	}
+	if err := e.g.Reject(session.Session{ID: "s1"}, "t", nil, "bad"); !errors.Is(err, ErrRejected) || !errors.Is(err, ErrAudit) {
+		t.Fatalf("Reject err = %v", err)
+	}
+}
+
+func TestAuditFailureAfterApprovalRefusesAction(t *testing.T) {
+	e := newEnv(t, policy.Tier2, 2*time.Second)
+	cnt, run := runCounter()
+	done := make(chan error, 1)
+	go func() { _, err := e.g.Do(context.Background(), req(run)); done <- err }()
+	n := e.notif.waitFor(t, "approval")
+	if err := e.g.Audit.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.mgr.DecideID(n.ID, true, "admin-cli"); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, ErrAudit) || cnt.Load() != 0 {
+		t.Fatalf("err=%v ran=%d", err, cnt.Load())
+	}
+}
+
+func TestResultAuditFailureIsReported(t *testing.T) {
+	var logs bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+	e := newEnv(t, policy.Tier0, time.Second)
+	out, err := e.g.Do(context.Background(), req(func(context.Context) (Output, error) {
+		if err := e.g.Audit.Close(); err != nil {
+			return Output{}, err
+		}
+		return Output{Stdout: "done"}, nil
+	}))
+	if !errors.Is(err, ErrAudit) || !strings.Contains(err.Error(), "action ran") || out.Stdout != "done" {
+		t.Fatalf("%v %+v", err, out)
+	}
+	if !strings.Contains(logs.String(), "audit result write failed") {
+		t.Fatalf("logs = %q", logs.String())
+	}
+}
+
+func TestRunErrorIsReported(t *testing.T) {
+	e := newEnv(t, policy.Tier0, time.Second)
+	_, err := e.g.Do(context.Background(), req(func(context.Context) (Output, error) {
+		return Output{}, fmt.Errorf("exec failed: %w", context.Canceled)
+	}))
+	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "exec failed") {
+		t.Fatalf("err = %v", err)
+	}
+	recs := e.records(t)
+	if last := recs[len(recs)-1]; last.Decision != "failed" || last.Error != "exec failed: context canceled" {
+		t.Fatalf("records = %+v", recs)
+	}
+}
+
+func TestRejectIsAudited(t *testing.T) {
+	e := newEnv(t, policy.Tier0, time.Second)
+	err := e.g.Reject(session.Session{ID: "s9", Label: "x"}, "git_push", map[string]string{"branch": "b"}, "invalid ref")
+	if !errors.Is(err, ErrRejected) || err.Error() != "rejected: invalid ref" {
+		t.Fatalf("err = %v", err)
+	}
+	recs := e.records(t)
+	if len(recs) != 1 {
+		t.Fatalf("records = %+v", recs)
+	}
+	r := recs[0]
+	if r.Phase != "decision" || r.Decision != "denied" || r.Tier != "deny" || r.Error != "invalid ref" ||
+		r.SessionID != "s9" || r.Tool != "git_push" || r.Facts["branch"] != "b" || r.RequestID == "" {
+		t.Fatalf("record = %+v", r)
+	}
+}
+
+// startTier2 fires n tier 2 requests at once and returns their result channel.
+func startTier2(e *env, sessions []string, n int, ran *atomic.Int32) chan error {
+	res := make(chan error, n)
+	start := make(chan struct{})
+	for i := range n {
+		r := reqFor(sessions[i%len(sessions)], func(context.Context) (Output, error) { ran.Add(1); return Output{}, nil })
+		go func() {
+			<-start
+			_, err := e.g.Do(context.Background(), r)
+			res <- err
+		}()
+	}
+	close(start)
+	return res
+}
+
+func TestPendingCaps(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		sessions  int
+		requests  int
+		perSess   int
+		global    int
+		wantAlive int
+	}{
+		{"per session default", 1, 40, 0, 0, DefaultMaxPendingPerSession},
+		{"global default", 15, 60, 0, 0, DefaultMaxPendingGlobal},
+		{"custom", 4, 40, 2, 5, 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t, policy.Tier2, 5*time.Second)
+			e.g.MaxPendingPerSession, e.g.MaxPendingGlobal = tc.perSess, tc.global
+			perSess := tc.perSess
+			if perSess == 0 {
+				perSess = DefaultMaxPendingPerSession
+			}
+			var sessions []string
+			for i := range tc.sessions {
+				sessions = append(sessions, fmt.Sprintf("s%d", i))
+			}
+			var ran atomic.Int32
+			res := startTier2(e, sessions, tc.requests, &ran)
+			refused := 0
+			for refused < tc.requests-tc.wantAlive {
+				select {
+				case err := <-res:
+					if !errors.Is(err, ErrTooManyPending) {
+						t.Fatalf("unexpected result %v", err)
+					}
+					refused++
+				case <-time.After(5 * time.Second):
+					t.Fatalf("only %d refused", refused)
+				}
+			}
+			views := e.mgr.PendingViews()
+			per := map[string]int{}
+			for _, v := range views {
+				per[v.SessionID]++
+			}
+			if len(views) != tc.wantAlive {
+				t.Fatalf("pending = %d, want %d", len(views), tc.wantAlive)
+			}
+			for s, c := range per {
+				if c > perSess {
+					t.Fatalf("session %s has %d pending, cap %d", s, c, perSess)
+				}
+			}
+			notes := e.notif.waitN(t, "approval", tc.wantAlive)
+			time.Sleep(20 * time.Millisecond)
+			if notes = e.notif.byKind("approval"); len(notes) != tc.wantAlive {
+				t.Fatalf("%d approval notifications, want %d", len(notes), tc.wantAlive)
+			}
+			for _, n := range notes {
+				if err := e.mgr.DecideID(n.ID, false, "admin-cli"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for range tc.wantAlive {
+				if err := <-res; !errors.Is(err, ErrApprovalDenied) {
+					t.Fatalf("err = %v", err)
+				}
+			}
+			if ran.Load() != 0 {
+				t.Fatalf("ran %d", ran.Load())
+			}
+			capDenied := 0
+			for _, r := range e.records(t) {
+				if r.Decision == "denied" && strings.Contains(r.Error, "approvals") && r.ApprovalID == "" && r.Tier == "2" {
+					capDenied++
+				}
+			}
+			if capDenied != tc.requests-tc.wantAlive {
+				t.Fatalf("%d cap denials audited, want %d", capDenied, tc.requests-tc.wantAlive)
+			}
+		})
+	}
+}
+
+func TestPendingCapFreesAfterDecision(t *testing.T) {
+	e := newEnv(t, policy.Tier2, 5*time.Second)
+	e.g.MaxPendingPerSession = 1
+	cnt, run := runCounter()
+	done := make(chan error, 1)
+	go func() { _, err := e.g.Do(context.Background(), req(run)); done <- err }()
+	n := e.notif.waitFor(t, "approval")
+	if _, err := e.g.Do(context.Background(), req(run)); !errors.Is(err, ErrTooManyPending) {
+		t.Fatalf("second request: %v", err)
+	}
+	other := reqFor("s2", run)
+	done2 := make(chan error, 1)
+	go func() { _, err := e.g.Do(context.Background(), other); done2 <- err }()
+	n2 := e.notif.waitN(t, "approval", 2)
+	if err := e.mgr.DecideID(n.ID, true, "admin-cli"); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	for _, x := range n2 {
+		if x.ID != n.ID {
+			if err := e.mgr.DecideID(x.ID, true, "admin-cli"); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := <-done2; err != nil {
+		t.Fatal(err)
+	}
+	done3 := make(chan error, 1)
+	go func() { _, err := e.g.Do(context.Background(), req(run)); done3 <- err }()
+	n3 := e.notif.waitN(t, "approval", 3)
+	if err := e.mgr.DecideID(n3[2].ID, true, "admin-cli"); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done3; err != nil || cnt.Load() != 3 {
+		t.Fatalf("err=%v ran=%d", err, cnt.Load())
+	}
+}
+
+func TestNegativeCapRefusesTier2(t *testing.T) {
+	e := newEnv(t, policy.Tier2, time.Second)
+	e.g.MaxPendingGlobal = -1
+	cnt, run := runCounter()
+	if _, err := e.g.Do(context.Background(), req(run)); err == nil || !strings.Contains(err.Error(), "invalid pending approval cap") || cnt.Load() != 0 {
+		t.Fatalf("err=%v ran=%d", err, cnt.Load())
+	}
+	if len(e.mgr.PendingViews()) != 0 {
+		t.Fatal("approval created despite invalid cap")
+	}
+}

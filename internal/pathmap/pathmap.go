@@ -228,3 +228,30 @@ func GitDirs(pm []session.PathPair, hostRepo string) (string, string, error) {
 	}
 	return gitDir, commonDir, nil
 }
+
+// RootOf returns the symlink-resolved Host root of pm that contains hostRepo
+// (an absolute host path), choosing the longest match. Roots that cannot be
+// resolved are skipped; no match is ErrOutside.
+func RootOf(pm []session.PathPair, hostRepo string) (string, error) {
+	if !filepath.IsAbs(hostRepo) {
+		return "", errors.New("host path must be absolute")
+	}
+	real, err := filepath.EvalSymlinks(hostRepo)
+	if err != nil {
+		return "", fmt.Errorf("resolve %s: %w", hostRepo, err)
+	}
+	best := ""
+	for _, pair := range pm {
+		root, err := filepath.EvalSymlinks(pair.Host)
+		if err != nil {
+			continue
+		}
+		if within(root, real) && len(root) > len(best) {
+			best = root
+		}
+	}
+	if best == "" {
+		return "", ErrOutside
+	}
+	return best, nil
+}

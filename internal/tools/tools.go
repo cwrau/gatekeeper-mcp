@@ -1,0 +1,666 @@
+// Package tools implements the MCP tool handlers. Every argument comes from an
+// untrusted sandboxed agent: names are validated before they reach git or a
+// forge CLI, the repository is resolved through the session's path map and its
+// git config is checked before any git runs, and every action goes through the
+// gate (policy decision, audit, approval). Errors returned to the agent carry
+// container paths only; audit records and approval facts keep host paths.
+package tools
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/cwrau/gatekeeper-mcp/internal/approval"
+	"github.com/cwrau/gatekeeper-mcp/internal/forge"
+	"github.com/cwrau/gatekeeper-mcp/internal/gate"
+	"github.com/cwrau/gatekeeper-mcp/internal/gitexec"
+	"github.com/cwrau/gatekeeper-mcp/internal/gitsafe"
+	"github.com/cwrau/gatekeeper-mcp/internal/pathmap"
+	"github.com/cwrau/gatekeeper-mcp/internal/policy"
+	"github.com/cwrau/gatekeeper-mcp/internal/remote"
+	"github.com/cwrau/gatekeeper-mcp/internal/session"
+)
+
+// Bounds on what flows into approval facts. The approval page shows every
+// value in full, so oversized input is rejected, never truncated (truncation
+// would hide content from the approver).
+const (
+	maxTitleRunes     = 256
+	maxTextBytes      = 16 << 10 // commit messages, PR bodies, comment bodies
+	maxFacts          = 32
+	maxFactKeyRunes   = 64
+	maxFactValueBytes = 16 << 10
+	maxPathBytes      = 4096
+	maxNameBytes      = 256
+	shadowDirName     = ".gatekeeper-shadow"
+)
+
+var (
+	errInput           = errors.New("invalid input")
+	errShadowReachable = errors.New("shadow directory would be reachable from the sandbox: map a narrower root")
+)
+
+type Deps struct {
+	Gate   *gate.Gate
+	Policy func() *policy.Config
+	Git    gitexec.Runner
+	Forges map[string]forge.Forge
+	Sign   bool
+}
+
+type CommitInput struct {
+	RepoPath string `json:"repo_path" jsonschema:"container path of the repository"`
+	Message  string `json:"message" jsonschema:"commit message"`
+}
+
+type PushInput struct {
+	RepoPath string `json:"repo_path" jsonschema:"container path of the repository"`
+	Remote   string `json:"remote" jsonschema:"name of a configured remote"`
+	Branch   string `json:"branch" jsonschema:"local branch to push to the same-named remote branch"`
+	Force    bool   `json:"force,omitempty" jsonschema:"force push (requires manual approval)"`
+}
+
+type FetchInput struct {
+	RepoPath string `json:"repo_path" jsonschema:"container path of the repository"`
+	Remote   string `json:"remote" jsonschema:"name of a configured remote"`
+}
+
+type PRCreateInput struct {
+	RepoPath string `json:"repo_path" jsonschema:"container path of the repository"`
+	Remote   string `json:"remote" jsonschema:"remote whose repository receives the PR/MR"`
+	Title    string `json:"title"`
+	Body     string `json:"body"`
+	Base     string `json:"base" jsonschema:"target branch"`
+	Head     string `json:"head" jsonschema:"source branch, or owner:branch for GitHub forks"`
+	Draft    bool   `json:"draft,omitempty"`
+}
+
+type PRCommentInput struct {
+	RepoPath string `json:"repo_path"`
+	Remote   string `json:"remote"`
+	Number   int    `json:"number" jsonschema:"PR or MR number"`
+	Body     string `json:"body"`
+}
+
+type PRMergeInput struct {
+	RepoPath string `json:"repo_path"`
+	Remote   string `json:"remote"`
+	Number   int    `json:"number" jsonschema:"PR or MR number"`
+	Method   string `json:"method" jsonschema:"merge, squash or rebase"`
+}
+
+type repoCtx struct {
+	repo  gitexec.Repo
+	urls  map[string]string
+	infos map[string]remote.Info
+}
+
+type target struct {
+	name, rawURL string
+	info         remote.Info
+	cfg          policy.Remote
+	forkExists   bool
+}
+
+func inputErr(format string, a ...any) error {
+	return fmt.Errorf("%w: %s", errInput, fmt.Sprintf(format, a...))
+}
+
+// checkLen bounds a field before any validator echoes it into an error or the audit log.
+func checkLen(field, s string, max int) error {
+	if len(s) > max {
+		return inputErr("%s is longer than %d bytes", field, max)
+	}
+	return nil
+}
+
+func checkName(field, s string, valid func(string) error) error {
+	if err := checkLen(field, s, maxNameBytes); err != nil {
+		return err
+	}
+	if err := valid(s); err != nil {
+		return fmt.Errorf("%w: %s: %w", errInput, field, err)
+	}
+	return nil
+}
+
+// checkText bounds free text (bytes) and requires valid UTF-8 without NUL.
+func checkText(field, s string, required bool) error {
+	switch {
+	case len(s) > maxTextBytes:
+		return inputErr("%s is longer than %d bytes", field, maxTextBytes)
+	case !utf8.ValidString(s):
+		return inputErr("%s is not valid UTF-8", field)
+	case strings.ContainsRune(s, 0):
+		return inputErr("%s contains a NUL byte", field)
+	case required && strings.TrimSpace(s) == "":
+		return inputErr("%s must not be empty", field)
+	}
+	return nil
+}
+
+func checkTitle(s string) error {
+	switch {
+	case len(s) > maxTitleRunes*utf8.UTFMax, !utf8.ValidString(s):
+		return inputErr("title must be valid UTF-8 of at most %d characters", maxTitleRunes)
+	case utf8.RuneCountInString(s) > maxTitleRunes:
+		return inputErr("title is longer than %d characters", maxTitleRunes)
+	case strings.ContainsFunc(s, unicode.IsControl):
+		return inputErr("title contains control characters")
+	case strings.TrimSpace(s) == "":
+		return inputErr("title must not be empty")
+	}
+	return nil
+}
+
+// checkFacts enforces the approval-page bounds on a complete description.
+func checkFacts(facts map[string]string) error {
+	if len(facts) > maxFacts {
+		return inputErr("too many facts (%d, max %d)", len(facts), maxFacts)
+	}
+	for k, v := range facts {
+		if utf8.RuneCountInString(k) > maxFactKeyRunes {
+			return inputErr("fact key longer than %d characters", maxFactKeyRunes)
+		}
+		if len(v) > maxFactValueBytes {
+			return inputErr("fact %q is longer than %d bytes", k, maxFactValueBytes)
+		}
+	}
+	return nil
+}
+
+func (d *Deps) policy() (*policy.Config, error) {
+	if d.Policy == nil {
+		return nil, errors.New("no policy loaded")
+	}
+	cfg := d.Policy()
+	if cfg == nil {
+		return nil, errors.New("no policy loaded")
+	}
+	return cfg, nil
+}
+
+func within(root, p string) bool {
+	return p == root || strings.HasPrefix(p, strings.TrimSuffix(root, "/")+"/")
+}
+
+// shadowBase is <parent of the mapped root containing hostRepo>/.gatekeeper-shadow: it
+// stays in the same tree for the host's includeIf "gitdir:" identity rules, and
+// must not overlap any mapped root (as given or symlink-resolved) of the session.
+func shadowBase(pm []session.PathPair, hostRepo string) (string, error) {
+	root, err := pathmap.RootOf(pm, hostRepo)
+	if err != nil {
+		return "", err
+	}
+	base := filepath.Join(filepath.Dir(root), shadowDirName)
+	for _, p := range pm {
+		roots := []string{filepath.Clean(p.Host)}
+		if r, err := filepath.EvalSymlinks(p.Host); err == nil {
+			roots = append(roots, r)
+		}
+		for _, r := range roots {
+			if within(r, base) || within(base, r) {
+				return "", errShadowReachable
+			}
+		}
+	}
+	return base, nil
+}
+
+func (d *Deps) prepare(ctx context.Context, sess session.Session, cfg *policy.Config, containerPath string) (*repoCtx, error) {
+	if err := checkLen("repo_path", containerPath, maxPathBytes); err != nil {
+		return nil, err
+	}
+	hostRepo, err := pathmap.Resolve(sess.PathMap, containerPath)
+	if err != nil {
+		return nil, err
+	}
+	gitDir, commonDir, err := pathmap.GitDirs(sess.PathMap, hostRepo)
+	if err != nil {
+		return nil, err
+	}
+	base, err := shadowBase(sess.PathMap, hostRepo)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := gitsafe.LoadRepoConfig(ctx, gitDir, commonDir)
+	if err != nil {
+		return nil, err
+	}
+	if err := gitsafe.CheckConfig(entries, cfg.RepoConfigAllow); err != nil {
+		return nil, err
+	}
+	rc := &repoCtx{
+		repo:  gitexec.Repo{WorkTree: hostRepo, GitDir: gitDir, CommonDir: commonDir, Entries: entries, ShadowBase: base},
+		urls:  gitsafe.RemoteURLs(entries),
+		infos: map[string]remote.Info{},
+	}
+	for name, u := range rc.urls {
+		if info, err := remote.Parse(u); err == nil {
+			rc.infos[name] = info
+		}
+	}
+	return rc, nil
+}
+
+func (d *Deps) target(rc *repoCtx, cfg *policy.Config, name string) (target, error) {
+	if err := checkName("remote", name, gitsafe.ValidRemoteName); err != nil {
+		return target{}, err
+	}
+	raw, ok := rc.urls[name]
+	if !ok {
+		return target{}, fmt.Errorf("remote %q is not configured", name)
+	}
+	info, ok := rc.infos[name]
+	if !ok {
+		return target{}, fmt.Errorf("remote %q has an unsupported URL", name)
+	}
+	rcfg, ok := cfg.MatchRemote(info)
+	if !ok {
+		return target{}, fmt.Errorf("remote %s/%s is not in the policy allowlist", info.Host, info.Path)
+	}
+	fork := false
+	for _, i := range rc.infos {
+		if c, ok := cfg.MatchRemote(i); ok && c.Role == "fork" {
+			fork = true
+		}
+	}
+	return target{name: name, rawURL: raw, info: info, cfg: rcfg, forkExists: fork}, nil
+}
+
+func (d *Deps) forgeFor(t target) (forge.Forge, error) {
+	f, ok := d.Forges[t.cfg.Forge]
+	if !ok || f == nil {
+		return nil, fmt.Errorf("no %s forge client configured", t.cfg.Forge)
+	}
+	return f, nil
+}
+
+// reject audits err (with host paths) and returns its container-path form.
+func (d *Deps) reject(sess session.Session, tool string, facts map[string]string, err error) error {
+	return toAgent(sess, d.Gate.Reject(sess, tool, facts, err.Error()), err)
+}
+
+// setup resolves the repo and the named remote, rejecting (audited) on any failure.
+func (d *Deps) setup(ctx context.Context, sess session.Session, tool, repoPath, remoteName string) (*repoCtx, target, error) {
+	cfg, err := d.policy()
+	if err != nil {
+		return nil, target{}, d.reject(sess, tool, nil, err)
+	}
+	rc, err := d.prepare(ctx, sess, cfg, repoPath)
+	if err != nil {
+		return nil, target{}, d.reject(sess, tool, nil, err)
+	}
+	t, err := d.target(rc, cfg, remoteName)
+	if err != nil {
+		return nil, target{}, d.reject(sess, tool, nil, err)
+	}
+	return rc, t, nil
+}
+
+// do bounds the facts and runs the request through the gate.
+func (d *Deps) do(ctx context.Context, r gate.Request) (gate.Output, error) {
+	if err := checkFacts(r.Desc.Facts); err != nil {
+		return gate.Output{}, d.reject(r.Session, r.Tool, nil, err)
+	}
+	out, err := d.Gate.Do(ctx, r)
+	// gitexec scrubs repo and home paths, but git output can name others (e.g. a
+	// URL rewritten by the host's insteadOf to a local path).
+	out.Stdout, out.Stderr = containerize(r.Session, out.Stdout), containerize(r.Session, out.Stderr)
+	if err != nil {
+		return out, toAgent(r.Session, err)
+	}
+	return out, nil
+}
+
+func toOutput(r gitexec.Result) gate.Output {
+	return gate.Output{ExitCode: r.ExitCode, Stdout: r.Stdout, Stderr: r.Stderr}
+}
+
+func (t target) url() string { return t.info.Host + "/" + t.info.Path }
+
+func (t target) action(tool string, sess session.Session) policy.Action {
+	return policy.Action{Tool: tool, Profile: sess.Profile, Role: t.cfg.Role, ForkExists: t.forkExists}
+}
+
+func (d *Deps) GitCommit(ctx context.Context, sess session.Session, in CommitInput) (gate.Output, error) {
+	const tool = "git_commit"
+	if err := checkText("message", in.Message, true); err != nil {
+		return gate.Output{}, d.reject(sess, tool, nil, err)
+	}
+	cfg, err := d.policy()
+	if err != nil {
+		return gate.Output{}, d.reject(sess, tool, nil, err)
+	}
+	rc, err := d.prepare(ctx, sess, cfg, in.RepoPath)
+	if err != nil {
+		return gate.Output{}, d.reject(sess, tool, nil, err)
+	}
+	return d.do(ctx, gate.Request{
+		Session: sess, Tool: tool, Action: policy.Action{Tool: tool, Profile: sess.Profile},
+		Desc: approval.Desc{Tool: tool, Facts: map[string]string{"repo": rc.repo.WorkTree, "message": in.Message}},
+		Run: func(ctx context.Context) (gate.Output, error) {
+			res, err := gitexec.Commit(ctx, d.Git, rc.repo, in.Message, d.Sign)
+			return toOutput(res), err
+		},
+	})
+}
+
+func (d *Deps) GitPush(ctx context.Context, sess session.Session, in PushInput) (gate.Output, error) {
+	const tool = "git_push"
+	if err := checkName("branch", in.Branch, gitsafe.ValidRef); err != nil {
+		return gate.Output{}, d.reject(sess, tool, nil, err)
+	}
+	rc, t, err := d.setup(ctx, sess, tool, in.RepoPath, in.Remote)
+	if err != nil {
+		return gate.Output{}, err
+	}
+	a := t.action(tool, sess)
+	a.Protected, a.Force = t.cfg.IsProtected(in.Branch), in.Force
+	return d.do(ctx, gate.Request{
+		Session: sess, Tool: tool, Action: a,
+		Desc: approval.Desc{Tool: tool, Facts: map[string]string{
+			"repo": rc.repo.WorkTree, "remote": t.name, "url": t.url(), "role": t.cfg.Role,
+			"branch": in.Branch, "force": strconv.FormatBool(in.Force), "protected": strconv.FormatBool(a.Protected),
+		}},
+		Run: func(ctx context.Context) (gate.Output, error) {
+			res, err := gitexec.Push(ctx, d.Git, rc.repo, t.rawURL, in.Branch, in.Force)
+			return toOutput(res), err
+		},
+	})
+}
+
+func (d *Deps) GitFetch(ctx context.Context, sess session.Session, in FetchInput) (gate.Output, error) {
+	const tool = "git_fetch"
+	rc, t, err := d.setup(ctx, sess, tool, in.RepoPath, in.Remote)
+	if err != nil {
+		return gate.Output{}, err
+	}
+	return d.do(ctx, gate.Request{
+		Session: sess, Tool: tool, Action: t.action(tool, sess),
+		Desc: approval.Desc{Tool: tool, Facts: map[string]string{"repo": rc.repo.WorkTree, "remote": t.name, "url": t.url()}},
+		Run: func(ctx context.Context) (gate.Output, error) {
+			res, err := gitexec.Fetch(ctx, d.Git, rc.repo, t.rawURL, t.name)
+			return toOutput(res), err
+		},
+	})
+}
+
+func (d *Deps) PRCreate(ctx context.Context, sess session.Session, in PRCreateInput) (gate.Output, error) {
+	const tool = "pr_create"
+	for _, err := range []error{
+		checkName("base", in.Base, gitsafe.ValidRef),
+		checkName("head", in.Head, gitsafe.ValidHead),
+		checkTitle(in.Title),
+		checkText("body", in.Body, false),
+	} {
+		if err != nil {
+			return gate.Output{}, d.reject(sess, tool, nil, err)
+		}
+	}
+	rc, t, err := d.setup(ctx, sess, tool, in.RepoPath, in.Remote)
+	if err != nil {
+		return gate.Output{}, err
+	}
+	fg, err := d.forgeFor(t)
+	if err != nil {
+		return gate.Output{}, d.reject(sess, tool, nil, err)
+	}
+	return d.do(ctx, gate.Request{
+		Session: sess, Tool: tool, Action: t.action(tool, sess),
+		Desc: approval.Desc{Tool: tool, Facts: map[string]string{
+			"repo": rc.repo.WorkTree, "remote": t.name, "url": t.url(), "base": in.Base, "head": in.Head,
+			"title": in.Title, "body": in.Body, "draft": strconv.FormatBool(in.Draft),
+		}},
+		Run: func(ctx context.Context) (gate.Output, error) {
+			url, err := fg.Create(ctx, t.info, in.Title, in.Body, in.Base, in.Head, in.Draft)
+			return gate.Output{Stdout: url}, err
+		},
+	})
+}
+
+func (d *Deps) PRComment(ctx context.Context, sess session.Session, in PRCommentInput) (gate.Output, error) {
+	const tool = "pr_comment"
+	if in.Number <= 0 {
+		return gate.Output{}, d.reject(sess, tool, nil, inputErr("number must be positive"))
+	}
+	if err := checkText("body", in.Body, true); err != nil {
+		return gate.Output{}, d.reject(sess, tool, nil, err)
+	}
+	rc, t, err := d.setup(ctx, sess, tool, in.RepoPath, in.Remote)
+	if err != nil {
+		return gate.Output{}, err
+	}
+	fg, err := d.forgeFor(t)
+	if err != nil {
+		return gate.Output{}, d.reject(sess, tool, nil, err)
+	}
+	return d.do(ctx, gate.Request{
+		Session: sess, Tool: tool, Action: t.action(tool, sess),
+		Desc: approval.Desc{Tool: tool, Facts: map[string]string{
+			"repo": rc.repo.WorkTree, "remote": t.name, "url": t.url(), "number": strconv.Itoa(in.Number), "body": in.Body,
+		}},
+		Run: func(ctx context.Context) (gate.Output, error) {
+			return gate.Output{}, fg.Comment(ctx, t.info, in.Number, in.Body)
+		},
+	})
+}
+
+func (d *Deps) PRMerge(ctx context.Context, sess session.Session, in PRMergeInput) (gate.Output, error) {
+	const tool = "pr_merge"
+	switch in.Method {
+	case "merge", "squash", "rebase":
+	default:
+		return gate.Output{}, d.reject(sess, tool, nil, inputErr("method must be merge, squash or rebase"))
+	}
+	if in.Number <= 0 {
+		return gate.Output{}, d.reject(sess, tool, nil, inputErr("number must be positive"))
+	}
+	rc, t, err := d.setup(ctx, sess, tool, in.RepoPath, in.Remote)
+	if err != nil {
+		return gate.Output{}, err
+	}
+	fg, err := d.forgeFor(t)
+	if err != nil {
+		return gate.Output{}, d.reject(sess, tool, nil, err)
+	}
+	fourEyes := t.cfg.FourEyesRequired()
+	factsFor := func(r forge.Review) map[string]string {
+		approvers := slices.Sorted(slices.Values(r.Approvers))
+		return map[string]string{
+			"repo": rc.repo.WorkTree, "remote": t.name, "url": t.url(), "number": strconv.Itoa(in.Number),
+			"method": in.Method, "head_sha": r.HeadSHA, "author": r.Author, "approvers": strings.Join(approvers, ","),
+			"four_eyes": strconv.FormatBool(fourEyes),
+		}
+	}
+	check := func(r forge.Review) error {
+		if fourEyes {
+			return forge.CheckFourEyes(r)
+		}
+		if r.HeadSHA == "" {
+			return errors.New("head commit unknown")
+		}
+		return nil
+	}
+	review, err := fg.Approvals(ctx, t.info, in.Number)
+	if err != nil {
+		return gate.Output{}, d.reject(sess, tool, nil, err)
+	}
+	if err := check(review); err != nil {
+		return gate.Output{}, d.reject(sess, tool, factsFor(review), err)
+	}
+	return d.do(ctx, gate.Request{
+		Session: sess, Tool: tool, Action: t.action(tool, sess),
+		Desc: approval.Desc{Tool: tool, Facts: factsFor(review)},
+		Verify: func(ctx context.Context) (approval.Desc, error) {
+			r, err := fg.Approvals(ctx, t.info, in.Number)
+			if err != nil {
+				return approval.Desc{}, err
+			}
+			if err := check(r); err != nil {
+				return approval.Desc{}, err
+			}
+			return approval.Desc{Tool: tool, Facts: factsFor(r)}, nil
+		},
+		Run: func(ctx context.Context) (gate.Output, error) {
+			out, err := fg.Merge(ctx, t.info, in.Number, review.HeadSHA, in.Method)
+			return gate.Output{Stdout: out}, err
+		},
+	})
+}
+
+// agentError carries a container-path-only message. It unwraps only to the
+// sentinels below, never to errors whose text embeds host paths.
+type agentError struct {
+	msg    string
+	causes []error
+}
+
+func (e *agentError) Error() string   { return e.msg }
+func (e *agentError) Unwrap() []error { return e.causes }
+
+var agentSentinels = []error{
+	context.Canceled, context.DeadlineExceeded, errInput, errShadowReachable, pathmap.ErrOutside,
+	gate.ErrDenied, gate.ErrRejected, gate.ErrTooManyPending, gate.ErrApprovalDenied, gate.ErrApprovalTimeout,
+	gate.ErrApprovalCancel, gate.ErrStateChanged, gate.ErrAudit, gate.ErrExitCode,
+	gitexec.ErrInvalidArgument, gitexec.ErrInvalidRepo, gitexec.ErrInvalidHead, gitexec.ErrDetachedHead, gitexec.ErrShadowBase,
+}
+
+// toAgent returns err's message containerized; errors.Is still matches the
+// sentinels found in err or any of also.
+func toAgent(sess session.Session, err error, also ...error) error {
+	if err == nil {
+		return nil
+	}
+	var causes []error
+	for _, s := range agentSentinels {
+		for _, e := range append([]error{err}, also...) {
+			if errors.Is(e, s) {
+				causes = append(causes, s)
+				break
+			}
+		}
+	}
+	return &agentError{msg: containerize(sess, err.Error()), causes: causes}
+}
+
+const hostPathToken = "<host path>"
+
+type hostMapping struct{ host, container string }
+
+func isNameByte(c byte) bool {
+	return c >= 0x80 || c == '.' || c == '_' || c == '-' || c == '+' || c == '~' || c == '@' || c == '%' ||
+		('0' <= c && c <= '9') || ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z')
+}
+
+// pathEnd reports bytes that end an absolute-path token in an error message.
+func pathEnd(c byte) bool {
+	return c <= ' ' || strings.IndexByte("\"'`,;:()[]{}<>|", c) >= 0
+}
+
+// replaceRoot replaces whole-component occurrences of root in s. With
+// anyStart, root may follow any byte (it can sit inside a URL like file:///tmp).
+func replaceRoot(s, root, token string, anyStart bool) string {
+	var b strings.Builder
+	for {
+		i := strings.Index(s, root)
+		if i < 0 {
+			b.WriteString(s)
+			return b.String()
+		}
+		end := i + len(root)
+		startOK := anyStart || i == 0 || (s[i-1] != '/' && !isNameByte(s[i-1]))
+		endOK := end == len(s) || s[end] == '/' || !isNameByte(s[end])
+		if startOK && endOK {
+			b.WriteString(s[:i])
+			b.WriteString(token)
+			s = s[end:]
+		} else {
+			b.WriteString(s[:i+1])
+			s = s[i+1:]
+		}
+	}
+}
+
+// replaceAbsPaths replaces every absolute-path token (a '/' that starts a word
+// and is followed by a name byte) with hostPathToken. A '/' right after a name
+// byte, another '/', '>' (gitexec's <worktree>/...) or the mapping sentinel is
+// not a token start, so relative paths, URLs and scrubbed paths stay intact.
+func replaceAbsPaths(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		if s[i] == '/' && i+1 < len(s) && isNameByte(s[i+1]) &&
+			(i == 0 || (!isNameByte(s[i-1]) && s[i-1] != '/' && s[i-1] != '>' && s[i-1] != 0)) {
+			j := i + 1
+			for j < len(s) && !pathEnd(s[j]) {
+				j++
+			}
+			b.WriteString(hostPathToken)
+			i = j
+			continue
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
+}
+
+// containerize makes a host-side message safe for the agent: paths under a
+// mapped Host root (as given or symlink-resolved; longest root first, whole
+// components only) become the matching container path, and every other
+// absolute path, plus the temp dir and home dir anywhere in s, becomes "<host path>".
+func containerize(sess session.Session, s string) string {
+	s = strings.ReplaceAll(s, "\x00", "?")
+	var maps []hostMapping
+	add := func(host, container string) {
+		if host != "/" && filepath.IsAbs(host) && !slices.Contains(maps, hostMapping{host, container}) {
+			maps = append(maps, hostMapping{host, container})
+		}
+	}
+	for _, p := range sess.PathMap {
+		if !filepath.IsAbs(p.Host) || !filepath.IsAbs(p.Container) {
+			continue
+		}
+		c := filepath.Clean(p.Container)
+		add(filepath.Clean(p.Host), c)
+		if r, err := filepath.EvalSymlinks(p.Host); err == nil {
+			add(r, c)
+		}
+	}
+	slices.SortStableFunc(maps, func(a, b hostMapping) int { return len(b.host) - len(a.host) })
+	for i, m := range maps {
+		s = replaceRoot(s, m.host, "\x00"+strconv.Itoa(i)+"\x00", false)
+	}
+	s = replaceAbsPaths(s)
+	var backstop []string
+	for _, p := range []string{os.TempDir(), os.Getenv("HOME")} {
+		if p == "" || !filepath.IsAbs(p) {
+			continue
+		}
+		backstop = append(backstop, filepath.Clean(p))
+		if r, err := filepath.EvalSymlinks(p); err == nil {
+			backstop = append(backstop, r)
+		}
+	}
+	for _, m := range maps {
+		backstop = append(backstop, m.host)
+	}
+	slices.SortStableFunc(backstop, func(a, b string) int { return len(b) - len(a) })
+	for _, p := range backstop {
+		if p != "/" {
+			s = replaceRoot(s, p, hostPathToken, true)
+		}
+	}
+	for i, m := range maps {
+		s = strings.ReplaceAll(s, "\x00"+strconv.Itoa(i)+"\x00", m.container)
+	}
+	return s
+}

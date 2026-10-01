@@ -161,6 +161,16 @@ var (
 	baseMu sync.Mutex
 )
 
+// AllowLocalTransportsForTesting is for tests in other packages only and must never be called by
+// production code: it additionally allows the file transport (local paths and file:// URLs) so
+// tests can push to and fetch from local bare repos. ext:: and every other transport stay refused.
+// It is not safe for concurrent use with Commit/Push/Fetch; call restore to undo it.
+func AllowLocalTransportsForTesting() (restore func()) {
+	prev := testProtocolArgs
+	testProtocolArgs = []string{"-c", "protocol.file.allow=always"}
+	return func() { testProtocolArgs = prev }
+}
+
 var safeArgs = []string{
 	"-c", "core.hooksPath=/dev/null",
 	"-c", "core.fsmonitor=false",

@@ -631,3 +631,50 @@ func TestGitDirsCommondirDanglingSymlink(t *testing.T) {
 	// Should be an error, not "no commondir"
 	// Dangling symlinks are not regular files, so readFileLimit should reject them
 }
+
+func TestRootOf(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{"outer/inner/repo", "outer/other", "real/repo", "outer2"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Join(root, "real"), filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	pm := []session.PathPair{
+		{Container: "/o", Host: filepath.Join(root, "outer")},
+		{Container: "/i", Host: filepath.Join(root, "outer", "inner")},
+		{Container: "/l", Host: filepath.Join(root, "link")},
+		{Container: "/gone", Host: filepath.Join(root, "missing")},
+	}
+	for _, tc := range []struct{ in, want string }{
+		{filepath.Join(root, "outer", "inner", "repo"), filepath.Join(root, "outer", "inner")},
+		{filepath.Join(root, "outer", "inner"), filepath.Join(root, "outer", "inner")},
+		{filepath.Join(root, "outer", "other"), filepath.Join(root, "outer")},
+		{filepath.Join(root, "real", "repo"), filepath.Join(root, "real")},
+		{filepath.Join(root, "link", "repo"), filepath.Join(root, "real")},
+	} {
+		got, err := RootOf(pm, tc.in)
+		if err != nil || got != tc.want {
+			t.Errorf("RootOf(%q) = %q, %v; want %q", tc.in, got, err, tc.want)
+		}
+	}
+	for _, in := range []string{filepath.Join(root, "outer2"), root, "/"} {
+		if got, err := RootOf(pm, in); !errors.Is(err, ErrOutside) {
+			t.Errorf("RootOf(%q) = %q, %v; want ErrOutside", in, got, err)
+		}
+	}
+	if _, err := RootOf(pm, "outer/inner"); err == nil || !strings.Contains(err.Error(), "absolute") {
+		t.Errorf("relative path: %v", err)
+	}
+	if _, err := RootOf(pm, filepath.Join(root, "outer", "nope")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("missing path: %v", err)
+	}
+	if _, err := RootOf(nil, filepath.Join(root, "outer")); !errors.Is(err, ErrOutside) {
+		t.Errorf("empty map: %v", err)
+	}
+}

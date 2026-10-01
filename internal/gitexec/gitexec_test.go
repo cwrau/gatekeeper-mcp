@@ -2443,3 +2443,42 @@ func TestShadowCleanupFailureReported(t *testing.T) {
 	}
 	assertPathFree(t, err.Error())
 }
+
+func TestAllowLocalTransportsForTestingRestores(t *testing.T) {
+	isolateHome(t, "")
+	productionProtocols(t)
+	repo := plainRepo(t)
+	commitFile(t, repo.WorkTree, "a", "1", "one")
+	bare := initBare(t)
+	marker := filepath.Join(resolved(t, t.TempDir()), "ext-ran")
+	ext := "ext::sh -c touch% " + marker
+
+	restore := AllowLocalTransportsForTesting()
+	res, err := Push(ctx(t), OSRunner{}, repo, "file://"+bare, "main", false)
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("push with local transports allowed: %v %+v", err, res)
+	}
+	if res, err := Fetch(ctx(t), OSRunner{}, repo, ext, "fork"); err != nil || res.ExitCode == 0 || !strings.Contains(res.Stderr, "not allowed") {
+		t.Fatalf("ext:: allowed by the test hook: %v %+v", err, res)
+	}
+	restore()
+	if testProtocolArgs != nil {
+		t.Fatalf("restore left %v", testProtocolArgs)
+	}
+
+	commitFile(t, repo.WorkTree, "b", "2", "two")
+	for _, url := range []string{bare, "file://" + bare, ext} {
+		res, err := Push(ctx(t), OSRunner{}, repo, url, "main", false)
+		if err != nil || res.ExitCode == 0 || !strings.Contains(res.Stderr, "not allowed") {
+			t.Errorf("push %q after restore: want transport refused, got %v %+v", url, err, res)
+		}
+		res, err = Fetch(ctx(t), OSRunner{}, repo, url, "fork")
+		if err != nil || res.ExitCode == 0 || !strings.Contains(res.Stderr, "not allowed") {
+			t.Errorf("fetch %q after restore: want transport refused, got %v %+v", url, err, res)
+		}
+	}
+	assertNotExist(t, marker)
+	if got, want := runGit(t, bare, "rev-parse", "refs/heads/main"), runGit(t, repo.WorkTree, "rev-parse", "HEAD~1"); got != want {
+		t.Fatalf("bare main = %s, want first commit %s (second push must not land)", got, want)
+	}
+}

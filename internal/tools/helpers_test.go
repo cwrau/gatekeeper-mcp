@@ -1,0 +1,438 @@
+package tools
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/cwrau/gatekeeper-mcp/internal/approval"
+	"github.com/cwrau/gatekeeper-mcp/internal/audit"
+	"github.com/cwrau/gatekeeper-mcp/internal/forge"
+	"github.com/cwrau/gatekeeper-mcp/internal/gate"
+	"github.com/cwrau/gatekeeper-mcp/internal/gitexec"
+	"github.com/cwrau/gatekeeper-mcp/internal/policy"
+	"github.com/cwrau/gatekeeper-mcp/internal/remote"
+	"github.com/cwrau/gatekeeper-mcp/internal/session"
+)
+
+// TestMain lets real-git tests push to and fetch from local bare repos.
+func TestMain(m *testing.M) {
+	restore := gitexec.AllowLocalTransportsForTesting()
+	code := m.Run()
+	restore()
+	os.Exit(code)
+}
+
+const (
+	headA = "1111111111111111111111111111111111111111"
+	headB = "2222222222222222222222222222222222222222"
+)
+
+type memNotifier struct {
+	mu   sync.Mutex
+	list []approval.Notification
+}
+
+func (n *memNotifier) Notify(_ context.Context, x approval.Notification) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.list = append(n.list, x)
+	return nil
+}
+
+func (n *memNotifier) byKind(kind string) []approval.Notification {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	var out []approval.Notification
+	for _, x := range n.list {
+		if x.Kind == kind {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+type fakeForge struct {
+	mu            sync.Mutex
+	review        forge.Review
+	reviewErr     error
+	headAfter     string // HeadSHA reported from call moveAt on (default 2)
+	moveAt        int
+	approvalCalls int
+	merged        []string
+	created       []string
+	commented     []string
+}
+
+func (f *fakeForge) Create(_ context.Context, r remote.Info, title, body, base, head string, draft bool) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.created = append(f.created, r.Host+"/"+r.Path+" "+base+" "+head+" "+title)
+	return "https://x/pr/1", nil
+}
+
+func (f *fakeForge) Comment(_ context.Context, r remote.Info, n int, body string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.commented = append(f.commented, body)
+	return nil
+}
+
+func (f *fakeForge) Approvals(context.Context, remote.Info, int) (forge.Review, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.approvalCalls++
+	rv := f.review
+	rv.Approvers = append([]string(nil), f.review.Approvers...)
+	moveAt := f.moveAt
+	if moveAt == 0 {
+		moveAt = 2
+	}
+	if f.approvalCalls >= moveAt && f.headAfter != "" {
+		rv.HeadSHA = f.headAfter
+	}
+	return rv, f.reviewErr
+}
+
+func (f *fakeForge) Merge(_ context.Context, r remote.Info, n int, sha, method string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.merged = append(f.merged, sha+" "+method)
+	return "merged", nil
+}
+
+func (f *fakeForge) state() (merged, created, commented []string, calls int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.merged...), append([]string(nil), f.created...), append([]string(nil), f.commented...), f.approvalCalls
+}
+
+// countingRunner counts every git invocation that goes through gitexec.
+type countingRunner struct {
+	n atomic.Int32
+}
+
+func (c *countingRunner) Run(ctx context.Context, dir string, env []string, name string, args ...string) (gitexec.Result, error) {
+	c.n.Add(1)
+	return gitexec.OSRunner{}.Run(ctx, dir, env, name, args...)
+}
+
+type fixture struct {
+	deps    *Deps
+	cfg     *policy.Config
+	sess    session.Session
+	root    string
+	hostDir string
+	home    string
+	bare    string
+	upBare  string
+	forge   *fakeForge
+	runner  *countingRunner
+	mgr     *approval.Manager
+	notif   *memNotifier
+	auditP  string
+}
+
+func gitEnv() []string {
+	var out []string
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "GIT_") {
+			out = append(out, kv)
+		}
+	}
+	return append(out, "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+}
+
+// sh is the trusted setup git: it never reads a global config and fails the test on error.
+func sh(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = gitEnv()
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// execGit returns trimmed stdout only, and "" on error.
+func execGit(dir string, args ...string) string {
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = gitEnv()
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// hostGit is plain host git as a user would run it (global config from the test
+// HOME, hooks enabled): used only for positive controls.
+func hostGit(dir string, args ...string) *exec.Cmd {
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	var env []string
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "GIT_") {
+			env = append(env, kv)
+		}
+	}
+	cmd.Env = env
+	return cmd
+}
+
+func mustWrite(t *testing.T, path, data string, perm os.FileMode) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(data), perm); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func resolvedTemp(t *testing.T) string {
+	t.Helper()
+	d, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+const yamlCfg = `
+listen:
+  mcp: 0.0.0.0:1
+  approval: 127.0.0.1:2
+  admin_socket: /x
+approval:
+  base_url: https://g
+audit_path: /a
+sessions_path: /s
+remotes:
+  - host: example.test
+    path: me/*
+    role: fork
+    forge: github
+  - host: example.test
+    path: up/*
+    role: upstream
+    forge: github
+rules:
+  - tool: git_commit
+    tier: 0
+  - tool: git_fetch
+    tier: 0
+  - tool: git_push
+    match:
+      force: true
+    tier: 2
+  - tool: git_push
+    match:
+      protected: true
+    tier: 2
+  - tool: git_push
+    match:
+      role: fork
+    tier: 1
+  - tool: git_push
+    match:
+      role: upstream
+      fork_exists: true
+    tier: deny
+  - tool: git_push
+    match:
+      role: upstream
+    tier: 2
+  - tool: pr_create
+    tier: 1
+  - tool: pr_comment
+    tier: 1
+  - tool: pr_merge
+    tier: 2
+`
+
+// globalConfig is the host user's ~/.gitconfig: it rewrites the allowlisted
+// remote URLs to local bare repos.
+func (f *fixture) globalConfig(extra string) string {
+	return "[url \"" + f.bare + "\"]\n\tinsteadOf = https://example.test/me/proj.git\n" +
+		"[url \"" + f.upBare + "\"]\n\tinsteadOf = https://example.test/up/proj.git\n" + extra
+}
+
+func (f *fixture) writeGlobalConfig(t *testing.T, extra string) {
+	t.Helper()
+	mustWrite(t, filepath.Join(f.home, ".gitconfig"), f.globalConfig(extra), 0o644)
+}
+
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	root := resolvedTemp(t)
+	f := &fixture{root: root, hostDir: filepath.Join(root, "proj"), bare: filepath.Join(root, "bare.git"),
+		upBare: filepath.Join(root, "up.git"), home: filepath.Join(root, "home")}
+	if err := os.MkdirAll(f.hostDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sh(t, f.hostDir, "init", "-q", "-b", "main")
+	sh(t, f.hostDir, "config", "user.email", "t@example.com")
+	sh(t, f.hostDir, "config", "user.name", "T")
+	sh(t, f.hostDir, "remote", "add", "fork", "https://example.test/me/proj.git")
+	sh(t, f.hostDir, "remote", "add", "origin", "https://example.test/up/proj.git")
+	sh(t, root, "init", "-q", "--bare", "-b", "main", f.bare)
+	sh(t, root, "init", "-q", "--bare", "-b", "main", f.upBare)
+
+	t.Setenv("HOME", f.home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(f.home, "xdg"))
+	f.writeGlobalConfig(t, "")
+
+	cfgPath := filepath.Join(root, "c.yaml")
+	mustWrite(t, cfgPath, yamlCfg, 0o600)
+	cfg, err := policy.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.cfg = cfg
+	f.notif = &memNotifier{}
+	f.mgr = approval.NewManager(5*time.Second, "https://g", f.notif)
+	f.auditP = filepath.Join(root, "audit", "audit.jsonl")
+	al, err := audit.Open(f.auditP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := al.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	f.forge = &fakeForge{review: forge.Review{Author: "alice", Self: "me", HeadSHA: headA, Approvers: []string{"bob"}}}
+	f.runner = &countingRunner{}
+	g := &gate.Gate{Policy: func() *policy.Config { return cfg }, Approval: f.mgr, Notifier: f.notif, Audit: al}
+	f.deps = &Deps{
+		Gate: g, Policy: func() *policy.Config { return cfg }, Git: f.runner,
+		Forges: map[string]forge.Forge{"github": f.forge}, Sign: false,
+	}
+	f.sess = session.Session{ID: "s1", Label: "lab", PathMap: []session.PathPair{{Container: "/workspace", Host: f.hostDir}}}
+	return f
+}
+
+func (f *fixture) stageFile(t *testing.T, name string) {
+	t.Helper()
+	mustWrite(t, filepath.Join(f.hostDir, name), name, 0o644)
+	sh(t, f.hostDir, "add", name)
+}
+
+// commitOnBranch makes a trusted commit and switches to branch (created if needed).
+func (f *fixture) commitOnBranch(t *testing.T, branch string) string {
+	t.Helper()
+	f.stageFile(t, "init-"+strings.ReplaceAll(branch, "/", "_"))
+	sh(t, f.hostDir, "commit", "-q", "-m", "init")
+	if branch != "main" {
+		sh(t, f.hostDir, "switch", "-q", "-c", branch)
+	}
+	return sh(t, f.hostDir, "rev-parse", "HEAD")
+}
+
+// approvalIDs waits for at least n approval notifications and returns their IDs.
+func (f *fixture) approvalIDs(t *testing.T, n int) []string {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		list := f.notif.byKind("approval")
+		if len(list) >= n {
+			var ids []string
+			for _, x := range list {
+				ids = append(ids, x.ID)
+			}
+			return ids
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("got %d approval notifications, want %d", len(list), n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func (f *fixture) approvalID(t *testing.T) string {
+	t.Helper()
+	return f.approvalIDs(t, 1)[0]
+}
+
+func (f *fixture) records(t *testing.T) []audit.Record {
+	t.Helper()
+	fh, err := os.Open(f.auditP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fh.Close()
+	var out []audit.Record
+	sc := bufio.NewScanner(fh)
+	sc.Buffer(nil, 1<<20)
+	for sc.Scan() {
+		var r audit.Record
+		if err := json.Unmarshal(sc.Bytes(), &r); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, r)
+	}
+	if err := sc.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// lastRecord returns the last audit record of tool.
+func (f *fixture) lastRecord(t *testing.T, tool string) audit.Record {
+	t.Helper()
+	recs := f.records(t)
+	for i := len(recs) - 1; i >= 0; i-- {
+		if recs[i].Tool == tool {
+			return recs[i]
+		}
+	}
+	t.Fatalf("no audit record for %s in %+v", tool, recs)
+	return audit.Record{}
+}
+
+// assertDeniedAudit checks the last record of tool is a denial whose error contains want.
+func (f *fixture) assertDeniedAudit(t *testing.T, tool, want string) audit.Record {
+	t.Helper()
+	r := f.lastRecord(t, tool)
+	if r.Phase != "decision" || r.Decision != "denied" || r.SessionID != f.sess.ID || !strings.Contains(r.Error, want) {
+		t.Fatalf("audit record = %+v, want denied with %q", r, want)
+	}
+	return r
+}
+
+// assertPathFree fails if s contains any host temp-dir or home prefix.
+func (f *fixture) assertPathFree(t *testing.T, s string) {
+	t.Helper()
+	forbidden := []string{os.TempDir(), f.root, f.hostDir, f.home}
+	if r, err := filepath.EvalSymlinks(os.TempDir()); err == nil {
+		forbidden = append(forbidden, r)
+	}
+	for _, p := range forbidden {
+		if p != "" && p != "/" && strings.Contains(s, p) {
+			t.Fatalf("host path %q leaked to the agent: %q", p, s)
+		}
+	}
+}
+
+func (f *fixture) assertErrPathFree(t *testing.T, err error) {
+	t.Helper()
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	f.assertPathFree(t, err.Error())
+}
+
+func (f *fixture) assertOutPathFree(t *testing.T, out gate.Output) {
+	t.Helper()
+	f.assertPathFree(t, out.Stdout)
+	f.assertPathFree(t, out.Stderr)
+}
