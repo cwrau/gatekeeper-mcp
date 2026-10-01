@@ -27,5 +27,6 @@ tasks:
     cmds:
       - task: vet
       - task: fmt
-      - task: test
+      # race runs the whole test suite with the race detector; a separate plain run would only repeat it.
+      - task: race
       - task: build
