@@ -330,7 +330,7 @@ func TestClientMessageTruncationIsRuneSafe(t *testing.T) {
 			t.Errorf("len %d valid=%v for %.10q", len(msg), utf8.ValidString(msg), s)
 		}
 	}
-	if got := serverMessage([]byte(`{"error":"a​b‮c"}`), 400); got != "abc" {
+	if got := serverMessage([]byte("{\"error\":\"a\u200bb\u202ec\"}"), 400); got != "abc" {
 		t.Fatalf("format characters kept: %q", got)
 	}
 }

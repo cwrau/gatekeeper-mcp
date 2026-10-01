@@ -777,7 +777,7 @@ func TestSlowNotifierDoesNotBlockAndGetsTimeoutContext(t *testing.T) {
 }
 
 func TestSummarizeSanitizesAttackerControlledValues(t *testing.T) {
-	hostile := "fix\nFORGED LINE\r\n\x1b[31mred\x1b]0;title\x07\x00nul sep‮RTL\ttab"
+	hostile := "fix\nFORGED LINE\r\n\x1b[31mred\x1b]0;title\x07\x00nul\u2028sep\u202eRTL\ttab"
 	d := Desc{
 		Tool: "git_push\nTOOL",
 		Facts: map[string]string{
@@ -788,7 +788,7 @@ func TestSummarizeSanitizesAttackerControlledValues(t *testing.T) {
 	}
 	s := Summarize(d)
 	for _, r := range s {
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) || r == ' ' || r == ' ' || r == '‮' {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) || r == '\u2028' || r == '\u2029' || r == '\u202e' {
 			t.Fatalf("control/format rune %U in summary %q", r, s)
 		}
 	}
