@@ -217,6 +217,11 @@ func shadowBase(pm []session.PathPair, others []string, hostRepo string) (string
 	if err != nil {
 		return "", err
 	}
+	return shadowBaseOf(root, pm, others)
+}
+
+// shadowBaseOf is shadowBase for the symlink-resolved mapped root root.
+func shadowBaseOf(root string, pm []session.PathPair, others []string) (string, error) {
 	base := filepath.Join(filepath.Dir(root), shadowDirName)
 	hosts := slices.Clone(others)
 	for _, p := range pm {
@@ -237,6 +242,33 @@ func shadowBase(pm []session.PathPair, others []string, hostRepo string) (string
 		}
 	}
 	return base, nil
+}
+
+// ShadowBases returns, sorted and deduplicated, every shadow base a tool call
+// of the given sessions can use: one per resolvable mapped root whose base is
+// not reachable from any mapped root of any of the sessions. It is meant for a
+// janitor calling gitexec.SweepShadows; bases that would be refused are left out.
+func ShadowBases(all []session.Session) []string {
+	var hosts []string
+	for _, s := range all {
+		for _, p := range s.PathMap {
+			hosts = append(hosts, p.Host)
+		}
+	}
+	var out []string
+	for _, s := range all {
+		for _, p := range s.PathMap {
+			root, err := filepath.EvalSymlinks(p.Host)
+			if err != nil || !filepath.IsAbs(root) {
+				continue
+			}
+			if base, err := shadowBaseOf(root, s.PathMap, hosts); err == nil && !slices.Contains(out, base) {
+				out = append(out, base)
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 func (d *Deps) prepare(ctx context.Context, sess session.Session, cfg *policy.Config, containerPath string) (*repoCtx, error) {

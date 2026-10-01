@@ -1498,3 +1498,46 @@ func TestGateUsesTheHandlersPolicySnapshot(t *testing.T) {
 		t.Fatalf("audit = %+v", r)
 	}
 }
+
+func TestShadowBasesForSweeping(t *testing.T) {
+	root := resolvedTemp(t)
+	for _, d := range []string{"work/a", "work/b", "other/c", "nest/inner", "real"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(filepath.Join(root, "real"), link); err != nil {
+		t.Fatal(err)
+	}
+	sessions := []session.Session{
+		{ID: "1", PathMap: []session.PathPair{{Container: "/w", Host: filepath.Join(root, "work/a")}}},
+		{ID: "2", PathMap: []session.PathPair{
+			{Container: "/w", Host: filepath.Join(root, "work/b")},
+			{Container: "/c", Host: filepath.Join(root, "other/c")},
+			{Container: "/gone", Host: filepath.Join(root, "missing")},
+		}},
+		// nest/inner's base (nest/.gatekeeper-shadow) lies inside session 4's root: never used, never swept.
+		{ID: "3", PathMap: []session.PathPair{{Container: "/w", Host: filepath.Join(root, "nest/inner")}}},
+		{ID: "4", PathMap: []session.PathPair{{Container: "/w", Host: filepath.Join(root, "nest")}}},
+		// A symlinked root resolves like the tools resolve it.
+		{ID: "5", PathMap: []session.PathPair{{Container: "/w", Host: link}}},
+	}
+	got := ShadowBases(sessions)
+	want := []string{
+		filepath.Join(root, shadowDirName),
+		filepath.Join(root, "other", shadowDirName),
+		filepath.Join(root, "work", shadowDirName),
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("ShadowBases = %q, want %q", got, want)
+	}
+	// Every returned base is exactly what a tool call in that root would use.
+	pm := sessions[0].PathMap
+	if b, err := shadowBase(pm, nil, pm[0].Host); err != nil || b != want[2] {
+		t.Fatalf("shadowBase = %q, %v", b, err)
+	}
+	if got := ShadowBases(nil); len(got) != 0 {
+		t.Fatalf("ShadowBases(nil) = %q", got)
+	}
+}
