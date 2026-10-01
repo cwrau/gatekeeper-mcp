@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -434,23 +435,23 @@ func TestGitDirsMultipleMappedRoots(t *testing.T) {
 
 func TestResolveSamePrefixSibling(t *testing.T) {
 	root, pm := setup(t)
-	// Create a sibling directory with a name that matches root as a string prefix
-	// e.g., root = .../proj, sibling = .../proj-evil
-	// A symlink in proj pointing to ../proj-evil should be rejected
-	parent := filepath.Dir(root)
-	projEvil := filepath.Join(parent, filepath.Base(root)+"-evil")
+	// Create a sibling directory inside root with a name that is a string prefix match
+	// e.g., mapped Host = root/proj, sibling = root/proj-evil (sibling of proj)
+	// A symlink in proj pointing to ../proj-evil should be rejected by within()
+	projEvil := filepath.Join(root, "proj-evil")
 	if err := os.Mkdir(projEvil, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	defer os.RemoveAll(projEvil)
 
-	// Create symlink inside proj pointing to proj-evil
+	// Create symlink inside proj pointing to the sibling
 	linkName := filepath.Join(root, "proj", "escape")
 	if err := os.Symlink(projEvil, linkName); err != nil {
 		t.Fatal(err)
 	}
 
-	// Resolve should reject this with ErrOutside (within() boundary check on host side)
+	// Resolve should reject this with ErrOutside (within() must enforce / boundary)
+	// If within() used plain strings.HasPrefix(p, root), this would wrongly accept:
+	// root=/tmp/xyz, projEvil=/tmp/xyz-evil matches HasPrefix
 	_, err := Resolve(pm, "/workspace/escape")
 	if err == nil || !errors.Is(err, ErrOutside) {
 		t.Errorf("same-prefix sibling escape: got err %v, want ErrOutside", err)
@@ -544,4 +545,89 @@ func TestGitDirsOversizeCommondir(t *testing.T) {
 	if err == nil {
 		t.Fatal("oversize commondir accepted")
 	}
+}
+
+func TestGitDirsGitfileWithRegularFileTarget(t *testing.T) {
+	// Gitfile (gitdir pointer) whose gitdir target is a regular file, not a directory
+	root, pm := setup(t)
+	wt := filepath.Join(root, "proj", "sub")
+
+	// Create a regular file to serve as gitdir target
+	fakeGitDir := filepath.Join(root, "proj", "fake.git")
+	if err := os.WriteFile(fakeGitDir, []byte("not a directory\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create .git file pointing to this regular file
+	if err := os.WriteFile(filepath.Join(wt, ".git"), []byte("gitdir: "+fakeGitDir+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, _, err := GitDirs(pm, wt)
+	if err == nil {
+		t.Fatal("gitfile with regular file target accepted")
+	}
+	// Should not be ErrOutside
+	if errors.Is(err, ErrOutside) {
+		t.Errorf("gitfile with regular target: got ErrOutside, want different error")
+	}
+	// Should identify the not-a-directory condition
+	if !strings.Contains(err.Error(), "not a directory") {
+		t.Errorf("gitfile with regular target: got %q, want message containing 'not a directory'", err)
+	}
+}
+
+func TestGitDirsCommondirRegularFile(t *testing.T) {
+	// Commondir pointing at a regular file, not a directory
+	root, pm := setup(t)
+	gd := filepath.Join(root, "proj", ".git")
+	if err := os.Mkdir(gd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a regular file to serve as commondir target
+	fakeCommon := filepath.Join(root, "proj", "fake.common")
+	if err := os.WriteFile(fakeCommon, []byte("not a directory\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create commondir file pointing to this regular file
+	if err := os.WriteFile(filepath.Join(gd, "commondir"), []byte(fakeCommon+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, _, err := GitDirs(pm, filepath.Join(root, "proj"))
+	if err == nil {
+		t.Fatal("commondir pointing to regular file accepted")
+	}
+	// Should not be ErrOutside
+	if errors.Is(err, ErrOutside) {
+		t.Errorf("commondir regular file: got ErrOutside, want different error")
+	}
+	// Should identify the not-a-directory condition
+	if !strings.Contains(err.Error(), "not a directory") {
+		t.Errorf("commondir regular file: got %q, want message containing 'not a directory'", err)
+	}
+}
+
+func TestGitDirsCommondirDanglingSymlink(t *testing.T) {
+	// Commondir file is a dangling symlink (not a regular file)
+	root, pm := setup(t)
+	gd := filepath.Join(root, "proj", ".git")
+	if err := os.Mkdir(gd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a dangling symlink as commondir
+	cdPath := filepath.Join(gd, "commondir")
+	if err := os.Symlink("/nonexistent/path", cdPath); err != nil {
+		t.Fatal(err)
+	}
+
+	_, _, err := GitDirs(pm, filepath.Join(root, "proj"))
+	if err == nil {
+		t.Fatal("dangling symlink commondir accepted")
+	}
+	// Should be an error, not "no commondir"
+	// Dangling symlinks are not regular files, so readFileLimit should reject them
 }
