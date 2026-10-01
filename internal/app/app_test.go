@@ -7,11 +7,13 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -341,12 +343,14 @@ func TestOnTamperRevokesCancelsAndAlerts(t *testing.T) {
 	if _, ok := a.sessions.Lookup(token); ok {
 		t.Fatal("session still valid after tampering")
 	}
-	if r := h.Wait(context.Background()); r.Outcome != approval.Canceled {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if r := h.Wait(ctx); r.Outcome != approval.Canceled {
 		t.Fatalf("pending approval = %+v, want canceled", r)
 	}
 	got := n.wait(t, 1)
 	want := "session lab revoked: git_commit: repository changed while in use (possible tampering)"
-	if len(got) != 1 || got[0].Kind != "alert" || got[0].Summary != want || got[0].URL != "" || got[0].ID != sess.ID {
+	if len(got) != 1 || got[0].Kind != "alert" || got[0].Summary != want || got[0].URL != "" || got[0].ID != "" {
 		t.Fatalf("alerts = %+v", got)
 	}
 }
@@ -456,5 +460,149 @@ func TestServerSettings(t *testing.T) {
 	if a.ReadHeaderTimeout != 10*time.Second || a.ReadTimeout != 15*time.Second || a.WriteTimeout != 30*time.Second ||
 		a.IdleTimeout != 60*time.Second || a.MaxHeaderBytes != 8<<10 || a.ErrorLog == nil || a.BaseContext == nil {
 		t.Fatalf("approval server = %+v", a)
+	}
+}
+
+// startApp runs RunWith with the test config and port-0 listeners until ready.
+func startApp(t *testing.T, dir string, mod func(*Options)) (Addrs, func() error) {
+	t.Helper()
+	cfg := filepath.Join(dir, "c.yaml")
+	ctx, cancel := context.WithCancel(context.Background())
+	ready := make(chan Addrs, 1)
+	done := make(chan error, 1)
+	o := Options{ConfigPath: cfg, Ready: func(a Addrs) { ready <- a }, Listen: &Addrs{MCP: "127.0.0.1:0", Approval: "127.0.0.1:0"}}
+	if mod != nil {
+		mod(&o)
+	}
+	go func() { done <- RunWith(ctx, o) }()
+	var once sync.Once
+	var stopErr error
+	stop := func() error {
+		once.Do(func() {
+			cancel()
+			select {
+			case stopErr = <-done:
+			case <-time.After(20 * time.Second):
+				stopErr = errors.New("Run did not return")
+			}
+		})
+		return stopErr
+	}
+	select {
+	case a := <-ready:
+		t.Cleanup(func() {
+			if err := stop(); err != nil {
+				t.Error(err)
+			}
+		})
+		return a, stop
+	case err := <-done:
+		cancel()
+		t.Fatalf("Run returned early: %v", err)
+	case <-time.After(10 * time.Second):
+		cancel()
+		t.Fatal("not ready")
+	}
+	return Addrs{}, nil
+}
+
+func TestSIGHUPReloadsWithoutTheSeam(t *testing.T) {
+	logs := captureLog(t)
+	dir := privateDir(t)
+	cfg := filepath.Join(dir, "c.yaml")
+	writeFile(t, cfg, configYAML(dir))
+	reloaded := make(chan error, 4)
+	_, stop := startApp(t, dir, func(o *Options) { o.Reloaded = func(err error) { reloaded <- err } })
+	writeFile(t, cfg, configYAML(dir)+"  - tool: git_push\n    tier: deny\n")
+	if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-reloaded:
+		if err != nil {
+			t.Fatalf("reload: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("SIGHUP did not reload")
+	}
+	if !strings.Contains(logs.String(), "config reloaded") {
+		t.Fatalf("no reload logged: %s", logs)
+	}
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStartupRefusesANonLoopbackApprovalBind(t *testing.T) {
+	dir := privateDir(t)
+	cfg := filepath.Join(dir, "c.yaml")
+	writeFile(t, cfg, configYAML(dir))
+	probe, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mcpAddr := probe.Addr().String()
+	if err := probe.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// On regression RunWith would serve: the timeout makes it return nil instead of hanging.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err = RunWith(ctx, Options{ConfigPath: cfg, Listen: &Addrs{MCP: mcpAddr, Approval: "0.0.0.0:0"}})
+	if err == nil || !strings.Contains(err.Error(), `listen approval: "0.0.0.0:0" is not a loopback address`) {
+		t.Fatalf("RunWith = %v", err)
+	}
+	ln, err := net.Listen("tcp", mcpAddr)
+	if err != nil {
+		t.Fatalf("mcp listener not released: %v", err)
+	}
+	if err := ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAdminServerSettings(t *testing.T) {
+	base := func(net.Listener) context.Context { return context.Background() }
+	s := adminServer(&admin.API{}, base)
+	if s.ErrorLog == nil || s.BaseContext == nil || s.ReadHeaderTimeout == 0 || s.WriteTimeout == 0 || s.Handler == nil {
+		t.Fatalf("admin server = %+v", s)
+	}
+	logs := captureLog(t)
+	s.ErrorLog.Printf("http: panic serving @: Authorization: Bearer x")
+	if out := logs.String(); !strings.Contains(out, "server=admin") || strings.Contains(out, "Bearer") {
+		t.Fatalf("admin error log = %q", out)
+	}
+}
+
+func TestForbiddenRootsCoverStateConfigAndCredentials(t *testing.T) {
+	t.Setenv("HOME", "/home/u")
+	t.Setenv("XDG_CONFIG_HOME", "/home/u/xdg")
+	got := forbiddenRoots("/run/gk/admin.sock", "/state/s/sessions.json", "/state/a/audit.jsonl", "/etc/gk/config.yaml")
+	want := []string{"/run/gk", "/state/s", "/state/a", "/etc/gk", "/home/u/.gitconfig", "/home/u/.ssh", "/home/u/xdg/git", "/home/u/xdg/gh", "/home/u/xdg/glab-cli"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("forbiddenRoots = %q, want %q", got, want)
+	}
+}
+
+func TestInflightWaitsAndRefusesAfterClose(t *testing.T) {
+	var tr inflight
+	entered, release := make(chan struct{}), make(chan struct{})
+	h := tr.wrap(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		close(entered)
+		<-release
+	}))
+	go h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil))
+	<-entered
+	if tr.closeAndWait(50 * time.Millisecond) {
+		t.Fatal("closeAndWait returned true while a handler runs")
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("after close: %d", rec.Code)
+	}
+	close(release)
+	if !tr.closeAndWait(5 * time.Second) {
+		t.Fatal("closeAndWait did not see the handler finish")
 	}
 }

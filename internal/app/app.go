@@ -38,6 +38,12 @@ import (
 
 const (
 	shutdownTimeout = 10 * time.Second
+	// cancelMargin is how long servers wait after the gate canceled running
+	// actions (at the end of the grace period) for their handlers to finish.
+	cancelMargin = 2 * time.Second
+	// inflightWait bounds the wait for handlers still running after the
+	// servers were stopped (for example an action that ignores cancellation).
+	inflightWait = 5 * time.Second
 	// sweepAge must exceed the longest git run (gate.DefaultRunTimeout).
 	sweepAge      = time.Hour
 	sweepInterval = time.Hour
@@ -70,6 +76,9 @@ type Options struct {
 	// config validation rejects port 0; tests bind port 0 through this).
 	// Empty fields keep the configured value.
 	Listen *Addrs
+	// ShutdownTimeout is the grace period running actions get at shutdown
+	// before they are canceled (zero: 10 s).
+	ShutdownTimeout time.Duration
 }
 
 // Run serves with the production defaults until ctx is canceled. SIGHUP
@@ -95,21 +104,33 @@ type app struct {
 
 func (a *app) policy() *policy.Config { return a.cfg.Load() }
 
-// RunWith serves until ctx is canceled and then shuts down: request contexts
-// are canceled (blocked approval waits end), the gate is closed (running
-// actions are canceled), servers get shutdownTimeout to finish, and finally
-// the audit log is closed and the admin socket removed. A clean shutdown
-// returns nil. A startup or serve error is returned after everything started
-// so far has been released.
+// RunWith serves until ctx is canceled and then shuts down: the listeners stop
+// accepting, request contexts are canceled (blocked approval waits end),
+// running actions get the shutdown grace period before the gate cancels them,
+// in-flight handlers and notifiers are awaited (bounded), and the audit log is
+// closed last. A clean shutdown returns nil. A startup or serve error is
+// returned after everything started so far has been released.
 func RunWith(ctx context.Context, o Options) (err error) {
+	// First, so a SIGHUP right after start (systemctl reload) is queued for
+	// the reload loop instead of terminating the process.
+	var hup chan os.Signal
+	if o.Reload == nil {
+		hup = make(chan os.Signal, 1)
+		signal.Notify(hup, syscall.SIGHUP)
+		defer signal.Stop(hup)
+	}
+	grace := cmp.Or(o.ShutdownTimeout, shutdownTimeout)
 	cfg, err := policy.Load(o.ConfigPath)
+	if err != nil {
+		return err
+	}
+	cfgPath, err := filepath.Abs(o.ConfigPath)
 	if err != nil {
 		return err
 	}
 	a := &app{o: o, alertSem: make(chan struct{}, maxAlerts)}
 	a.cfg.Store(cfg)
 	a.bgCtx, a.bgCancel = context.WithCancel(context.Background())
-	defer a.stopBackground()
 
 	if a.sessions, err = session.Open(cfg.SessionsPath); err != nil {
 		return err
@@ -118,19 +139,21 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	if err != nil {
 		return err
 	}
-	defer func() {
-		if cerr := al.Close(); cerr != nil {
-			err = errors.Join(err, fmt.Errorf("close audit log: %w", cerr))
-		}
-	}()
-
 	a.notifier = o.Notifier
 	if a.notifier == nil {
 		a.notifier = approval.ExecNotifier{Argv: slices.Clone(cfg.NotifyCommand)}
 	}
 	a.mgr = approval.NewManager(cfg.Approval.Timeout, cfg.Approval.BaseURL, a.notifier)
-	g := &gate.Gate{Policy: a.policy, Approval: a.mgr, Notifier: a.notifier, Audit: al}
-	defer g.Close()
+	g := &gate.Gate{Policy: a.policy, Approval: a.mgr, Notifier: a.notifier, Audit: al, Active: a.sessions.Active}
+	// Runs on every return; the audit log is closed after everything that can write to it.
+	defer func() {
+		g.Close()
+		err = errors.Join(err, a.mgr.Close())
+		a.stopBackground()
+		if cerr := al.Close(); cerr != nil {
+			err = errors.Join(err, fmt.Errorf("close audit log: %w", cerr))
+		}
+	}()
 
 	git := o.Git
 	if git == nil {
@@ -183,16 +206,13 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	reqCtx, cancelRequests := context.WithCancel(context.Background())
 	defer cancelRequests()
 	base := func(net.Listener) context.Context { return reqCtx }
-	mcpSrv := mcpServer(mcpserver.Handler(deps, a.sessions), base)
-	apprSrv := approvalServer(a.mgr.PageHandler(approval.NewRateLimiter(cfg.Approval.RateLimit, pageWindow), cfg.Approval.ClientIPHeader), base)
-	adminSrv := (&admin.API{
+	track := &inflight{}
+	mcpSrv := mcpServer(track.wrap(mcpserver.Handler(deps, a.sessions)), base)
+	apprSrv := approvalServer(track.wrap(a.mgr.PageHandler(approval.NewRateLimiter(cfg.Approval.RateLimit, pageWindow), cfg.Approval.ClientIPHeader)), base)
+	adminSrv := adminServer(&admin.API{
 		Sessions: a.sessions, Approvals: a.mgr,
-		ForbiddenRoots: []string{
-			filepath.Dir(listen.AdminSocket), filepath.Dir(cfg.SessionsPath), filepath.Dir(cfg.AuditPath),
-		},
-	}).Server()
-	adminSrv.ErrorLog = serverLog("admin")
-	adminSrv.BaseContext = base
+		ForbiddenRoots: forbiddenRoots(listen.AdminSocket, cfg.SessionsPath, cfg.AuditPath, cfgPath),
+	}, base)
 
 	servers := []*http.Server{mcpSrv, apprSrv, adminSrv}
 	errc := make(chan error, len(servers))
@@ -206,7 +226,7 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	var loops sync.WaitGroup
 	loops.Add(2)
 	go func() { defer loops.Done(); a.sweepLoop(loopCtx) }()
-	go func() { defer loops.Done(); a.reloadLoop(loopCtx) }()
+	go func() { defer loops.Done(); a.reloadLoop(loopCtx, hup) }()
 	if o.Ready != nil {
 		o.Ready(addrs)
 	}
@@ -220,11 +240,79 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	}
 	stopLoops()
 	cancelRequests()
-	g.Close()
-	shutdownErr := shutdown(servers)
+	// Running actions are detached from their requests: they get the grace
+	// period, then the gate cancels them and the servers wait cancelMargin more.
+	closeGate := time.AfterFunc(grace, g.Close)
+	shutdownErr := shutdown(servers, grace+cancelMargin)
+	if !track.closeAndWait(inflightWait) {
+		shutdownErr = errors.Join(shutdownErr, fmt.Errorf("handlers still running %s after shutdown", inflightWait))
+	}
+	closeGate.Stop()
 	loops.Wait()
 	slog.Info("gatekeeper stopped")
 	return errors.Join(serveErr, shutdownErr)
+}
+
+// inflight counts running MCP and approval handlers so shutdown can wait for
+// them (http.Server.Shutdown gives up at its deadline, the handlers do not).
+type inflight struct {
+	mu     sync.Mutex
+	closed bool
+	wg     sync.WaitGroup
+}
+
+func (t *inflight) wrap(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.mu.Lock()
+		if t.closed {
+			t.mu.Unlock()
+			http.Error(w, "shutting down", http.StatusServiceUnavailable)
+			return
+		}
+		t.wg.Add(1)
+		t.mu.Unlock()
+		defer t.wg.Done()
+		h.ServeHTTP(w, r)
+	})
+}
+
+// closeAndWait refuses new handlers and waits up to d for running ones.
+func (t *inflight) closeAndWait(d time.Duration) bool {
+	t.mu.Lock()
+	t.closed = true
+	t.mu.Unlock()
+	done := make(chan struct{})
+	go func() { t.wg.Wait(); close(done) }()
+	select {
+	case <-done:
+		return true
+	case <-time.After(d):
+		return false
+	}
+}
+
+// forbiddenRoots are the paths no session may map or contain: the
+// gatekeeper's own socket, state and config directories and the host user's
+// git, ssh and forge credentials. It is a guard rail, not a complete list:
+// the integrator must keep every other credential store out of the sandbox.
+func forbiddenRoots(socket, sessions, auditPath, configPath string) []string {
+	roots := []string{filepath.Dir(socket), filepath.Dir(sessions), filepath.Dir(auditPath), filepath.Dir(configPath)}
+	if home, err := os.UserHomeDir(); err == nil && filepath.IsAbs(home) {
+		roots = append(roots, filepath.Join(home, ".gitconfig"), filepath.Join(home, ".ssh"))
+	}
+	if dir, err := os.UserConfigDir(); err == nil && filepath.IsAbs(dir) {
+		for _, n := range []string{"git", "gh", "glab-cli"} {
+			roots = append(roots, filepath.Join(dir, n))
+		}
+	}
+	return roots
+}
+
+func adminServer(api *admin.API, base func(net.Listener) context.Context) *http.Server {
+	s := api.Server()
+	s.ErrorLog = serverLog("admin")
+	s.BaseContext = base
+	return s
 }
 
 // mcpServer has no write timeout and no read timeout: a tool call may block
@@ -255,8 +343,8 @@ func approvalServer(h http.Handler, base func(net.Listener) context.Context) *ht
 }
 
 // shutdown stops all servers concurrently, forcing those that do not finish in time.
-func shutdown(servers []*http.Server) error {
-	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+func shutdown(servers []*http.Server, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	errs := make([]error, len(servers))
 	var wg sync.WaitGroup
@@ -363,14 +451,10 @@ func (a *app) reload() error {
 	return nil
 }
 
-func (a *app) reloadLoop(ctx context.Context) {
+// reloadLoop reloads on a.o.Reload or, without it, on hup (SIGHUP).
+func (a *app) reloadLoop(ctx context.Context, hup <-chan os.Signal) {
 	trigger := a.o.Reload
-	var sig chan os.Signal
-	if trigger == nil {
-		sig = make(chan os.Signal, 1)
-		signal.Notify(sig, syscall.SIGHUP)
-		defer signal.Stop(sig)
-	}
+	sig := hup
 	for {
 		select {
 		case <-ctx.Done():
@@ -426,7 +510,8 @@ func (a *app) onTamper(sess session.Session, reason string) {
 			"canceled_approvals", canceled, "reason", reason)
 		summary = fmt.Sprintf("session %s revoked: %s", sess.Label, reason)
 	}
-	a.alert(approval.Notification{Kind: "alert", ID: sess.ID, Summary: summary})
+	// No approval id: this alert belongs to no approval.
+	a.alert(approval.Notification{Kind: "alert", Summary: summary})
 }
 
 // alert sends n in the background, at most maxAlerts at a time (more are

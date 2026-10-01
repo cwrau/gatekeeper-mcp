@@ -679,15 +679,22 @@ type fakeForge struct {
 	mu        sync.Mutex
 	review    forge.Review
 	merged    []string
-	block     bool
+	block     bool          // Merge waits for release or its ctx
+	release   chan struct{} // closing it lets a blocked Merge succeed
+	linger    time.Duration // a canceled blocked Merge returns only after this
 	started   chan struct{}
 	mergeErrs []error
+	// hold, if set, makes the next Approvals call signal held and wait for it to be closed.
+	hold chan struct{}
+	held chan struct{}
 }
 
 func newFakeForge() *fakeForge {
 	return &fakeForge{
 		review:  forge.Review{Author: "alice", Self: "me", HeadSHA: headA},
 		started: make(chan struct{}, 8),
+		release: make(chan struct{}),
+		held:    make(chan struct{}, 1),
 	}
 }
 
@@ -704,6 +711,14 @@ func (f *fakeForge) Create(context.Context, remote.Info, string, string, string,
 func (f *fakeForge) Comment(context.Context, remote.Info, int, string) error { return nil }
 
 func (f *fakeForge) Approvals(_ context.Context, repo remote.Info, _ int) (forge.Review, error) {
+	f.mu.Lock()
+	hold := f.hold
+	f.hold = nil
+	f.mu.Unlock()
+	if hold != nil {
+		f.held <- struct{}{}
+		<-hold
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if repo.Host != "github.com" || repo.Path != "cwrau/proj" {
@@ -722,10 +737,16 @@ func (f *fakeForge) Merge(ctx context.Context, _ remote.Info, _ int, sha, method
 	f.mu.Unlock()
 	if block {
 		f.started <- struct{}{}
-		<-ctx.Done()
+		select {
+		case <-f.release:
+			return "merged", nil
+		case <-ctx.Done():
+		}
 		f.mu.Lock()
 		f.mergeErrs = append(f.mergeErrs, ctx.Err())
+		linger := f.linger
 		f.mu.Unlock()
+		time.Sleep(linger)
 		return "", ctx.Err()
 	}
 	return "merged", nil

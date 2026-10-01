@@ -116,18 +116,15 @@ func TestTamperRevokesTheSession(t *testing.T) {
 	if r.Phase != "alert" || r.Decision != "tamper-detected" || r.SessionID != reg.ID {
 		t.Fatalf("audit = %+v", r)
 	}
-	alerts := w.notif.wait(t, "alert", 2)
-	var revoked, tamper bool
-	for _, a := range alerts {
-		revoked = revoked || strings.HasPrefix(a.Summary, "session agent-1 revoked: git_commit: ")
-		tamper = tamper || strings.HasPrefix(a.Summary, `possible tampering in session "agent-1"`)
-		if a.URL != "" {
-			t.Fatalf("alert with URL: %+v", a)
-		}
-		w.assertPathFree(t, a.Summary)
+	// One alert: the app's (OnTamper alerts, the gate's own alert is suppressed).
+	a := w.notif.wait(t, "alert", 1)[0]
+	if !strings.HasPrefix(a.Summary, "session agent-1 revoked: git_commit: ") || !strings.Contains(a.Summary, "possible tampering") || a.URL != "" || a.ID != "" {
+		t.Fatalf("alert = %+v", a)
 	}
-	if !revoked || !tamper || len(alerts) != 2 {
-		t.Fatalf("alerts = %+v", alerts)
+	w.assertPathFree(t, a.Summary)
+	time.Sleep(50 * time.Millisecond)
+	if n := w.notif.byKind("alert"); len(n) != 1 {
+		t.Fatalf("alerts = %+v, want exactly one", n)
 	}
 	if l, err := s.admin.Sessions(); err != nil || len(l) != 0 {
 		t.Fatalf("sessions after tampering = %+v, %v", l, err)
@@ -242,9 +239,9 @@ func TestShutdownWhileATier2CallWaits(t *testing.T) {
 	settledGoroutines(t, base+2)
 }
 
-func TestShutdownCancelsARunningAction(t *testing.T) {
-	w := newWorld(t)
-	s := w.start(t)
+// startBlockedMerge approves a pr_merge whose forge Merge then blocks.
+func startBlockedMerge(t *testing.T, w *world, s *server) <-chan callResult {
+	t.Helper()
 	cs := connect(t, s, w.register(t, s, "agent-1").Token)
 	w.gh.set(func(r *forge.Review) { r.Approvers = []string{"bob"} })
 	w.gh.mu.Lock()
@@ -259,12 +256,41 @@ func TestShutdownCancelsARunningAction(t *testing.T) {
 	case <-time.After(waitFor):
 		t.Fatal("merge never started")
 	}
+	return ch
+}
+
+func TestShutdownLetsARunningActionFinishWithinTheGrace(t *testing.T) {
+	w := newWorld(t)
+	s := w.start(t)
+	ch := startBlockedMerge(t, w, s)
+	stopped := make(chan error, 1)
+	go func() { stopped <- s.stop() }()
+	time.Sleep(200 * time.Millisecond) // shutdown is under way
+	close(w.gh.release)
+	select {
+	case err := <-stopped:
+		if err != nil {
+			t.Fatalf("shutdown: %v", err)
+		}
+	case <-time.After(waitFor):
+		t.Fatal("shutdown did not finish")
+	}
+	await(t, ch)
+	if r := w.lastRecord(t, "pr_merge"); r.Phase != "result" || r.Decision != "executed" {
+		t.Fatalf("audit = %+v, want the result record of the finished merge", r)
+	}
+}
+
+func TestShutdownCancelsAnActionExceedingTheGrace(t *testing.T) {
+	w := newWorld(t)
+	s := w.start(t, func(o *app.Options) { o.ShutdownTimeout = time.Second })
+	ch := startBlockedMerge(t, w, s)
 	start := time.Now()
 	if err := s.stop(); err != nil {
 		t.Fatalf("shutdown: %v", err)
 	}
-	if d := time.Since(start); d > 5*time.Second {
-		t.Fatalf("shutdown waited %v for the running action", d)
+	if d := time.Since(start); d > 4*time.Second {
+		t.Fatalf("shutdown took %v with a 1 s grace", d)
 	}
 	await(t, ch)
 	w.gh.mu.Lock()
@@ -273,7 +299,63 @@ func TestShutdownCancelsARunningAction(t *testing.T) {
 	if len(errs) != 1 || !errors.Is(errs[0], context.Canceled) {
 		t.Fatalf("merge context errors = %v, want canceled", errs)
 	}
+	// The canceled action still got its result record before the log closed.
 	if r := w.lastRecord(t, "pr_merge"); r.Phase != "result" || r.Decision != "failed" {
+		t.Fatalf("audit = %+v", r)
+	}
+}
+
+// An action that returns only after the servers' shutdown deadline still gets
+// its result record: the audit log is closed after in-flight handlers ended.
+func TestShutdownAwaitsHandlersBeyondTheServerDeadline(t *testing.T) {
+	w := newWorld(t)
+	s := w.start(t, func(o *app.Options) { o.ShutdownTimeout = 500 * time.Millisecond })
+	w.gh.mu.Lock()
+	w.gh.linger = 3 * time.Second // past grace (0.5 s) + cancel margin (2 s)
+	w.gh.mu.Unlock()
+	ch := startBlockedMerge(t, w, s)
+	err := s.stop()
+	if err == nil || !strings.Contains(err.Error(), "context deadline exceeded") {
+		t.Fatalf("shutdown = %v, want the forced server shutdown reported", err)
+	}
+	await(t, ch)
+	if r := w.lastRecord(t, "pr_merge"); r.Phase != "result" || r.Decision != "failed" {
+		t.Fatalf("audit = %+v, want the late result record", r)
+	}
+}
+
+// A request authenticated before the revoke reaches the gate only after it.
+func TestRevokeBetweenAuthAndReserve(t *testing.T) {
+	w := newWorld(t)
+	s := w.start(t)
+	reg := w.register(t, s, "agent-1")
+	cs := connect(t, s, reg.Token)
+	w.gh.set(func(r *forge.Review) { r.Approvers = []string{"bob"} })
+	hold := make(chan struct{})
+	w.gh.mu.Lock()
+	w.gh.hold = hold
+	w.gh.mu.Unlock()
+	ch := callAsync(cs, "pr_merge", mergeArgs(4))
+	select {
+	case <-w.gh.held:
+	case <-time.After(waitFor):
+		t.Fatal("pr_merge never reached the forge")
+	}
+	if err := s.admin.Revoke(reg.ID); err != nil {
+		t.Fatal(err)
+	}
+	close(hold)
+	w.mustFail(t, await(t, ch).res, "session is no longer active")
+	if l, err := s.admin.Pending(); err != nil || len(l) != 0 {
+		t.Fatalf("pending after revoke = %+v, %v", l, err)
+	}
+	if n := w.notif.byKind("approval"); len(n) != 0 {
+		t.Fatalf("revoked session's approval was announced: %+v", n)
+	}
+	if got := w.gh.mergedList(); len(got) != 0 {
+		t.Fatalf("merged = %q", got)
+	}
+	if r := w.lastRecord(t, "pr_merge"); r.Decision != "denied" || r.Error != "session is no longer active" {
 		t.Fatalf("audit = %+v", r)
 	}
 }
@@ -399,7 +481,12 @@ func TestAdminRefusesGatekeeperStateAsAHostPath(t *testing.T) {
 	s := w.start(t)
 	// The first registration creates the sessions dir.
 	w.register(t, s, "ok")
-	for _, d := range []string{filepath.Dir(w.socket), filepath.Dir(w.sessionsPath), filepath.Dir(w.auditPath), filepath.Join(w.root, "state"), w.root} {
+	sshDir := filepath.Join(w.home, ".ssh")
+	mustMkdir(t, sshDir, 0o700)
+	for _, d := range []string{
+		filepath.Dir(w.socket), filepath.Dir(w.sessionsPath), filepath.Dir(w.auditPath), filepath.Join(w.root, "state"),
+		filepath.Dir(w.cfgPath), w.home, sshDir, w.root,
+	} {
 		_, err := s.admin.Register(admin.RegisterRequest{Label: "x", PathMap: []session.PathPair{{Container: "/w", Host: d}}})
 		var ae *admin.Error
 		if !errors.As(err, &ae) || ae.Status != http.StatusBadRequest || !strings.Contains(ae.Message, "must not be the filesystem root or contain gatekeeper state") {

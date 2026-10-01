@@ -65,8 +65,9 @@ type PendingView struct {
 type API struct {
 	Sessions  *session.Store
 	Approvals *approval.Manager
-	// ForbiddenRoots are directories (the socket directory, the session store directory, ...) that
-	// no registered host path may equal or contain.
+	// ForbiddenRoots are paths (the socket directory, the session store directory, ...) that
+	// no registered host path may equal or contain. It is a guard rail, not a complete list of
+	// what must stay out of a sandbox.
 	ForbiddenRoots []string
 }
 
