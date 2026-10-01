@@ -1,0 +1,61 @@
+# Copy to ~/.config/gatekeeper/config.yaml and adjust.
+listen:
+  mcp: 172.17.0.1:8787
+  approval: 127.0.0.1:8788
+  admin_socket: /run/user/1000/gatekeeper/admin.sock
+approval:
+  timeout: 10m
+  base_url: https://gate.example.com
+  client_ip_header: CF-Connecting-IP
+  rate_limit: 30
+audit_path: /home/me/.local/state/gatekeeper/audit.jsonl
+sessions_path: /home/me/.local/state/gatekeeper/sessions.json
+notify_command:
+  - agent-notification
+remotes:
+  - host: github.com
+    path: cwrau/*
+    role: fork
+    forge: github
+  - host: github.com
+    path: example-upstream-org/*
+    role: upstream
+    forge: github
+  # A non-default port is part of the host: gitlab.example.com:2222
+  - host: gitlab.example.com
+    path: '*/*'
+    role: upstream
+    forge: gitlab
+rules:
+  - tool: git_commit
+    tier: 0
+  - tool: git_fetch
+    tier: 0
+  - tool: git_push
+    match:
+      force: true
+    tier: 2
+  - tool: git_push
+    match:
+      protected: true
+    tier: 2
+  - tool: git_push
+    match:
+      role: upstream
+      fork_exists: true
+    tier: 2
+  - tool: git_push
+    match:
+      role: fork
+    tier: 1
+  - tool: git_push
+    match:
+      role: upstream
+      fork_exists: false
+    tier: 1
+  - tool: pr_create
+    tier: 1
+  - tool: pr_comment
+    tier: 1
+  - tool: pr_merge
+    tier: 2
