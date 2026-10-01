@@ -310,7 +310,10 @@ func TestRejectReasonIsBoundedForAgentAndAudit(t *testing.T) {
 // The reason given to OnTamper is bounded like the audit copy and identical to it.
 func TestOnTamperReasonIsBounded(t *testing.T) {
 	f := newFixture(t)
-	c := f.deps.begin(f.sess, "git_fetch")
+	c, err := f.deps.begin(f.sess, "git_fetch")
+	if err != nil {
+		t.Fatal(err)
+	}
 	huge := fmt.Errorf("%w: %s", gitexec.ErrTampered, strings.Repeat("é", 5000))
 	agent := errors.New("agent error")
 	if err := c.checkTamper(map[string]string{"k": "v"}, huge, agent); err != agent {

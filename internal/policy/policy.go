@@ -38,6 +38,22 @@ func (t Tier) String() string {
 	return strconv.Itoa(int(t))
 }
 
+// Int is a config integer that must be written as a plain YAML integer: yaml.v3
+// would otherwise truncate 1.5 to 1.
+type Int int
+
+func (i *Int) UnmarshalYAML(n *yaml.Node) error {
+	if n.Kind != yaml.ScalarNode || n.ShortTag() != "!!int" {
+		return fmt.Errorf("line %d: must be an integer, got %q", n.Line, n.Value)
+	}
+	var v int
+	if err := n.Decode(&v); err != nil {
+		return err
+	}
+	*i = Int(v)
+	return nil
+}
+
 // UnmarshalYAML accepts only the plain scalars deny, 0, 1 and 2. Quoted or
 // otherwise typed scalars are rejected so a mistyped tier can never be read
 // as something more permissive than intended.
@@ -136,8 +152,12 @@ type Config struct {
 		Timeout        time.Duration `yaml:"timeout"`
 		BaseURL        string        `yaml:"base_url"`
 		ClientIPHeader string        `yaml:"client_ip_header"`
-		RateLimit      int           `yaml:"rate_limit"`
+		RateLimit      Int           `yaml:"rate_limit"`
 	} `yaml:"approval"`
+	Limits struct {
+		ToolCallsPerMinute     Int `yaml:"tool_calls_per_minute"`
+		Tier2RequestsPerMinute Int `yaml:"tier2_requests_per_minute"`
+	} `yaml:"limits"`
 	RepoConfigAllow []string           `yaml:"repo_config_allow"`
 	Remotes         []Remote           `yaml:"remotes"`
 	Rules           []Rule             `yaml:"rules"`
@@ -152,6 +172,11 @@ var knownTools = map[string]bool{
 const (
 	defaultTimeout   = 10 * time.Minute
 	defaultRateLimit = 30
+	// Per-session limits (see gate.Gate); 0 in the file means the default.
+	defaultToolCallsPerMinute = 120
+	defaultTier2PerMinute     = 6
+	maxToolCallsPerMinute     = 6000
+	maxTier2PerMinute         = 600
 	// Sub-second timeouts are almost certainly a unit mistake.
 	minTimeout = time.Second
 )
@@ -181,6 +206,12 @@ func Load(file string) (*Config, error) {
 	}
 	if c.Approval.RateLimit == 0 {
 		c.Approval.RateLimit = defaultRateLimit
+	}
+	if c.Limits.ToolCallsPerMinute == 0 {
+		c.Limits.ToolCallsPerMinute = defaultToolCallsPerMinute
+	}
+	if c.Limits.Tier2RequestsPerMinute == 0 {
+		c.Limits.Tier2RequestsPerMinute = defaultTier2PerMinute
 	}
 	if err := c.validate(); err != nil {
 		return nil, fmt.Errorf("%s: %w", file, err)
@@ -286,6 +317,18 @@ func (c *Config) validate() error {
 	}
 	if c.Approval.RateLimit < 0 {
 		return fmt.Errorf("approval.rate_limit must not be negative, got %d", c.Approval.RateLimit)
+	}
+	for _, l := range []struct {
+		name string
+		v    Int
+		max  int
+	}{
+		{"limits.tool_calls_per_minute", c.Limits.ToolCallsPerMinute, maxToolCallsPerMinute},
+		{"limits.tier2_requests_per_minute", c.Limits.Tier2RequestsPerMinute, maxTier2PerMinute},
+	} {
+		if l.v < 1 || int(l.v) > l.max {
+			return fmt.Errorf("%s must be between 1 and %d (0 or unset: default), got %d", l.name, l.max, l.v)
+		}
 	}
 	u, err := url.Parse(c.Approval.BaseURL)
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {

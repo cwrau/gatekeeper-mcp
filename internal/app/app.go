@@ -144,7 +144,10 @@ func RunWith(ctx context.Context, o Options) (err error) {
 		a.notifier = approval.ExecNotifier{Argv: slices.Clone(cfg.NotifyCommand)}
 	}
 	a.mgr = approval.NewManager(cfg.Approval.Timeout, cfg.Approval.BaseURL, a.notifier)
-	g := &gate.Gate{Policy: a.policy, Approval: a.mgr, Notifier: a.notifier, Audit: al, Active: a.sessions.Active}
+	g := &gate.Gate{
+		Policy: a.policy, Approval: a.mgr, Notifier: a.notifier, Audit: al, Active: a.sessions.Active,
+		ToolCallsPerMinute: int(cfg.Limits.ToolCallsPerMinute), Tier2PerMinute: int(cfg.Limits.Tier2RequestsPerMinute),
+	}
 	// Runs on every return; the audit log is closed after everything that can write to it.
 	defer func() {
 		g.Close()
@@ -208,7 +211,7 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	base := func(net.Listener) context.Context { return reqCtx }
 	track := &inflight{}
 	mcpSrv := mcpServer(track.wrap(mcpserver.Handler(deps, a.sessions)), base)
-	apprSrv := approvalServer(track.wrap(a.mgr.PageHandler(approval.NewRateLimiter(cfg.Approval.RateLimit, pageWindow), cfg.Approval.ClientIPHeader)), base)
+	apprSrv := approvalServer(track.wrap(a.mgr.PageHandler(approval.NewRateLimiter(int(cfg.Approval.RateLimit), pageWindow), cfg.Approval.ClientIPHeader)), base)
 	adminSrv := adminServer(&admin.API{
 		Sessions: a.sessions, Approvals: a.mgr,
 		ForbiddenRoots: forbiddenRoots(listen.AdminSocket, cfg.SessionsPath, cfg.AuditPath, cfgPath),
@@ -425,6 +428,8 @@ func restartOnly(prev, next *policy.Config) []string {
 		{"approval.base_url", prev.Approval.BaseURL != next.Approval.BaseURL},
 		{"approval.client_ip_header", prev.Approval.ClientIPHeader != next.Approval.ClientIPHeader},
 		{"approval.rate_limit", prev.Approval.RateLimit != next.Approval.RateLimit},
+		{"limits.tool_calls_per_minute", prev.Limits.ToolCallsPerMinute != next.Limits.ToolCallsPerMinute},
+		{"limits.tier2_requests_per_minute", prev.Limits.Tier2RequestsPerMinute != next.Limits.Tier2RequestsPerMinute},
 	} {
 		if f.changed {
 			out = append(out, f.name)

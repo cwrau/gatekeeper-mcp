@@ -2,6 +2,7 @@ package policy
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -141,6 +142,7 @@ func TestApprovalTimeoutAndRateLimit(t *testing.T) {
 	loadErr(t, mk("  timeout: 600\n"), "Duration")
 	loadErr(t, mk("  timeout: 500ms\n"), "approval.timeout")
 	loadErr(t, mk("  rate_limit: -1\n"), "approval.rate_limit")
+	loadErr(t, mk("  rate_limit: 2.5\n"), "must be an integer")
 }
 
 func TestEvaluate(t *testing.T) {
@@ -561,6 +563,9 @@ func TestExampleConfigLoads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if c.Limits.ToolCallsPerMinute != 120 || c.Limits.Tier2RequestsPerMinute != 6 {
+		t.Fatalf("example limits = %+v", c.Limits)
+	}
 	if got := c.Evaluate(Action{Tool: "git_push", Role: "fork"}).Tier; got != Tier1 {
 		t.Fatalf("example fork push: got %v, want 1", got)
 	}
@@ -628,5 +633,34 @@ func TestStatePathsMustBeAbsoluteAndClean(t *testing.T) {
 	for _, key := range []string{"audit_path", "sessions_path", "admin_socket"} {
 		y := regexp.MustCompile(`(?m)^(\s*`+key+`): \S+$`).ReplaceAllString(sample, "$1: /")
 		loadErr(t, y, key+" must be an absolute, clean path")
+	}
+}
+
+func TestLimits(t *testing.T) {
+	mk := func(limits string) string { return header + goodRemotes + limits }
+	c := load(t, mk(""))
+	if c.Limits.ToolCallsPerMinute != 120 || c.Limits.Tier2RequestsPerMinute != 6 {
+		t.Fatalf("defaults wrong: %+v", c.Limits)
+	}
+	c = load(t, mk("limits:\n  tool_calls_per_minute: 0\n  tier2_requests_per_minute: 0\n"))
+	if c.Limits.ToolCallsPerMinute != 120 || c.Limits.Tier2RequestsPerMinute != 6 {
+		t.Fatalf("zero must default: %+v", c.Limits)
+	}
+	for _, tc := range []struct{ calls, tier2 Int }{{1, 1}, {6000, 600}, {300, 10}} {
+		c = load(t, mk(fmt.Sprintf("limits:\n  tool_calls_per_minute: %d\n  tier2_requests_per_minute: %d\n", tc.calls, tc.tier2)))
+		if c.Limits.ToolCallsPerMinute != tc.calls || c.Limits.Tier2RequestsPerMinute != tc.tier2 {
+			t.Fatalf("explicit values lost: %+v", c.Limits)
+		}
+	}
+	for _, tc := range []struct{ y, want string }{
+		{"  tool_calls_per_minute: -1\n", "limits.tool_calls_per_minute must be between 1 and 6000"},
+		{"  tool_calls_per_minute: 6001\n", "limits.tool_calls_per_minute must be between 1 and 6000"},
+		{"  tier2_requests_per_minute: -1\n", "limits.tier2_requests_per_minute must be between 1 and 600"},
+		{"  tier2_requests_per_minute: 601\n", "limits.tier2_requests_per_minute must be between 1 and 600"},
+		{"  tier2_requests_per_minute: 1.5\n", "must be an integer"},
+		{"  tool_calls_per_minute: \"5\"\n", "must be an integer"},
+		{"  tool_call_burst: 5\n", "field tool_call_burst not found"},
+	} {
+		loadErr(t, mk("limits:\n"+tc.y), tc.want)
 	}
 }

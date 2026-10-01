@@ -86,6 +86,14 @@ type Request struct {
 // A request of an inactive session is refused before anything is reserved, and
 // a tier 2 action is refused after its approval when its session was revoked
 // meanwhile. Nil means every session is active (tests).
+//
+// Per session, every tool call is charged against a tool call limit (Admit)
+// and every tier 2 request against a tier 2 limit before anything is reserved;
+// the per-session pending cap also counts the session's approvals denied,
+// timed out or canceled within the last minute, so a cancel-and-retry loop
+// cannot flood the human. Zero limits mean the defaults (the burst then is
+// min(default burst, per-minute rate)); negative ones refuse every request.
+// Now, if set, is the limiters' clock (tests).
 type Gate struct {
 	Policy               func() *policy.Config
 	Approval             *approval.Manager
@@ -95,8 +103,15 @@ type Gate struct {
 	MaxPendingGlobal     int
 	RunTimeout           time.Duration
 	Active               func(sessionID string) bool
+	ToolCallsPerMinute   int
+	ToolCallBurst        int
+	Tier2PerMinute       int
+	Tier2Burst           int
+	Now                  func() time.Time
 
-	mu sync.Mutex // held across the pending-cap check and approval.Reserve
+	mu        sync.Mutex // held across the limit and pending-cap checks and approval.Reserve
+	sessions  map[string]*sessionLimits
+	lastSweep time.Time
 
 	initOnce sync.Once
 	ctx      context.Context
@@ -201,8 +216,10 @@ func (g *Gate) tamper(sess session.Session, tool string, facts map[string]string
 	return werr
 }
 
-// PendingRoom reports, without reserving anything, whether a tier 2 request of
-// sess would currently be refused by a pending cap. Do re-checks under its lock.
+// PendingRoom reports, without reserving or charging anything, whether a tier
+// 2 request of sess would currently be refused by the tier 2 rate limit
+// (ErrRateLimited) or a pending cap. Do re-checks under its lock and charges
+// the tier 2 limit there, once per request.
 func (g *Gate) PendingRoom(sess session.Session) error {
 	if g.Approval == nil {
 		return errors.New("no approval manager configured")
@@ -211,11 +228,24 @@ func (g *Gate) PendingRoom(sess session.Session) error {
 	if err != nil {
 		return err
 	}
-	return capErr(g.Approval.PendingViews(), sess.ID, perSession, global)
+	l, err := g.limits()
+	if err != nil {
+		return err
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := g.now()
+	s := g.sessionLocked(sess.ID, now, l)
+	if !s.tier2.has(now, l.tier2) {
+		return ErrRateLimited
+	}
+	return capErr(g.Approval.PendingViews(), sess.ID, s.recentClosed(now), perSession, global)
 }
 
-func capErr(views []approval.View, sessionID string, perSession, global int) error {
-	mine := 0
+// capErr counts the session's pending approvals plus recentlyClosed (its
+// approvals denied, timed out or canceled within closedWindow) against perSession.
+func capErr(views []approval.View, sessionID string, recentlyClosed, perSession, global int) error {
+	mine := recentlyClosed
 	for _, v := range views {
 		if v.SessionID == sessionID {
 			mine++
@@ -265,9 +295,10 @@ func (g *Gate) caps() (perSession, global int, err error) {
 func (g *Gate) active(sessionID string) bool { return g.Active == nil || g.Active(sessionID) }
 
 // reserveApproval registers (without notifying) the approval unless the
-// session is inactive or a pending cap is hit. The checks and Reserve happen
+// session is inactive, out of tier 2 requests (ErrRateLimited) or a pending cap
+// is hit; only then is the tier 2 limit charged. The checks and Reserve happen
 // under one lock, so concurrent requests cannot both see room for one more.
-func (g *Gate) reserveApproval(r Request) (*approval.Handle, error) {
+func (g *Gate) reserveApproval(r Request, l limits) (*approval.Handle, error) {
 	if g.Approval == nil {
 		return nil, errors.New("no approval manager configured")
 	}
@@ -280,9 +311,15 @@ func (g *Gate) reserveApproval(r Request) (*approval.Handle, error) {
 	if !g.active(r.Session.ID) {
 		return nil, ErrInactive
 	}
-	if err := capErr(g.Approval.PendingViews(), r.Session.ID, perSession, global); err != nil {
+	now := g.now()
+	s := g.sessionLocked(r.Session.ID, now, l)
+	if !s.tier2.has(now, l.tier2) {
+		return nil, ErrRateLimited
+	}
+	if err := capErr(g.Approval.PendingViews(), r.Session.ID, s.recentClosed(now), perSession, global); err != nil {
 		return nil, err
 	}
+	s.tier2.take(now, l.tier2)
 	return g.Approval.Reserve(r.Session.ID, int(policy.Tier2), r.Desc), nil
 }
 
@@ -305,9 +342,15 @@ func (g *Gate) Do(ctx context.Context, r Request) (Output, error) {
 	}
 
 	var h *approval.Handle
+	var l limits
 	rec.Decision = "allowed"
 	if dec.Tier == policy.Tier2 {
-		h, err = g.reserveApproval(r)
+		if l, err = g.limits(); err == nil {
+			h, err = g.reserveApproval(r, l)
+		}
+		if errors.Is(err, ErrRateLimited) {
+			return Output{}, g.refuseRate(r.Session, r.Tool, r.Desc.Facts, tier, limitTier2)
+		}
 		if err != nil {
 			rec.Decision, rec.Error = "denied", err.Error()
 			return Output{}, errors.Join(err, g.write(rec))
@@ -323,7 +366,7 @@ func (g *Gate) Do(ctx context.Context, r Request) (Output, error) {
 
 	if h != nil {
 		h.Announce()
-		if err := g.awaitApproval(ctx, r, id, tier, h); err != nil {
+		if err := g.awaitApproval(ctx, r, id, tier, h, l); err != nil {
 			return Output{}, err
 		}
 	}
@@ -332,8 +375,11 @@ func (g *Gate) Do(ctx context.Context, r Request) (Output, error) {
 
 // awaitApproval returns nil only if a human approved exactly r.Desc and, when
 // Verify is set, the freshly computed description still hashes the same.
-func (g *Gate) awaitApproval(ctx context.Context, r Request, id, tier string, h *approval.Handle) error {
+func (g *Gate) awaitApproval(ctx context.Context, r Request, id, tier string, h *approval.Handle, l limits) error {
 	res := h.Wait(ctx)
+	if res.Outcome != approval.Approved {
+		g.noteClosed(r.Session.ID, l)
+	}
 	done := record(r, id, tier, "decision")
 	done.ApprovalID, done.Channel = h.ID, res.Channel
 	var refuse error

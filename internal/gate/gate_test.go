@@ -383,14 +383,14 @@ func TestApprovedHashMustMatchRequestDesc(t *testing.T) {
 	if err := e.mgr.DecideID(h.ID, true, "admin-cli"); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.g.awaitApproval(context.Background(), r, "id", "2", h); !errors.Is(err, ErrStateChanged) {
+	if err := e.g.awaitApproval(context.Background(), r, "id", "2", h, limits{}); !errors.Is(err, ErrStateChanged) {
 		t.Fatalf("err = %v", err)
 	}
 	h2 := e.mgr.Create("s1", 2, r.Desc)
 	if err := e.mgr.DecideID(h2.ID, true, "admin-cli"); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.g.awaitApproval(context.Background(), r, "id2", "2", h2); err != nil {
+	if err := e.g.awaitApproval(context.Background(), r, "id2", "2", h2, limits{}); err != nil {
 		t.Fatalf("matching desc refused: %v", err)
 	}
 }
@@ -543,6 +543,7 @@ func TestPendingCaps(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newEnv(t, policy.Tier2, 5*time.Second)
 			e.g.MaxPendingPerSession, e.g.MaxPendingGlobal = tc.perSess, tc.global
+			e.g.Tier2Burst = tc.requests // only the caps are under test here
 			perSess := tc.perSess
 			if perSess == 0 {
 				perSess = DefaultMaxPendingPerSession

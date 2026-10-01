@@ -252,6 +252,8 @@ func TestRestartOnlyNamesEverySettingThatNeedsARestart(t *testing.T) {
 		{"approval.client_ip_header", "base_url: https://g", "base_url: https://g\n  client_ip_header: X-Real-IP"},
 		{"approval.rate_limit", "base_url: https://g", "base_url: https://g\n  rate_limit: 5"},
 		{"notify_command", "remotes:", "notify_command:\n  - notify-send\nremotes:"},
+		{"limits.tool_calls_per_minute", "remotes:", "limits:\n  tool_calls_per_minute: 10\nremotes:"},
+		{"limits.tier2_requests_per_minute", "remotes:", "limits:\n  tier2_requests_per_minute: 1\nremotes:"},
 	} {
 		y := strings.Replace(base, tc.from, tc.to, 1)
 		if y == base {

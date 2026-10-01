@@ -1046,11 +1046,20 @@ func TestCheckFacts(t *testing.T) {
 	}
 }
 
+func mustBegin(t *testing.T, f *fixture, tool string) *call {
+	t.Helper()
+	c, err := f.deps.begin(f.sess, tool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
 // do refuses oversized descriptions before the gate sees them.
 func TestDoRejectsOversizedFacts(t *testing.T) {
 	f := newFixture(t)
 	ran := false
-	_, err := f.deps.begin(f.sess, "git_commit").do(bg(), f.cfg, gate.Request{
+	_, err := mustBegin(t, f, "git_commit").do(bg(), f.cfg, gate.Request{
 		Action: policy.Action{Tool: "git_commit"},
 		Run:    func(context.Context) (gate.Output, error) { ran = true; return gate.Output{}, nil },
 	})
@@ -1063,7 +1072,7 @@ func TestDoRejectsOversizedFacts(t *testing.T) {
 		Run:    func(context.Context) (gate.Output, error) { ran = true; return gate.Output{}, nil },
 	}
 	r.Desc.Facts = map[string]string{"k": strings.Repeat("a", maxFactValueBytes+1)}
-	if _, err := f.deps.begin(f.sess, "git_commit").do(bg(), f.cfg, r); !errors.Is(err, errInput) || ran {
+	if _, err := mustBegin(t, f, "git_commit").do(bg(), f.cfg, r); !errors.Is(err, errInput) || ran {
 		t.Fatalf("oversized: %v ran=%v", err, ran)
 	}
 	if rec := f.assertDeniedAudit(t, "git_commit", "longer than"); rec.Facts != nil {

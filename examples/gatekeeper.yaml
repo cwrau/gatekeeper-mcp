@@ -8,6 +8,11 @@ approval:
   base_url: https://gate.example.com
   client_ip_header: CF-Connecting-IP
   rate_limit: 30
+# Per-session limits (0 or unset: default). A refused call gets a generic
+# "rate limit exceeded" error. Bursts: min(30, tool calls), min(3, tier 2).
+limits:
+  tool_calls_per_minute: 120
+  tier2_requests_per_minute: 6
 audit_path: /home/me/.local/state/gatekeeper/audit.jsonl
 sessions_path: /home/me/.local/state/gatekeeper/sessions.json
 notify_command:

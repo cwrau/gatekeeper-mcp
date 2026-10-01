@@ -375,12 +375,17 @@ type call struct {
 	wt   string // host work tree once resolved, to map gitexec's <worktree>
 }
 
-func (d *Deps) begin(sess session.Session, tool string, kv ...string) *call {
+// begin charges the call against the session's tool call limit before anything
+// else, so rejected calls count too; a refusal is audited by the gate.
+func (d *Deps) begin(sess session.Session, tool string, kv ...string) (*call, error) {
 	raw := map[string]string{}
 	for i := 0; i+1 < len(kv); i += 2 {
 		raw[kv[i]] = bound(kv[i+1])
 	}
-	return &call{d: d, sess: sess, tool: tool, raw: raw}
+	if err := d.Gate.Admit(sess, tool, raw); err != nil {
+		return nil, toAgentIn(sess, "", err)
+	}
+	return &call{d: d, sess: sess, tool: tool, raw: raw}, nil
 }
 
 // reject audits err (with host paths) and returns its container-path form.
@@ -439,6 +444,20 @@ func (c *call) prepare(ctx context.Context, repoPath string) (*policy.Config, *r
 	return cfg, rc, nil
 }
 
+// tier2Room is the non-binding, non-charging check of a tier 2 request against
+// the tier 2 rate limit and the pending caps (Gate.PendingRoom), run before any
+// git or forge call the request needs; a refusal is audited.
+func (c *call) tier2Room() error {
+	err := c.d.Gate.PendingRoom(c.sess)
+	if errors.Is(err, gate.ErrRateLimited) {
+		return toAgentIn(c.sess, c.wt, c.d.Gate.RejectRateLimited(c.sess, c.tool, c.raw))
+	}
+	if err != nil {
+		return c.reject(err)
+	}
+	return nil
+}
+
 // do bounds the facts and runs the request through the gate with the policy
 // snapshot cfg the request was built from.
 func (c *call) do(ctx context.Context, cfg *policy.Config, r gate.Request) (gate.Output, error) {
@@ -468,7 +487,10 @@ func (t target) action(tool string, sess session.Session) policy.Action {
 
 func (d *Deps) GitCommit(ctx context.Context, sess session.Session, in CommitInput) (gate.Output, error) {
 	const tool = "git_commit"
-	c := d.begin(sess, tool, "repo_path", in.RepoPath, "message_bytes", strconv.Itoa(len(in.Message)))
+	c, err := d.begin(sess, tool, "repo_path", in.RepoPath, "message_bytes", strconv.Itoa(len(in.Message)))
+	if err != nil {
+		return gate.Output{}, err
+	}
 	if err := checkText("message", in.Message, true); err != nil {
 		return gate.Output{}, c.reject(err)
 	}
@@ -490,7 +512,10 @@ const noRemoteBranch = "(does not exist)"
 
 func (d *Deps) GitPush(ctx context.Context, sess session.Session, in PushInput) (gate.Output, error) {
 	const tool = "git_push"
-	c := d.begin(sess, tool, "repo_path", in.RepoPath, "remote", in.Remote, "branch", in.Branch, "force", strconv.FormatBool(in.Force))
+	c, err := d.begin(sess, tool, "repo_path", in.RepoPath, "remote", in.Remote, "branch", in.Branch, "force", strconv.FormatBool(in.Force))
+	if err != nil {
+		return gate.Output{}, err
+	}
 	if err := checkName("branch", in.Branch, gitsafe.ValidRef); err != nil {
 		return gate.Output{}, c.reject(err)
 	}
@@ -524,11 +549,13 @@ func (d *Deps) GitPush(ctx context.Context, sess session.Session, in PushInput) 
 	// push anyway (the gate makes the decision and audits it).
 	var sha, remoteTip string
 	if tier := cfg.Evaluate(a).Tier; tier != policy.Deny {
-		// Non-binding: a request that would be refused for the pending cap
-		// anyway must not cause local git runs or a network round trip first.
+		// Non-binding and not charging: a request that would be refused for the
+		// tier 2 rate limit or the pending cap anyway must not cause local git
+		// runs or a network round trip (ls-remote) first. Gate.Do charges the
+		// tier 2 limit once, under its lock.
 		if tier == policy.Tier2 {
-			if err := c.d.Gate.PendingRoom(sess); err != nil {
-				return gate.Output{}, c.reject(err)
+			if err := c.tier2Room(); err != nil {
+				return gate.Output{}, err
 			}
 		}
 		if sha, remoteTip, err = state(ctx); err != nil {
@@ -558,7 +585,10 @@ func (d *Deps) GitPush(ctx context.Context, sess session.Session, in PushInput) 
 
 func (d *Deps) GitFetch(ctx context.Context, sess session.Session, in FetchInput) (gate.Output, error) {
 	const tool = "git_fetch"
-	c := d.begin(sess, tool, "repo_path", in.RepoPath, "remote", in.Remote)
+	c, err := d.begin(sess, tool, "repo_path", in.RepoPath, "remote", in.Remote)
+	if err != nil {
+		return gate.Output{}, err
+	}
 	cfg, rc, t, err := c.setup(ctx, in.RepoPath, in.Remote)
 	if err != nil {
 		return gate.Output{}, err
@@ -575,8 +605,11 @@ func (d *Deps) GitFetch(ctx context.Context, sess session.Session, in FetchInput
 
 func (d *Deps) PRCreate(ctx context.Context, sess session.Session, in PRCreateInput) (gate.Output, error) {
 	const tool = "pr_create"
-	c := d.begin(sess, tool, "repo_path", in.RepoPath, "remote", in.Remote, "base", in.Base, "head", in.Head,
+	c, err := d.begin(sess, tool, "repo_path", in.RepoPath, "remote", in.Remote, "base", in.Base, "head", in.Head,
 		"title", in.Title, "body_bytes", strconv.Itoa(len(in.Body)), "draft", strconv.FormatBool(in.Draft))
+	if err != nil {
+		return gate.Output{}, err
+	}
 	for _, err := range []error{
 		checkName("base", in.Base, gitsafe.ValidRef),
 		checkName("head", in.Head, gitsafe.ValidHead),
@@ -610,8 +643,11 @@ func (d *Deps) PRCreate(ctx context.Context, sess session.Session, in PRCreateIn
 
 func (d *Deps) PRComment(ctx context.Context, sess session.Session, in PRCommentInput) (gate.Output, error) {
 	const tool = "pr_comment"
-	c := d.begin(sess, tool, "repo_path", in.RepoPath, "remote", in.Remote, "number", strconv.Itoa(in.Number),
+	c, err := d.begin(sess, tool, "repo_path", in.RepoPath, "remote", in.Remote, "number", strconv.Itoa(in.Number),
 		"body_bytes", strconv.Itoa(len(in.Body)))
+	if err != nil {
+		return gate.Output{}, err
+	}
 	if in.Number <= 0 {
 		return gate.Output{}, c.reject(inputErr("number must be positive"))
 	}
@@ -639,7 +675,10 @@ func (d *Deps) PRComment(ctx context.Context, sess session.Session, in PRComment
 
 func (d *Deps) PRMerge(ctx context.Context, sess session.Session, in PRMergeInput) (gate.Output, error) {
 	const tool = "pr_merge"
-	c := d.begin(sess, tool, "repo_path", in.RepoPath, "remote", in.Remote, "number", strconv.Itoa(in.Number), "method", in.Method)
+	c, err := d.begin(sess, tool, "repo_path", in.RepoPath, "remote", in.Remote, "number", strconv.Itoa(in.Number), "method", in.Method)
+	if err != nil {
+		return gate.Output{}, err
+	}
 	switch in.Method {
 	case "merge", "squash", "rebase":
 	default:
@@ -655,6 +694,13 @@ func (d *Deps) PRMerge(ctx context.Context, sess session.Session, in PRMergeInpu
 	fg, err := d.forgeFor(t)
 	if err != nil {
 		return gate.Output{}, c.reject(err)
+	}
+	// The forge lookup uses the host's credentials: a tier 2 merge that would be
+	// refused for the rate limit or the pending cap anyway must not make it.
+	if cfg.Evaluate(t.action(tool, sess)).Tier == policy.Tier2 {
+		if err := c.tier2Room(); err != nil {
+			return gate.Output{}, err
+		}
 	}
 	fourEyes := t.cfg.FourEyesRequired()
 	factsFor := func(r forge.Review) map[string]string {
@@ -716,7 +762,7 @@ var agentSentinels = []error{
 	context.Canceled, context.DeadlineExceeded, errInput, errShadowReachable, pathmap.ErrOutside,
 	gate.ErrDenied, gate.ErrRejected, gate.ErrTooManyPending, gate.ErrApprovalDenied, gate.ErrApprovalTimeout,
 	gate.ErrApprovalCancel, gate.ErrStateChanged, gate.ErrAudit, gate.ErrExitCode,
-	gate.ErrBadConfig, gate.ErrInactive, gitexec.ErrInvalidArgument, gitexec.ErrInvalidRepo, gitexec.ErrInvalidHead, gitexec.ErrDetachedHead,
+	gate.ErrBadConfig, gate.ErrInactive, gate.ErrRateLimited, gitexec.ErrInvalidArgument, gitexec.ErrInvalidRepo, gitexec.ErrInvalidHead, gitexec.ErrDetachedHead,
 	gitexec.ErrShadowBase, gitexec.ErrUnknownBranch, gitexec.ErrRemote, gitexec.ErrTampered,
 }
 

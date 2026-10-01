@@ -62,6 +62,8 @@ func TestStressSwappedGitDirNeverPushesForeignCommits(t *testing.T) {
 	}
 	f := newFixture(t)
 	f.deps.Gate.Notifier = nil // thousands of tier 1 notifications would only be dropped and logged
+	// The rate limit is not under test here.
+	f.deps.Gate.ToolCallBurst = stressAttempts
 	validated := f.commitOnBranch(t, "feat/x")
 	other, otherHead := otherRepo(t, "feat/x")
 	dotgit := filepath.Join(f.hostDir, ".git")
