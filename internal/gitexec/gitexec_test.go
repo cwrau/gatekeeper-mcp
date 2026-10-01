@@ -368,7 +368,7 @@ func TestCommitRealGit(t *testing.T) {
 			if err != nil || res.ExitCode != 0 {
 				t.Fatalf("Commit: %v %+v", err, res)
 			}
-			if got := runGit(t, repo.WorkTree, "log", "-1", "--format=%s|%ae|%ce"); got != "feat: add a|t@example.com|t@example.com" {
+			if got := runGit(t, repo.WorkTree, "log", "-1", "--format=%s|%ae|%ce"); got != "feat: add a|global@example.com|global@example.com" {
 				t.Fatalf("log = %q", got)
 			}
 			tip := runGit(t, repo.WorkTree, "rev-parse", "HEAD")
@@ -525,7 +525,7 @@ func TestCommitMessageIsInertArgv(t *testing.T) {
 			if got := runGit(t, repo.WorkTree, "rev-parse", "HEAD~1"); got != first {
 				t.Fatalf("parent = %s, want %s (amended?)", got, first)
 			}
-			if got := runGit(t, repo.WorkTree, "log", "-1", "--format=%ae|%G?"); got != "t@example.com|N" {
+			if got := runGit(t, repo.WorkTree, "log", "-1", "--format=%ae|%G?"); got != "global@example.com|N" {
 				t.Fatalf("author/signature = %q", got)
 			}
 		})
@@ -1051,7 +1051,7 @@ func TestArgvEnvAndShadowContents(t *testing.T) {
 							t.Errorf("shadow mode %v (%v)", fi.Mode(), err)
 						}
 						cfg := runGit(t, shadow, "config", "--file", filepath.Join(shadow, "config"), "--list")
-						wantCfg := "core.repositoryformatversion=0\ncore.bare=false\ncore.filemode=true\nuser.name=T\nuser.email=t@example.com"
+						wantCfg := "core.repositoryformatversion=0\ncore.bare=false\ncore.filemode=true"
 						if cfg != wantCfg {
 							t.Errorf("shadow config:\n%s\nwant:\n%s", cfg, wantCfg)
 						}
@@ -1153,8 +1153,8 @@ func TestShadowConfigFromEntries(t *testing.T) {
 			"core.repositoryformatversion=0\ncore.bare=false\ncore.filemode=false"},
 		{"filemode odd", []gitsafe.Entry{ent("core.filemode", "yes")},
 			"core.repositoryformatversion=0\ncore.bare=false\ncore.filemode=true"},
-		{"last identity wins, odd chars quoted by git", []gitsafe.Entry{ent("user.name", "first"), ent("user.name", `-x "q" ; # \ y`), ent("user.email", "e@x")},
-			"core.repositoryformatversion=0\ncore.bare=false\ncore.filemode=true\nuser.name=-x \"q\" ; # \\ y\nuser.email=e@x"},
+		{"repo-local identity ignored", []gitsafe.Entry{ent("user.name", "first"), ent("USER.EMAIL", "e@x"), ent("user.signingkey", "k")},
+			"core.repositoryformatversion=0\ncore.bare=false\ncore.filemode=true"},
 		{"ignores other keys", []gitsafe.Entry{ent("core.bare", "true"), ent("remote.origin.url", "x"), ent("commit.gpgsign", "true")},
 			"core.repositoryformatversion=0\ncore.bare=false\ncore.filemode=true"},
 	} {
@@ -1176,22 +1176,34 @@ func TestShadowConfigFromEntries(t *testing.T) {
 	}
 }
 
-func TestIdentityEntriesWithControlCharsRejected(t *testing.T) {
-	isolateHome(t, "")
-	for _, e := range []gitsafe.Entry{ent("user.name", "a\nb"), ent("user.email", "a\x1bb"), ent("user.email", "a\x7f"), ent("USER.NAME", "a\u0085")} {
-		repo := plainRepo(t)
-		repo.Entries = []gitsafe.Entry{e}
-		f := &fakeRunner{}
-		_, err := Commit(ctx(t), f, repo, "feat: x", false)
-		if !errors.Is(err, ErrInvalidRepo) {
-			t.Errorf("%q: want ErrInvalidRepo, got %v", e, err)
-		} else {
-			assertPathFree(t, err.Error())
-		}
-		if f.count() != 0 {
-			t.Errorf("%q: runner called", e)
-		}
-		assertNoShadows(t, repo.ShadowBase)
+// The sandbox can write the repo config, so its user.* must never pick the
+// author or committer of a host-signed commit.
+func TestCommitIgnoresRepoLocalIdentity(t *testing.T) {
+	for _, extra := range [][]gitsafe.Entry{nil, {ent("user.name", "a\nb"), ent("USER.EMAIL", "ceo\x1b@corp.example")}} {
+		t.Run(fmt.Sprintf("%d extra", len(extra)), func(t *testing.T) {
+			isolateHome(t, "")
+			repo := plainRepo(t)
+			runGit(t, repo.WorkTree, "config", "user.name", "The CEO")
+			runGit(t, repo.WorkTree, "config", "user.email", "ceo@corp.example")
+			repo = repoFor(t, repo.WorkTree)
+			var keys []string
+			for _, e := range repo.Entries {
+				keys = append(keys, strings.ToLower(e.Key))
+			}
+			if !slices.Contains(keys, "user.name") || !slices.Contains(keys, "user.email") {
+				t.Fatalf("repo entries lack the local identity: %q", keys)
+			}
+			repo.Entries = append(repo.Entries, extra...)
+			stage(t, repo.WorkTree, "a", "x")
+			res, err := Commit(ctx(t), OSRunner{}, repo, "feat: id", false)
+			if err != nil || res.ExitCode != 0 {
+				t.Fatalf("Commit: %v %+v", err, res)
+			}
+			const want = "Global <global@example.com>|Global <global@example.com>"
+			if got := runGit(t, repo.WorkTree, "log", "-1", "--format=%an <%ae>|%cn <%ce>"); got != want {
+				t.Fatalf("author|committer = %q, want %q", got, want)
+			}
+		})
 	}
 }
 

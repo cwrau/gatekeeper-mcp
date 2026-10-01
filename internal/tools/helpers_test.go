@@ -200,10 +200,12 @@ func gitEnv() []string {
 			out = append(out, kv)
 		}
 	}
-	return append(out, "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	return append(out, "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1",
+		"GIT_AUTHOR_NAME=Setup", "GIT_AUTHOR_EMAIL=setup@example.com", "GIT_COMMITTER_NAME=Setup", "GIT_COMMITTER_EMAIL=setup@example.com")
 }
 
-// sh is the trusted setup git: it never reads a global config and fails the test on error.
+// sh is the trusted setup git: it never reads a global config (its identity comes from the
+// environment) and fails the test on error.
 func sh(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
@@ -314,7 +316,8 @@ rules:
 // globalConfig is the host user's ~/.gitconfig: it rewrites the allowlisted
 // remote URLs to local bare repos.
 func (f *fixture) globalConfig(extra string) string {
-	return "[url \"" + f.bare + "\"]\n\tinsteadOf = https://example.test/me/proj.git\n" +
+	return "[user]\n\tname = Host\n\temail = host@example.com\n" +
+		"[url \"" + f.bare + "\"]\n\tinsteadOf = https://example.test/me/proj.git\n" +
 		"[url \"" + f.upBare + "\"]\n\tinsteadOf = https://example.test/up/proj.git\n" + extra
 }
 
@@ -332,8 +335,6 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	sh(t, f.hostDir, "init", "-q", "-b", "main")
-	sh(t, f.hostDir, "config", "user.email", "t@example.com")
-	sh(t, f.hostDir, "config", "user.name", "T")
 	sh(t, f.hostDir, "remote", "add", "fork", "https://example.test/me/proj.git")
 	sh(t, f.hostDir, "remote", "add", "origin", "https://example.test/up/proj.git")
 	sh(t, root, "init", "-q", "--bare", "-b", "main", f.bare)

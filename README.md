@@ -1,6 +1,6 @@
 # gatekeeper-mcp
 
-A host-side MCP server that lets a sandboxed coding agent commit, push, open pull/merge requests and merge them without ever holding a credential. The host keeps the git identity, the signing key and the `gh`/`glab` logins. Every action is checked against a tiered policy and written to an audit log. Dangerous actions wait until a human approves them out of band, and a merge also needs an approving review from someone other than the author and the host user.
+A host-side MCP server that lets a sandboxed coding agent commit, push, open pull/merge requests and merge them without ever holding a credential. The host keeps the git identity, the signing key and the `gh`/`glab` logins: author and committer always come from the host user's global (or `includeIf`) git config, and a repository-local `user.*` is ignored. Every action is checked against a tiered policy and written to an audit log. Dangerous actions wait until a human approves them out of band, and a merge also needs an approving review from someone other than the author and the host user.
 
 One static Go binary. Three listeners: MCP over streamable HTTP for the sandbox, a loopback-only approval page, and an admin API on a unix socket used by the CLI.
 

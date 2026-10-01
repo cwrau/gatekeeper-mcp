@@ -62,6 +62,10 @@ func TestHappyPathCommitAndTier1Push(t *testing.T) {
 	if obj := sh(t, w.proj, "cat-file", "commit", head); !strings.Contains(obj, "gpgsig -----BEGIN SSH SIGNATURE-----") {
 		t.Fatalf("commit is not signed:\n%s", obj)
 	}
+	// The repo-local identity (Agent) is ignored: the host identity signs as itself.
+	if who := sh(t, w.proj, "log", "-1", "--format=%an <%ae>|%cn <%ce>"); who != "Host User <host@example.com>|Host User <host@example.com>" {
+		t.Fatalf("author|committer = %q", who)
+	}
 
 	mustSucceed(t, call(t, cs, "git_push", pushArgs("fork", "feat/x")))
 	if got := refOf(t, w.forkBare, "refs/heads/feat/x"); got != head {

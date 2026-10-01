@@ -330,10 +330,7 @@ func (repo Repo) readTip(branch string) (string, error) {
 	if repo.Root == "" {
 		return "", fmt.Errorf("%w: no mapped root given", ErrInvalidRepo)
 	}
-	_, hexLen, err := shadowConfig(repo.Entries)
-	if err != nil {
-		return "", err
-	}
+	_, hexLen := shadowConfig(repo.Entries)
 	if err := repo.checkResolved(); err != nil {
 		return "", err
 	}
@@ -523,10 +520,7 @@ func runShadow(ctx context.Context, r Runner, repo Repo, commit bool, args []str
 	if err := repo.checkPaths(); err != nil {
 		return Result{}, err
 	}
-	kv, hexLen, err := shadowConfig(repo.Entries)
-	if err != nil {
-		return Result{}, err
-	}
+	kv, hexLen := shadowConfig(repo.Entries)
 	base, err := prepareBase(repo)
 	if err != nil {
 		return Result{}, err
@@ -754,7 +748,9 @@ func lastEntry(entries []gitsafe.Entry, key string) (string, bool) {
 }
 
 // shadowConfig returns the only key/value pairs the shadow config gets, and the object id length.
-func shadowConfig(entries []gitsafe.Entry) ([][2]string, int, error) {
+// Repo-local user.* entries are never copied: author and committer always come from the host's
+// global (or includeIf) identity, which also picks the signing key.
+func shadowConfig(entries []gitsafe.Entry) ([][2]string, int) {
 	version := "0"
 	if v, ok := lastEntry(entries, "core.repositoryformatversion"); ok && (v == "0" || v == "1") {
 		version = v
@@ -771,18 +767,7 @@ func shadowConfig(entries []gitsafe.Entry) ([][2]string, int, error) {
 	if v, ok := lastEntry(entries, "core.filemode"); ok && (v == "true" || v == "false") {
 		filemode = v
 	}
-	kv = append(kv, [2]string{"core.bare", "false"}, [2]string{"core.filemode", filemode})
-	for _, key := range []string{"user.name", "user.email"} {
-		v, ok := lastEntry(entries, key)
-		if !ok {
-			continue
-		}
-		if hasControl(v) {
-			return nil, 0, fmt.Errorf("%w: %s contains control characters", ErrInvalidRepo, key)
-		}
-		kv = append(kv, [2]string{key, v})
-	}
-	return kv, hexLen, nil
+	return append(kv, [2]string{"core.bare", "false"}, [2]string{"core.filemode", filemode}), hexLen
 }
 
 func within(root, p string) bool {

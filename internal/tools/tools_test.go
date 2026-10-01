@@ -238,8 +238,9 @@ func TestCanceledContextIsPreserved(t *testing.T) {
 
 func TestCommitIdentityFromIncludeIfOnShadowBase(t *testing.T) {
 	f := newFixture(t)
-	sh(t, f.hostDir, "config", "--unset", "user.email")
-	sh(t, f.hostDir, "config", "--unset", "user.name")
+	// A repo-local identity (sandbox-writable) is ignored.
+	sh(t, f.hostDir, "config", "user.name", "The CEO")
+	sh(t, f.hostDir, "config", "user.email", "ceo@corp.example")
 	inc := filepath.Join(f.home, "work.gitconfig")
 	mustWrite(t, inc, "[user]\n\tname = Work\n\temail = work@example.com\n", 0o644)
 	f.writeGlobalConfig(t, "[user]\n\tname = Global\n\temail = global@example.com\n"+

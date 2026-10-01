@@ -171,8 +171,6 @@ func mkRepo(t *testing.T, dir string) {
 		t.Fatal(err)
 	}
 	sh(t, dir, "init", "-q", "-b", "main")
-	sh(t, dir, "config", "user.email", "t@example.com")
-	sh(t, dir, "config", "user.name", "T")
 	sh(t, dir, "remote", "add", "origin", "https://example.test/up/proj.git")
 }
 
@@ -213,6 +211,7 @@ func setup(t *testing.T) *env {
 	}
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg"))
+	mustWrite(t, filepath.Join(home, ".gitconfig"), "[user]\n\tname = Host\n\temail = host@example.com\n")
 	mkRepo(t, e.hostA)
 	mkRepo(t, e.hostB)
 
