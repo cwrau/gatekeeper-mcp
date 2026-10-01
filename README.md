@@ -27,7 +27,7 @@ An integrator, for example a sandbox manager plugin, must:
 1. Register each sandbox session: `gatekeeper session register -label NAME -map /workspace=/home/me/proj [-map ...] [-expires 24h]`. The JSON on stdout holds the session `id` and its `token`. The token is shown exactly once, and the server stores only its SHA-256. Host paths are resolved through symlinks at registration time. They must be existing directories, must not be `/`, and must neither be nor contain the directories that hold the admin socket, the session store, the audit log or the config file, nor the host user's `~/.gitconfig`, `~/.ssh` or the `git`, `gh` and `glab-cli` config directories. That check is a guard rail, not a complete list (see step 3). A linked worktree needs both the worktree and the main repository mapped, because its common git dir lives in the main repository.
 2. Inject the token into the sandbox and configure the MCP client to send `Authorization: Bearer <token>` to `listen.mcp`. Every request is authenticated. A request that carries an `Origin` header is refused (403).
 3. Mount every mapped repository live and read-write, so the sandbox's `.git` is the same set of files as the host checkout. Never expose any of these to the sandbox read-write (and the credentials not at all): the gatekeeper config file and its directory, `~/.gitconfig`, `~/.config/git`, `~/.ssh`, `~/.config/gh`, `~/.config/glab-cli`, any other credential store (gpg, password managers, cloud CLIs), `$HOME` itself, the admin socket's directory and the state directories, or any ancestor of them. A sandbox that can write the host's git, ssh or forge config, or the gatekeeper's policy, gets host code execution or credentials.
-4. Revoke the session when the sandbox goes away: `gatekeeper session revoke ID`. Revocation cancels the session's pending approvals, and a request of the session that is still in flight is refused before it can ask for approval and again before an approved action runs.
+4. Revoke the session when the sandbox goes away: `gatekeeper session revoke ID`. Revocation cancels the session's pending approvals. A later tier 0 or 1 call of the session is refused at decision time, and a tier 2 request that is still in flight is refused before it can ask for approval and again before an approved action runs. An action that is already running is not canceled; it runs to completion (bounded by 10 minutes).
 
 A tier 2 call blocks until it is decided or `approval.timeout` (default 10 minutes) passes. Set the MCP client's tool-call timeout above that, for example `MCP_TOOL_TIMEOUT=900000` (milliseconds) for Claude Code.
 
@@ -41,6 +41,8 @@ For a tier 2 action the server runs `notify_command`. The command gets no argume
 The admin socket defaults to `-socket`, then `$GATEKEEPER_SOCKET`, then `$XDG_RUNTIME_DIR/gatekeeper/admin.sock`. It is never a relative path.
 
 A tier 1 action sends an `info` notification after it ran. Detected repository tampering revokes the session, cancels its pending approvals and sends one `alert` notification (no approval id) naming the revoked session.
+
+At most 8 approval notifications run at once. Beyond that a notification is dropped and logged; the approval stays pending and `gatekeeper pending` still lists it.
 
 ## Deployment
 
@@ -62,9 +64,18 @@ The unit deliberately has no `[Install]` section. Wiring it into boot (a `Wanted
 - If you set `approval.client_ip_header` (for example `CF-Connecting-IP`), the proxy must overwrite that header, otherwise a client can pick its own rate-limit key. Behind a tunnel without the header, every client shares the proxy's address and one client can use up the page's rate limit (`approval.rate_limit` requests per minute per client) for everyone.
 - `audit_path`, `sessions_path` and `listen.admin_socket` must be absolute and clean. Missing directories are created with mode 0700. An existing audit or socket directory must not be accessible to group or others, and the socket directory must be owned by the server's user. The audit log and session store files are mode 0600.
 - The server sets its own HTTP timeouts. The MCP listener has no write timeout, because a call can wait for approval. Header read timeout is 10 s and idle timeout 60 s. The approval page has 10 s header, 15 s read, 30 s write and 60 s idle timeouts. Nothing logs requests or headers.
-- `SIGHUP` reloads the config file. Rules, remotes, profiles and `repo_config_allow` apply to the next call. Listener addresses, the state paths, `notify_command` and the `approval` settings need a restart; the server logs which of them changed. An invalid file keeps the running config.
+- `SIGHUP` reloads the config file. Rules, remotes, profiles and `repo_config_allow` apply to the next call. Listener addresses, the state paths, `notify_command`, the `approval` settings and the `limits` need a restart; the server logs which of them changed. An invalid file keeps the running config.
 - `SIGINT`/`SIGTERM` shut down: the listeners stop accepting, waiting approvals are canceled, running actions get a 10 s grace period and are then canceled, in-flight handlers and notifiers are awaited (bounded), the audit log is closed last and the admin socket is removed. A shutdown can take up to about 25 s.
 - At startup and then hourly, stale per-call shadow git directories older than one hour are removed.
+
+## Rate limits
+
+Each session has two token buckets, both configured under `limits:`:
+
+- `tool_calls_per_minute` (default 120, at most 6000; burst min(30, rate)) charges every tool call before its input is checked, so rejected calls count too.
+- `tier2_requests_per_minute` (default 6, at most 600; burst min(3, rate)) charges every tier 2 request that would ask a human. A tier 2 push or merge first checks this limit and the pending cap, without charging, before it runs any git, `ls-remote` or forge lookup.
+
+`0` or an unset key means the default. Changing a limit needs a restart. A refused call gets the generic error `rate limit exceeded; slow down` and an audit record with decision `rate-limited`. Only the first refusal per session and limit within a minute is written; it carries the number of refusals skipped since the previous record as the fact `suppressed`. The per-session pending cap (3) also counts the session's approvals that were denied, timed out or canceled within the last minute, so a cancel-and-retry loop cannot keep notifying the human. Limiter state of a revoked or long idle session is dropped.
 
 ## Security notes
 
@@ -73,7 +84,9 @@ The unit deliberately has no `[Install]` section. Wiring it into boot (a `Wanted
 - The shadow directories live in `<parent of the mapped root>/.gatekeeper-shadow`. That keeps them in the same tree as the repository, so the host's `includeIf "gitdir:..."` identity and signing rules still apply. The directory must be writable by the host user and must not be inside any session's mapped root, or calls for that root are refused. Map the repository directory itself, not its parent.
 - Approval facts are bounded. Titles over 256 characters and texts or facts over 16 KiB are rejected rather than truncated, so the approver always sees everything.
 - Errors and git output returned to the agent have every host path under a mapped root (or `~`) rewritten to its container path, and every other absolute path replaced by `<host path>`. A path token ends at whitespace, so the part after a space of an unmapped host path that contains spaces can still reach the agent. Audit records keep host paths. The audit log (JSON Lines) never contains tokens or approval URLs. Every action is recorded in two phases: a `decision` record before it runs, and if that record cannot be written the action is refused; then a `result` record afterwards.
-- Tier 2 approvals are capped at 3 pending per session and 20 overall.
+- Tier 2 approvals are capped at 3 pending per session and 20 overall. Approvals of a session that were denied, timed out or canceled within the last minute count against its cap.
+- Audit growth: a fact value longer than 512 bytes is stored in the audit log as its first 256 bytes (cut back to a character boundary) followed by `…[N bytes, sha256:<hex>]` of the whole value. Approval pages, `gatekeeper pending` and the approval hash always use the full text. With the rate limits this bounds what one session can add to the log per minute: at most `tool_calls_per_minute` calls, each with records of a few KB. The log is never rotated by the server: rotate it externally with copy and truncate, because the server keeps the file open.
+- `git_fetch` uses the host's credentials, so it gives the sandbox read access to every repository that matches an allowlisted `host` and `path` glob, not only to the repositories it was given. Keep the globs narrow.
 
 ## Residual risks
 
@@ -90,5 +103,6 @@ The unit deliberately has no `[Install]` section. Wiring it into boot (a `Wanted
 - A non-default port is part of the host. Write it in the policy as `host: gitlab.example.com:2222`. Default ports (22 for ssh, 443 for https) are dropped. Ports with leading zeros never match, which fails closed.
 - The MCP listener has no rate limit for failed authentication. Tokens are 256-bit random values. Limit connections with a firewall or connection cap if the listener is exposed beyond the sandbox bridge.
 - After approval, an action runs to completion even if the agent disconnects, bounded by 10 minutes. The result is then only in the audit log. Shutting down during a remote merge can record `failed` for a merge that did land. Killing the process mid-action leaves a `decision` record without a `result`. The audit log is not fsynced.
-- For a tier 2 force push, the remote tip is looked up with the host's credentials (`git ls-remote`, read only) before the human decides.
+- For a tier 2 force push, the remote tip is looked up with the host's credentials (`git ls-remote`, read only) before the human decides, and a tier 2 merge reads the PR's reviews from the forge. Both happen only when the tier 2 rate limit and the pending cap would let the request through.
 - `notify_command` gets the server's full environment. On timeout or shutdown only its direct child process is killed; processes it started can outlive the server.
+- Every revoked session id stays in the approval manager's revoked set for the lifetime of the process (one short string per revoked session).
