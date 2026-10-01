@@ -1,0 +1,172 @@
+// Package mcpserver exposes the tool handlers as a stateless MCP server over
+// streamable HTTP. Every request is authenticated with a session bearer token
+// and served by a fresh mcp.Server bound to that request's session, so a token
+// can never be paired with another session's MCP session id.
+package mcpserver
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"strings"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/cwrau/gatekeeper-mcp/internal/gate"
+	"github.com/cwrau/gatekeeper-mcp/internal/session"
+	"github.com/cwrau/gatekeeper-mcp/internal/tools"
+)
+
+// maxBodyBytes caps every request body.
+const maxBodyBytes = 1 << 20
+
+type ctxKey struct{}
+
+// Handler serves the MCP endpoint. Checks run in this order for every method:
+// Origin (403), bearer auth (401), method (405), body size (413).
+func Handler(d *tools.Deps, sessions *session.Store) http.Handler {
+	sdk := mcp.NewStreamableHTTPHandler(serverFor(d), &mcp.StreamableHTTPOptions{
+		Stateless:                    true,
+		MaxRequestBodyBytes:          maxBodyBytes,
+		PropagateRequestCancellation: true,
+	})
+	return noOrigin(auth(sessions, postOnly(limitBody(sdk))))
+}
+
+// serverFor builds the per-request server from the session auth put in the
+// request context; without one it returns nil, so no tools are ever served.
+func serverFor(d *tools.Deps) func(*http.Request) *mcp.Server {
+	return func(r *http.Request) *mcp.Server {
+		sess, ok := r.Context().Value(ctxKey{}).(session.Session)
+		if !ok {
+			return nil
+		}
+		return newServer(d, bound{sess: sess, reqCtx: r.Context()})
+	}
+}
+
+// noOrigin refuses browser-originated requests: MCP clients never send Origin.
+func noOrigin(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if len(r.Header.Values("Origin")) > 0 {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// bearerToken extracts the token from exactly one "Bearer <token>" header
+// (scheme case-insensitive, one space, no whitespace inside the token).
+func bearerToken(r *http.Request) (string, bool) {
+	vals := r.Header.Values("Authorization")
+	if len(vals) != 1 {
+		return "", false
+	}
+	scheme, tok, ok := strings.Cut(vals[0], " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") || tok == "" || strings.ContainsAny(tok, " \t\r\n") {
+		return "", false
+	}
+	return tok, true
+}
+
+func auth(sessions *session.Store, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tok, ok := bearerToken(r)
+		if !ok {
+			unauthorized(w)
+			return
+		}
+		sess, ok := sessions.Lookup(tok)
+		if !ok {
+			unauthorized(w)
+			return
+		}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, sess)))
+	})
+}
+
+// unauthorized is the one response for every authentication failure.
+func unauthorized(w http.ResponseWriter) {
+	w.Header().Set("WWW-Authenticate", "Bearer")
+	http.Error(w, "unauthorized", http.StatusUnauthorized)
+}
+
+// postOnly lets only POST reach the SDK: the stateless transport has no use for
+// GET (SSE) or DELETE.
+func postOnly(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func limitBody(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ContentLength > maxBodyBytes {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+		next.ServeHTTP(w, r)
+	})
+}
+
+// bound ties a server to one authenticated session and to the HTTP request it
+// was built for. In stateless mode the SDK does not cancel a running tool when
+// the client disconnects, so guard cancels it from reqCtx: a blocked tier 2
+// call then cancels its approval instead of waiting for the timeout.
+type bound struct {
+	sess   session.Session
+	reqCtx context.Context
+}
+
+// guard turns a panic in fn into a generic error result: the log line and the
+// result carry the tool name and panic type only, never panic values.
+func guard[In any](name string, b bound, fn func(context.Context, session.Session, In) (gate.Output, error)) mcp.ToolHandlerFor[In, gate.Output] {
+	return func(ctx context.Context, _ *mcp.CallToolRequest, in In) (res *mcp.CallToolResult, out gate.Output, err error) {
+		defer func() {
+			if p := recover(); p != nil {
+				slog.Error("tool handler panicked", "tool", name, "panic_type", fmt.Sprintf("%T", p))
+				res = &mcp.CallToolResult{
+					IsError: true,
+					Content: []mcp.Content{&mcp.TextContent{Text: "internal error"}},
+				}
+				out, err = gate.Output{}, nil
+			}
+		}()
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		defer context.AfterFunc(b.reqCtx, cancel)()
+		out, err = fn(ctx, b.sess, in)
+		return nil, out, err
+	}
+}
+
+func addTool[In any](s *mcp.Server, b bound, name, desc string, fn func(context.Context, session.Session, In) (gate.Output, error)) {
+	mcp.AddTool(s, &mcp.Tool{Name: name, Description: desc}, guard(name, b, fn))
+}
+
+const approvalNote = " Routine actions run immediately and notify the user; protected, force or otherwise dangerous actions block until the user approves out-of-band (the call may take up to the approval timeout). The sandbox never holds credentials."
+
+func newServer(d *tools.Deps, b bound) *mcp.Server {
+	s := mcp.NewServer(&mcp.Implementation{Name: "gatekeeper-mcp", Version: "0.1.0"}, nil)
+	addTool(s, b, "git_commit",
+		"Commit the already-staged changes of a repository, signed on the host."+approvalNote, d.GitCommit)
+	addTool(s, b, "git_push",
+		"Push a local branch to the same-named branch of a configured remote."+approvalNote, d.GitPush)
+	addTool(s, b, "git_fetch",
+		"Fetch all branches of a configured remote into refs/remotes/<remote>/."+approvalNote, d.GitFetch)
+	addTool(s, b, "pr_create",
+		"Open a GitHub pull request or GitLab merge request against a configured remote's repository."+approvalNote, d.PRCreate)
+	addTool(s, b, "pr_comment",
+		"Comment on a pull request or merge request."+approvalNote, d.PRComment)
+	addTool(s, b, "pr_merge",
+		"Merge a pull request or merge request. Requires an approving review from someone other than the author and the host user on the current head commit."+approvalNote, d.PRMerge)
+	return s
+}
