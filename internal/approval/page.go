@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"html/template"
 	"io"
 	"mime"
@@ -16,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -43,6 +46,9 @@ type RateLimiter struct {
 	maxKeys int
 	now     func() time.Time
 	entries map[string]limiterEntry
+	// lastSweep throttles sweeps to one per window/8 so a flood of new keys at
+	// capacity cannot make every request an O(n) scan under the lock.
+	lastSweep time.Time
 }
 
 func NewRateLimiter(limit int, window time.Duration) *RateLimiter {
@@ -69,7 +75,10 @@ func (l *RateLimiter) Allow(key string) bool {
 	}
 	if !ok {
 		if _, tracked := l.entries[key]; !tracked && len(l.entries) >= l.maxKeys {
-			l.sweepLocked(now)
+			if now.Sub(l.lastSweep) >= l.window/8 {
+				l.sweepLocked(now)
+				l.lastSweep = now
+			}
 			if len(l.entries) >= l.maxKeys {
 				return false
 			}
@@ -98,7 +107,7 @@ var pageTmpl = template.Must(template.New("page").Parse(`<!doctype html>
 <p>Approval {{.ID}}</p>
 <p>Session {{.Session}}</p>
 <p>Expires <time datetime="{{.Expires}}">{{.Expires}}</time></p>
-<table>{{range .Facts}}<tr><th>{{.K}}</th><td><pre>{{.V}}</pre></td></tr>{{end}}</table>
+<table>{{range .Facts}}<tr><th>{{.K}} ({{.Len}} chars)</th><td>{{.V}}</td></tr>{{end}}</table>
 <form method="post">
 <button name="decision" value="approve">Approve</button>
 <button name="decision" value="deny">Deny</button>
@@ -106,7 +115,11 @@ var pageTmpl = template.Must(template.New("page").Parse(`<!doctype html>
 </body></html>
 `))
 
-type fact struct{ K, V string }
+type fact struct {
+	K   string
+	Len int
+	V   template.HTML
+}
 
 func setHeaders(w http.ResponseWriter) {
 	h := w.Header()
@@ -193,7 +206,12 @@ func secretFromPath(p string) (string, bool) {
 // is the only barrier: nothing is logged, and nothing echoes it. If
 // clientIPHeader is set (for example CF-Connecting-IP), the reverse proxy MUST
 // overwrite any client-supplied value of that header; otherwise a client can
-// pick its own rate-limit key.
+// pick its own rate-limit key. Behind a tunnel the header is
+// effectively mandatory: without it every client shares the proxy's address
+// and one client can exhaust the budget for all. The header value is used as
+// given: a list such as "1.2.3.4, 5.6.7.8" is one key, not split.
+//
+// Page text is untrusted: see tokenize and valueHTML for how it is rendered.
 func (m *Manager) PageHandler(l *RateLimiter, clientIPHeader string) http.Handler {
 	if l == nil {
 		panic("approval: PageHandler requires a RateLimiter")
@@ -233,11 +251,11 @@ func (m *Manager) servePage(w http.ResponseWriter, r *http.Request) {
 	sort.Strings(keys)
 	facts := make([]fact, 0, len(keys))
 	for _, k := range keys {
-		facts = append(facts, fact{k, v.Desc.Facts[k]})
+		facts = append(facts, fact{plainText(k), utf8.RuneCountInString(v.Desc.Facts[k]), valueHTML(v.Desc.Facts[k])})
 	}
 	var buf bytes.Buffer
 	err := pageTmpl.Execute(&buf, map[string]any{
-		"Tool": v.Desc.Tool, "ID": v.ID, "Session": v.SessionID,
+		"Tool": plainText(v.Desc.Tool), "ID": plainText(v.ID), "Session": plainText(v.SessionID),
 		"Expires": v.ExpiresAt.UTC().Format(time.RFC3339), "Facts": facts,
 	})
 	if err != nil {
@@ -306,4 +324,92 @@ func (m *Manager) serveDecision(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	plain(w, http.StatusOK, "denied")
+}
+
+// chunkRunes is the longest run rendered without a <wbr> break opportunity,
+// so one long token cannot widen the page and push the buttons off-screen.
+const chunkRunes = 80
+
+type tok struct {
+	s  string
+	nl bool
+}
+
+// tokenize turns s into display tokens. Everything that is not an ordinary
+// printable rune or a plain space becomes a visible marker, so bidi
+// controls, zero-width and invisible characters, control characters and
+// invalid UTF-8 cannot disguise the text. The marker brackets themselves are
+// marked too, so input cannot forge a marker. With multiline, a newline is a
+// line-break token; otherwise it is a marker.
+func tokenize(s string, multiline bool) []tok {
+	var out []tok
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		switch {
+		case r == utf8.RuneError && size == 1:
+			out = append(out, tok{s: fmt.Sprintf("⟦0x%02X⟧", s[i])})
+		case r == '\n' && multiline:
+			out = append(out, tok{nl: true})
+		case r == '\t':
+			out = append(out, tok{s: "⟦TAB⟧"})
+		case r == ' ':
+			out = append(out, tok{s: " "})
+		case r == '⟦' || r == '⟧' || !unicode.IsPrint(r):
+			out = append(out, tok{s: fmt.Sprintf("⟦U+%04X⟧", r)})
+		default:
+			out = append(out, tok{s: string(r)})
+		}
+		i += size
+	}
+	return out
+}
+
+// plainText is the single-line sanitized form of s; escape it when rendering.
+func plainText(s string) string {
+	var b strings.Builder
+	for _, t := range tokenize(s, false) {
+		b.WriteString(t.s)
+	}
+	return b.String()
+}
+
+// valueHTML renders an untrusted fact value as complete, escaped HTML: text
+// is sanitized by tokenize, every token is HTML-escaped, spaces that HTML
+// would collapse or hide (runs, line edges) are written as &nbsp;, lines are
+// joined with <br> and lines are cut into chunks of at most chunkRunes runes
+// joined with <wbr>. The only unescaped markup is the <br>, <wbr> and &nbsp;
+// emitted here, which is why this is the one place that returns template.HTML.
+func valueHTML(s string) template.HTML {
+	var lines [][]tok
+	var cur []tok
+	for _, t := range tokenize(s, true) {
+		if t.nl {
+			lines = append(lines, cur)
+			cur = nil
+			continue
+		}
+		cur = append(cur, t)
+	}
+	lines = append(lines, cur)
+	var b strings.Builder
+	for li, line := range lines {
+		if li > 0 {
+			b.WriteString("<br>")
+		}
+		n := 0
+		for i, t := range line {
+			w := utf8.RuneCountInString(t.s)
+			if n > 0 && n+w > chunkRunes {
+				b.WriteString("<wbr>")
+				n = 0
+			}
+			n += w
+			if t.s == " " && (i == 0 || i == len(line)-1 || line[i-1].s == " " || line[i+1].s == " ") {
+				b.WriteString("&nbsp;")
+				continue
+			}
+			b.WriteString(template.HTMLEscapeString(t.s))
+		}
+	}
+	return template.HTML(b.String())
 }

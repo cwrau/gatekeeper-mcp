@@ -178,6 +178,9 @@ func TestPageRendersFullDescEscaped(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d", rec.Code)
 	}
+	if !strings.Contains(strings.ReplaceAll(body, "<wbr>", ""), long) {
+		t.Error("long value not rendered complete")
+	}
 	assertSecurityHeaders(t, "200 page", rec)
 	if ct := rec.Header().Get("Content-Type"); ct != "text/html; charset=utf-8" {
 		t.Errorf("content-type = %q", ct)
@@ -192,10 +195,10 @@ func TestPageRendersFullDescEscaped(t *testing.T) {
 		"&lt;img src=x onerror=alert(1)&gt;",
 		"&#39;single&#39;",
 		"&#34;&gt;&lt;img",
-		"line1\nline2\r\n&lt;end&gt;",
+		"line1<br>line2⟦U+000D⟧<br>&lt;end&gt;",
 		"git_push&lt;b&gt;",
 		"key&lt;with&gt;&#34;markup&#34;&amp;",
-		long, // complete, not truncated
+		"long (102400 chars)",
 		"Approval " + h.ID,
 		"Session sess-1",
 		e.clock.Now().Add(time.Minute).UTC().Format(time.RFC3339),
@@ -911,5 +914,200 @@ func TestValidSecret(t *testing.T) {
 		if validSecret(bad) {
 			t.Errorf("%q accepted", bad)
 		}
+	}
+}
+
+func TestValueHTMLEscapesAttackerMarkup(t *testing.T) {
+	in := "<wbr><br></td></table><script>alert(1)</script>&amp;\"'"
+	got := string(valueHTML(in))
+	want := "&lt;wbr&gt;&lt;br&gt;&lt;/td&gt;&lt;/table&gt;&lt;script&gt;alert(1)&lt;/script&gt;&amp;amp;&#34;&#39;"
+	if got != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+	for _, raw := range []string{"<wbr>", "<br>", "</td>", "<script>"} {
+		if strings.Contains(got, raw) {
+			t.Errorf("raw %q survived", raw)
+		}
+	}
+}
+
+func TestValueHTMLMarkersForDangerousRunes(t *testing.T) {
+	for _, tc := range []struct{ name, in, want string }{
+		{"RLO", "a\u202etxt.exe", "a⟦U+202E⟧txt.exe"},
+		{"LRI", "\u2066", "⟦U+2066⟧"},
+		{"RLI", "\u2067", "⟦U+2067⟧"},
+		{"FSI", "\u2068", "⟦U+2068⟧"},
+		{"PDI", "\u2069", "⟦U+2069⟧"},
+		{"ZWSP", "a\u200bb", "a⟦U+200B⟧b"},
+		{"ZWJ", "a\u200db", "a⟦U+200D⟧b"},
+		{"BOM", "\ufeffx", "⟦U+FEFF⟧x"},
+		{"LS", "a\u2028b", "a⟦U+2028⟧b"},
+		{"PS", "a\u2029b", "a⟦U+2029⟧b"},
+		{"ESC", "\x1b[2J", "⟦U+001B⟧[2J"},
+		{"NUL", "a\x00b", "a⟦U+0000⟧b"},
+		{"DEL", "a\x7fb", "a⟦U+007F⟧b"},
+		{"CR", "a\rb", "a⟦U+000D⟧b"},
+		{"tab", "a\tb", "a⟦TAB⟧b"},
+		{"NBSP", "a\u00a0b", "a⟦U+00A0⟧b"},
+		{"ideographic space", "a\u3000b", "a⟦U+3000⟧b"},
+		{"invalid byte", "a\xffb", "a⟦0xFF⟧b"},
+		{"encoded surrogate", "\xed\xa0\x80", "⟦0xED⟧⟦0xA0⟧⟦0x80⟧"},
+		{"truncated sequence", "\xe2\x82", "⟦0xE2⟧⟦0x82⟧"},
+		{"private use", "\ue000", "⟦U+E000⟧"},
+		{"unassigned", "\U000e0080", "⟦U+E0080⟧"},
+		{"forged marker brackets", "⟦U+202E⟧", "⟦U+27E6⟧U+202E⟦U+27E7⟧"},
+		{"combining kept", "e\u0301 a\u0308", "e\u0301 a\u0308"},
+		{"CJK kept", "日本語", "日本語"},
+		{"emoji kept", "🚀✅", "🚀✅"},
+		{"newline is br", "a\nb", "a<br>b"},
+		{"spaces", "a   b", "a&nbsp;&nbsp;&nbsp;b"},
+		{"single space kept", "a b", "a b"},
+		{"edge spaces", " a ", "&nbsp;a&nbsp;"},
+		{"space before newline", "a \nb", "a&nbsp;<br>b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := string(valueHTML(tc.in)); got != tc.want {
+				t.Fatalf("valueHTML(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+	// The same function renders keys, tool, ids on one line: newline is a marker there.
+	if got := plainText("a\nb\u202e"); got != "a⟦U+000A⟧b⟦U+202E⟧" {
+		t.Fatalf("plainText = %q", got)
+	}
+}
+
+func TestPageNeverContainsRawDangerousRunes(t *testing.T) {
+	e := newPageEnv(t, 1000)
+	evil := "a\u202etxt.exe\u200b\u200d\ufeff\u2028\u2029\u2066\u2067\u2068\u2069\x1b[2J\x00\x7f\xffend"
+	d := Desc{Tool: "tool" + evil, Facts: map[string]string{"key" + evil: "val" + evil}}
+	e.m.Create("sess"+evil, 1, d)
+	secret := secretOf(t, e.fn.last(t), pageBase)
+	rec := serve(e.h, getReq("/a/"+secret))
+	body := rec.Body.String()
+	if rec.Code != 200 {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	for _, r := range "\u202e\u200b\u200d\ufeff\u2028\u2029\u2066\u2067\u2068\u2069\x1b\x00\x7f\xff" {
+		if strings.ContainsRune(body, r) {
+			t.Errorf("raw %U in body", r)
+		}
+	}
+	for _, b := range []byte{0x1b, 0x00, 0x7f, 0xff} {
+		if strings.IndexByte(body, b) >= 0 {
+			t.Errorf("raw byte 0x%02X in body", b)
+		}
+	}
+	marked := "a⟦U+202E⟧txt.exe⟦U+200B⟧⟦U+200D⟧⟦U+FEFF⟧⟦U+2028⟧⟦U+2029⟧⟦U+2066⟧⟦U+2067⟧⟦U+2068⟧⟦U+2069⟧⟦U+001B⟧[2J⟦U+0000⟧⟦U+007F⟧⟦0xFF⟧end"
+	// html/template writes "+" as &#43; in text context; same rendered text.
+	enc := strings.ReplaceAll(marked, "+", "&#43;")
+	flat := strings.ReplaceAll(body, "<wbr>", "")
+	for _, want := range []string{"<h1>tool" + enc + "</h1>", "Session sess" + enc + "</p>", "<th>key" + enc + " (", "<td>val" + marked + "</td>"} {
+		if !strings.Contains(flat, want) {
+			t.Errorf("body lacks %q", want)
+		}
+	}
+}
+
+func TestLongValueIsChunkedCompleteAndAfterFormOrder(t *testing.T) {
+	e := newPageEnv(t, 1000)
+	const n = 100 << 10
+	long := strings.Repeat("abcdefghij", n/10) // one 100 KiB token
+	_, _, path := e.create(t, Desc{Tool: "t", Facts: map[string]string{"big": long, "z-last": "tail"}})
+	body := serve(e.h, getReq(path)).Body.String()
+	if strings.Contains(body, "<pre") {
+		t.Error("<pre> in page")
+	}
+	if !strings.Contains(body, "big (102400 chars)") || !strings.Contains(body, "z-last (4 chars)") {
+		t.Error("length display missing")
+	}
+	start := strings.Index(body, "<td>abcdefghij")
+	end := strings.Index(body[start:], "</td>")
+	if start < 0 || end < 0 {
+		t.Fatal("value cell not found")
+	}
+	cell := body[start+len("<td>") : start+end]
+	chunks := strings.Split(cell, "<wbr>")
+	total := 0
+	for i, c := range chunks {
+		l := len([]rune(c))
+		if l > chunkRunes {
+			t.Fatalf("chunk %d has %d runes", i, l)
+		}
+		total += l
+	}
+	if total != n || strings.Join(chunks, "") != long {
+		t.Fatalf("rendered %d runes, want %d complete", total, n)
+	}
+	if want := (n + chunkRunes - 1) / chunkRunes; len(chunks) != want {
+		t.Fatalf("chunks = %d, want %d", len(chunks), want)
+	}
+	form := strings.Index(body, "<form")
+	if form < strings.LastIndex(body, "</td>") || form < strings.Index(body, "tail") {
+		t.Error("form is not rendered after all facts")
+	}
+}
+
+func TestChunkingNeverSplitsMarkerOrEscape(t *testing.T) {
+	in := strings.Repeat("a", 79) + "\u202e" + strings.Repeat("<", 79) + "&"
+	got := string(valueHTML(in))
+	for _, c := range strings.Split(got, "<wbr>") {
+		if strings.Count(c, "⟦") != strings.Count(c, "⟧") {
+			t.Errorf("marker split across chunks: %q", c)
+		}
+		if strings.Contains(c, "&") && !regexp.MustCompile(`^(?:[^&]|&(?:lt|gt|amp|#34|#39|nbsp);)*$`).MatchString(c) {
+			t.Errorf("entity split: %q", c)
+		}
+	}
+	if !strings.Contains(got, "<wbr>") {
+		t.Fatal("no chunking happened")
+	}
+}
+
+func TestRateLimiterSweepIsThrottledButReclaims(t *testing.T) {
+	l := NewRateLimiter(1, 80*time.Second) // window/8 = 10s
+	l.maxKeys = 2
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	at := func(d time.Duration) { l.now = func() time.Time { return t0.Add(d) } }
+	at(0)
+	if !l.Allow("A") || !l.Allow("B") {
+		t.Fatal("setup")
+	}
+	at(75 * time.Second)
+	if l.Allow("C") { // full of live windows; sweeps (first), frees nothing
+		t.Fatal("C admitted while full")
+	}
+	at(81 * time.Second) // A, B expired, but last sweep was only 6s ago
+	if l.Allow("C") {
+		t.Fatal("sweep was not throttled")
+	}
+	if len(l.entries) != 2 {
+		t.Fatalf("entries = %d, want 2 (no sweep yet)", len(l.entries))
+	}
+	at(86 * time.Second) // 11s since last sweep: reclaimed
+	if !l.Allow("C") {
+		t.Fatal("expired windows not reclaimed after throttle interval")
+	}
+	if _, kept := l.entries["A"]; kept || len(l.entries) != 1 {
+		t.Fatalf("entries after sweep = %v", l.entries)
+	}
+}
+
+func TestRateLimitKeyHeaderListIsUsedAsGiven(t *testing.T) {
+	h := newPageEnv(t, 1).m.PageHandler(NewRateLimiter(1, time.Hour), "X-Forwarded-For")
+	do := func(remote, xff string) int {
+		return serve(h, req{method: "GET", path: "/a/garbage", remote: remote, header: map[string]string{"X-Forwarded-For": xff}}).Code
+	}
+	if c := do("10.0.0.1:1", "1.2.3.4, 5.6.7.8"); c != 404 {
+		t.Fatalf("first = %d", c)
+	}
+	if c := do("10.0.0.2:1", "1.2.3.4, 5.6.7.8"); c != 429 {
+		t.Fatalf("same list, other remote = %d, want 429 (keyed as given)", c)
+	}
+	if c := do("10.0.0.1:1", "1.2.3.4"); c != 404 {
+		t.Fatalf("list element alone shares bucket with list: %d (value must not be split)", c)
+	}
+	if c := do("10.0.0.1:1", "1.2.3.4, 9.9.9.9"); c != 404 {
+		t.Fatalf("different list = %d", c)
 	}
 }
