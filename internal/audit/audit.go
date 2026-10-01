@@ -41,6 +41,9 @@ type writer interface {
 	Chmod(mode os.FileMode) error
 }
 
+// mkdir is a seam so tests can simulate a concurrent directory creation.
+var mkdir = os.Mkdir
+
 type Log struct {
 	mu      sync.Mutex
 	w       writer
@@ -83,21 +86,16 @@ func Open(path string) (*Log, error) {
 		// This works correctly under restrictive umasks (e.g., 0o277).
 		for i := len(toCreate) - 1; i >= 0; i-- {
 			dir := toCreate[i]
-			if err := os.Mkdir(dir, 0o700); err != nil {
-				// Mkdir failed; check if it's because parent doesn't exist or perms
-				if _, err := os.Stat(dir); err == nil {
-					// Directory exists now, chmod it
-					if err := os.Chmod(dir, 0o700); err != nil {
-						return nil, fmt.Errorf("chmod audit directory %q: %w", dir, err)
-					}
-				} else {
-					return nil, fmt.Errorf("mkdir audit directory %q: %w", dir, err)
+			if err := mkdir(dir, 0o700); err != nil {
+				if errors.Is(err, os.ErrExist) {
+					// Someone else created it concurrently; never chmod a directory we did not create.
+					return nil, fmt.Errorf("audit directory %q was created concurrently: %w", dir, err)
 				}
-			} else {
-				// Mkdir succeeded; explicitly chmod to be umask-independent
-				if err := os.Chmod(dir, 0o700); err != nil {
-					return nil, fmt.Errorf("chmod audit directory %q: %w", dir, err)
-				}
+				return nil, fmt.Errorf("mkdir audit directory %q: %w", dir, err)
+			}
+			// Mkdir succeeded; explicitly chmod to be umask-independent
+			if err := os.Chmod(dir, 0o700); err != nil {
+				return nil, fmt.Errorf("chmod audit directory %q: %w", dir, err)
 			}
 		}
 	} else {

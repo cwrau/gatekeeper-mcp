@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -254,6 +255,127 @@ func TestOpenAcceptsPreExistingPrivateDir(t *testing.T) {
 	}
 	if closeErr := l.Close(); closeErr != nil {
 		t.Fatalf("Close error: %v", closeErr)
+	}
+}
+
+func TestOpenExistingDirPermissionMask(t *testing.T) {
+	cases := []struct {
+		mode   os.FileMode
+		accept bool
+	}{
+		{0o750, false},
+		{0o705, false},
+		{0o710, false},
+		{0o770, false},
+		{0o701, false},
+		{0o755, false},
+		{0o700, true},
+		{0o500, true},
+		{0o600, true},
+		{0o300, true},
+	}
+	for _, tc := range cases {
+		t.Run(fmt.Sprintf("%o", tc.mode), func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "d")
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(dir, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := os.Chmod(dir, 0o700); err != nil {
+					t.Errorf("cleanup chmod: %v", err)
+				}
+			})
+
+			l, err := Open(filepath.Join(dir, "audit.jsonl"))
+			if tc.accept {
+				if tc.mode&0o300 != 0o300 {
+					// Owner lacks write or search permission; creating the file may legitimately fail
+					// (unless root), so only the permission-mask verdict matters here.
+					if err != nil && strings.Contains(err.Error(), "accessible by group or others") {
+						t.Fatalf("mode %o wrongly rejected: %v", tc.mode, err)
+					}
+				} else if err != nil {
+					t.Fatalf("mode %o should be accepted: %v", tc.mode, err)
+				}
+				if err == nil {
+					if closeErr := l.Close(); closeErr != nil {
+						t.Fatal(closeErr)
+					}
+				}
+				return
+			}
+			if err == nil {
+				l.Close()
+				t.Fatalf("mode %o should be rejected", tc.mode)
+			}
+			if !strings.Contains(err.Error(), "accessible by group or others") || !strings.Contains(err.Error(), dir) {
+				t.Fatalf("mode %o: unexpected error: %v", tc.mode, err)
+			}
+		})
+	}
+}
+
+func TestOpenMkdirErrorReturnedAndNamesDir(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("running as root, EACCES cannot be provoked")
+	}
+	parent := t.TempDir()
+	if err := os.Chmod(parent, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chmod(parent, 0o700); err != nil {
+			t.Errorf("cleanup chmod: %v", err)
+		}
+	})
+
+	target := filepath.Join(parent, "newdir")
+	_, err := Open(filepath.Join(target, "audit.jsonl"))
+	if err == nil {
+		t.Fatal("expected mkdir error")
+	}
+	if !errors.Is(err, syscall.EACCES) {
+		t.Fatalf("expected EACCES, got %v", err)
+	}
+	if !strings.Contains(err.Error(), target) {
+		t.Fatalf("error should name %q, got %v", target, err)
+	}
+}
+
+func TestOpenRaceCreatedDirIsNotChmodded(t *testing.T) {
+	old := mkdir
+	t.Cleanup(func() { mkdir = old })
+	// Simulate someone else winning the race: the directory appears with 0755 just before our Mkdir.
+	mkdir = func(path string, perm os.FileMode) error {
+		if err := os.Mkdir(path, 0o755); err != nil {
+			t.Errorf("race setup mkdir: %v", err)
+		}
+		if err := os.Chmod(path, 0o755); err != nil {
+			t.Errorf("race setup chmod: %v", err)
+		}
+		return old(path, perm)
+	}
+
+	dir := filepath.Join(t.TempDir(), "raced")
+	_, err := Open(filepath.Join(dir, "audit.jsonl"))
+	if err == nil {
+		t.Fatal("expected error when directory was created concurrently")
+	}
+	if !errors.Is(err, os.ErrExist) {
+		t.Fatalf("expected os.ErrExist, got %v", err)
+	}
+	if !strings.Contains(err.Error(), dir) {
+		t.Fatalf("error should name %q, got %v", dir, err)
+	}
+	fi, statErr := os.Stat(dir)
+	if statErr != nil {
+		t.Fatal(statErr)
+	}
+	if fi.Mode().Perm() != 0o755 {
+		t.Fatalf("raced directory was chmodded: %v", fi.Mode().Perm())
 	}
 }
 
@@ -672,13 +794,18 @@ func TestConcurrentWrites(t *testing.T) {
 	wg.Wait()
 
 	// Verify seam recorded exactly one Write call per record
-	if seam.callCount != numGoroutines {
-		t.Fatalf("expected %d Write calls, got %d", numGoroutines, seam.callCount)
+	seam.mu.Lock()
+	for _, v := range seam.violations {
+		t.Errorf("recordingWriter violation: %s", v)
+	}
+	seam.mu.Unlock()
+	if got := seam.callCount.Load(); got != int64(numGoroutines) {
+		t.Errorf("expected %d Write calls, got %d", numGoroutines, got)
 	}
 
 	// Verify concurrent entry never exceeded 1
-	if seam.maxConcurrent > 1 {
-		t.Fatalf("detected concurrent Write entries: max=%d", seam.maxConcurrent)
+	if got := seam.maxConcurrent.Load(); got > 1 {
+		t.Errorf("detected concurrent Write entries: max=%d in-flight", got)
 	}
 
 	// Verify all lines are complete and parseable
@@ -713,67 +840,92 @@ func TestConcurrentWriteAndClose(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var wg sync.WaitGroup
-	wg.Add(101)
-	var writeErrors []error
-	var mu sync.Mutex
-	closeStarted := make(chan struct{})
+	const (
+		numWriters    = 20
+		closeAfterN   = 50
+		maxPerWriter  = 1000000
+		writerSuccess = "r-concurrent"
+	)
 
-	// 100 goroutines writing
-	for i := 0; i < 100; i++ {
-		go func(id int) {
+	var (
+		wg         sync.WaitGroup
+		successes  atomic.Int64
+		reached    = make(chan struct{})
+		reachOnce  sync.Once
+		mu         sync.Mutex
+		finalErrs  []error // the error that ended each writer's loop
+		unexpected []error // writer errors seen that are not os.ErrClosed
+	)
+
+	wg.Add(numWriters)
+	for i := 0; i < numWriters; i++ {
+		go func() {
 			defer wg.Done()
-			err := l.Write(Record{RequestID: "r-concurrent"})
-			if err != nil {
-				mu.Lock()
-				writeErrors = append(writeErrors, err)
-				mu.Unlock()
+			for n := 0; n < maxPerWriter; n++ {
+				err := l.Write(Record{RequestID: writerSuccess})
+				if err != nil {
+					mu.Lock()
+					finalErrs = append(finalErrs, err)
+					if !errors.Is(err, os.ErrClosed) {
+						unexpected = append(unexpected, err)
+					}
+					mu.Unlock()
+					return
+				}
+				if successes.Add(1) >= closeAfterN {
+					reachOnce.Do(func() { close(reached) })
+				}
 			}
-		}(i)
+		}()
 	}
 
-	// 1 goroutine closing (deterministic: waits for some writes to happen via channel)
-	go func() {
-		defer wg.Done()
-		<-closeStarted
-		l.Close()
-	}()
-
-	// Let writes start, then signal to close
-	time.Sleep(time.Millisecond)
-	close(closeStarted)
-
+	// Close only after at least closeAfterN writes succeeded; no sleeps.
+	<-reached
+	if err := l.Close(); err != nil {
+		t.Fatalf("first Close returned error: %v", err)
+	}
 	wg.Wait()
 
-	// Check any pre-close write errors
-	for _, err := range writeErrors {
-		if err != nil && !errors.Is(err, os.ErrClosed) {
-			t.Errorf("unexpected pre-close write error: %v", err)
+	mu.Lock()
+	for _, err := range unexpected {
+		t.Errorf("write error is neither nil nor os.ErrClosed: %v", err)
+	}
+	if len(finalErrs) != numWriters {
+		t.Errorf("expected every writer to end with os.ErrClosed, %d of %d did", len(finalErrs), numWriters)
+	}
+	mu.Unlock()
+
+	// Writes after Close must report os.ErrClosed.
+	for i := 0; i < 3; i++ {
+		if err := l.Write(Record{RequestID: "post-close"}); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("write after close: expected os.ErrClosed, got %v", err)
 		}
 	}
 
-	// Any post-close writes should error
-	err = l.Write(Record{RequestID: "post-close"})
-	if !errors.Is(err, os.ErrClosed) {
-		t.Fatalf("expected os.ErrClosed after close, got %v", err)
-	}
-
-	// Verify file contains only complete parseable lines
+	// File contains only complete parseable lines, none from post-close writes.
 	f, err := os.Open(p)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer f.Close()
 
+	lines := int64(0)
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		var r Record
 		if err := json.Unmarshal(sc.Bytes(), &r); err != nil {
-			t.Fatalf("file contains unparseable line: %v", err)
+			t.Fatalf("file contains unparseable line %d: %v", lines+1, err)
 		}
+		if r.RequestID != writerSuccess {
+			t.Fatalf("unexpected record %q in file", r.RequestID)
+		}
+		lines++
 	}
 	if err := sc.Err(); err != nil {
 		t.Fatal(err)
+	}
+	if lines != successes.Load() {
+		t.Fatalf("file has %d lines, but %d writes succeeded", lines, successes.Load())
 	}
 }
 
@@ -871,13 +1023,30 @@ func TestWritePartialWithTruncateFailure(t *testing.T) {
 		t.Fatal("expected write to fail")
 	}
 
-	// Second write should return the poisoned error
+	// Poisoned second Write must return the exact sticky error and leave the file untouched.
+	before, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failw := l.w.(*failingWriter)
+	callsBefore := failw.callCount
+
 	stickyErr := l.Write(Record{RequestID: "r2"})
 	if stickyErr == nil {
 		t.Fatalf("expected poisoned log to error")
 	}
+	if stickyErr != firstErr {
+		t.Errorf("second Write must return the sticky error from the first failure:\n first:  %v\n second: %v", firstErr, stickyErr)
+	}
+	after, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Errorf("poisoned Write modified the file: before %q, after %q", before, after)
+	}
 
-	// Verify both errors wrap the injected errors
+	// Verify the error wraps both injected errors
 	if !errors.Is(firstErr, errInjectedWrite) {
 		t.Errorf("first error should be errInjectedWrite: %v", firstErr)
 	}
@@ -885,22 +1054,60 @@ func TestWritePartialWithTruncateFailure(t *testing.T) {
 		t.Errorf("first error should be errInjectedTruncate: %v", firstErr)
 	}
 
-	// Sticky error should be identical to first error (stored in Log)
-	if !errors.Is(stickyErr, errInjectedWrite) {
-		t.Errorf("sticky error should be errInjectedWrite: %v", stickyErr)
+	// The seam must not be called again by the poisoned Write
+	if failw.callCount != callsBefore {
+		t.Fatalf("poisoned Write reached the writer: calls before=%d, after=%d", callsBefore, failw.callCount)
 	}
-	if !errors.Is(stickyErr, errInjectedTruncate) {
-		t.Errorf("sticky error should be errInjectedTruncate: %v", stickyErr)
-	}
-
-	// Verify the seam was NOT called again (only once during poisoning)
-	failw := l.w.(*failingWriter)
-	if failw.callCount > 1 {
-		t.Fatalf("expected 1 Write call to seam, got %d", failw.callCount)
-	}
-
 	if closeErr := l.Close(); closeErr != nil {
 		t.Fatalf("Close error: %v", closeErr)
+	}
+}
+
+// TestShortWriteNilErrorWithTruncateSuccess covers n < len with a nil error when truncate succeeds.
+func TestShortWriteNilErrorWithTruncateSuccess(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "sub", "short_write_ok.jsonl")
+	l, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Write(Record{RequestID: "r1"}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	realWriter := l.w
+	l.w = &failingWriter{w: realWriter, shortWrite: true}
+
+	err = l.Write(Record{RequestID: "r2"})
+	if err == nil {
+		t.Fatal("expected error from short write")
+	}
+	if !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("error should wrap io.ErrShortWrite, got: %v", err)
+	}
+	if strings.Contains(err.Error(), "%!") {
+		t.Errorf("error message contains fmt placeholder (nil wrap): %v", err)
+	}
+
+	// The partial bytes written by the short write must be truncated away.
+	after, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatalf("file not truncated back: before %q, after %q", before, after)
+	}
+
+	// Log is not poisoned: next write works.
+	l.w = realWriter
+	if err := l.Write(Record{RequestID: "r3"}); err != nil {
+		t.Fatalf("write after recovered short write: %v", err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -941,32 +1148,46 @@ func TestShortWriteNilErrorWithTruncateFailure(t *testing.T) {
 	}
 }
 
-// recordingWriter records Write calls and detects concurrent entry
+// recordingWriter records Write calls and detects concurrent entry. It never panics: payload
+// violations are collected and asserted by the test after all goroutines finished.
 type recordingWriter struct {
 	w             writer
-	callCount     int
-	inFlight      atomic.Int32
-	maxConcurrent int32
+	callCount     atomic.Int64
+	inFlight      atomic.Int64
+	maxConcurrent atomic.Int64
+
+	mu         sync.Mutex
+	violations []string
+}
+
+func (r *recordingWriter) violate(format string, args ...any) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.violations = append(r.violations, fmt.Sprintf(format, args...))
 }
 
 func (r *recordingWriter) Write(b []byte) (int, error) {
-	r.inFlight.Add(1)
+	current := r.inFlight.Add(1)
 	defer r.inFlight.Add(-1)
 
-	current := r.inFlight.Load()
-	if current > r.maxConcurrent {
-		r.maxConcurrent = current
+	for {
+		prev := r.maxConcurrent.Load()
+		if current <= prev || r.maxConcurrent.CompareAndSwap(prev, current) {
+			break
+		}
 	}
 
-	r.callCount++
+	r.callCount.Add(1)
 
-	// Assert: each Write call's payload ends with exactly one '\n' and contains no other '\n'
+	// Each Write call's payload must end with exactly one '\n' and contain no other '\n'.
 	if len(b) == 0 || b[len(b)-1] != '\n' {
-		panic("recordingWriter: Write call does not end with newline")
+		r.violate("payload does not end with newline: %q", b)
+	} else if bytes.Count(b[:len(b)-1], []byte{'\n'}) > 0 {
+		r.violate("payload contains inner newline: %q", b)
 	}
-	if bytes.Count(b[:len(b)-1], []byte{'\n'}) > 0 {
-		panic("recordingWriter: Write call contains newline inside data")
-	}
+
+	// Give other goroutines a chance to enter if the log failed to serialize writes.
+	runtime.Gosched()
 
 	return r.w.Write(b)
 }
@@ -1002,8 +1223,8 @@ func (f *failingWriter) Write(b []byte) (int, error) {
 	f.callCount++
 
 	if f.shortWrite {
-		// Return short write with nil error
-		return len(b) - 1, nil
+		// Really write all but the last byte, then report the short count with a nil error.
+		return f.w.Write(b[:len(b)-1])
 	}
 
 	toWrite := len(b)
