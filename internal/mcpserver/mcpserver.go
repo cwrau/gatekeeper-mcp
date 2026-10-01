@@ -18,20 +18,47 @@ import (
 	"github.com/cwrau/gatekeeper-mcp/internal/tools"
 )
 
-// maxBodyBytes caps every request body.
-const maxBodyBytes = 1 << 20
+const (
+	// maxBodyBytes caps every request body.
+	maxBodyBytes = 1 << 20
+	// Version is the server version announced to MCP clients.
+	Version = "0.1.0"
+)
 
 type ctxKey struct{}
 
 // Handler serves the MCP endpoint. Checks run in this order for every method:
 // Origin (403), bearer auth (401), method (405), body size (413).
+//
+// Handler works on a copy of d. If d.AllRoots is nil it is set to the host roots
+// of all sessions currently in the store, so the shadow-directory reachability
+// check sees every session's roots.
 func Handler(d *tools.Deps, sessions *session.Store) http.Handler {
-	sdk := mcp.NewStreamableHTTPHandler(serverFor(d), &mcp.StreamableHTTPOptions{
+	deps := *d
+	if deps.AllRoots == nil {
+		deps.AllRoots = func() []string { return hostRoots(sessions) }
+	}
+	sdk := mcp.NewStreamableHTTPHandler(serverFor(&deps), &mcp.StreamableHTTPOptions{
+		// The SDK's localhost check rejects a loopback connection carrying a
+		// non-localhost Host header, which is what the sandbox sends when it
+		// reaches the host via host.docker.internal. Origin rejection and the
+		// bearer token cover DNS rebinding.
+		DisableLocalhostProtection:   true,
 		Stateless:                    true,
 		MaxRequestBodyBytes:          maxBodyBytes,
 		PropagateRequestCancellation: true,
 	})
 	return noOrigin(auth(sessions, postOnly(limitBody(sdk))))
+}
+
+func hostRoots(sessions *session.Store) []string {
+	var roots []string
+	for _, s := range sessions.List() {
+		for _, p := range s.PathMap {
+			roots = append(roots, p.Host)
+		}
+	}
+	return roots
 }
 
 // serverFor builds the per-request server from the session auth put in the
@@ -94,7 +121,8 @@ func unauthorized(w http.ResponseWriter) {
 }
 
 // postOnly lets only POST reach the SDK: the stateless transport has no use for
-// GET (SSE) or DELETE.
+// GET (SSE) or DELETE. Defence in depth: the SDK also answers 405, except for
+// DELETE under MCPGODEBUG=allowsessionsinstateless=1, which it would accept.
 func postOnly(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -152,21 +180,24 @@ func addTool[In any](s *mcp.Server, b bound, name, desc string, fn func(context.
 	mcp.AddTool(s, &mcp.Tool{Name: name, Description: desc}, guard(name, b, fn))
 }
 
-const approvalNote = " Routine actions run immediately and notify the user; protected, force or otherwise dangerous actions block until the user approves out-of-band (the call may take up to the approval timeout). The sandbox never holds credentials."
+const policyNote = " Depending on the host's policy this runs immediately, runs and notifies the user, or waits for out-of-band user approval (the call may take minutes). The sandbox never holds credentials."
 
 func newServer(d *tools.Deps, b bound) *mcp.Server {
-	s := mcp.NewServer(&mcp.Implementation{Name: "gatekeeper-mcp", Version: "0.1.0"}, nil)
-	addTool(s, b, "git_commit",
-		"Commit the already-staged changes of a repository, signed on the host."+approvalNote, d.GitCommit)
+	s := mcp.NewServer(&mcp.Implementation{Name: "gatekeeper-mcp", Version: Version}, nil)
+	commit := "Commit the already-staged changes of a repository; the commit is not signed."
+	if d.Sign {
+		commit = "Commit the already-staged changes of a repository; the commit is signed on the host."
+	}
+	addTool(s, b, "git_commit", commit+policyNote, d.GitCommit)
 	addTool(s, b, "git_push",
-		"Push a local branch to the same-named branch of a configured remote."+approvalNote, d.GitPush)
+		"Push a local branch to the same-named branch of a configured remote."+policyNote, d.GitPush)
 	addTool(s, b, "git_fetch",
-		"Fetch all branches of a configured remote into refs/remotes/<remote>/."+approvalNote, d.GitFetch)
+		"Fetch all branches of a configured remote into refs/remotes/<remote>/."+policyNote, d.GitFetch)
 	addTool(s, b, "pr_create",
-		"Open a GitHub pull request or GitLab merge request against a configured remote's repository."+approvalNote, d.PRCreate)
+		"Open a GitHub pull request or GitLab merge request against a configured remote's repository."+policyNote, d.PRCreate)
 	addTool(s, b, "pr_comment",
-		"Comment on a pull request or merge request."+approvalNote, d.PRComment)
+		"Comment on a pull request or merge request."+policyNote, d.PRComment)
 	addTool(s, b, "pr_merge",
-		"Merge a pull request or merge request. Requires an approving review from someone other than the author and the host user on the current head commit."+approvalNote, d.PRMerge)
+		"Merge a pull request or merge request. Requires an approving review from someone other than the author and the host user on the current head commit."+policyNote, d.PRMerge)
 	return s
 }

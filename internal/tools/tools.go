@@ -93,23 +93,23 @@ type FetchInput struct {
 type PRCreateInput struct {
 	RepoPath string `json:"repo_path" jsonschema:"container path of the repository"`
 	Remote   string `json:"remote" jsonschema:"remote whose repository receives the PR/MR"`
-	Title    string `json:"title"`
-	Body     string `json:"body"`
+	Title    string `json:"title" jsonschema:"PR/MR title"`
+	Body     string `json:"body" jsonschema:"PR/MR description"`
 	Base     string `json:"base" jsonschema:"target branch"`
 	Head     string `json:"head" jsonschema:"source branch, or owner:branch for GitHub forks"`
-	Draft    bool   `json:"draft,omitempty"`
+	Draft    bool   `json:"draft,omitempty" jsonschema:"open as a draft"`
 }
 
 type PRCommentInput struct {
-	RepoPath string `json:"repo_path"`
-	Remote   string `json:"remote"`
+	RepoPath string `json:"repo_path" jsonschema:"container path of the repository"`
+	Remote   string `json:"remote" jsonschema:"remote whose repository holds the PR/MR"`
 	Number   int    `json:"number" jsonschema:"PR or MR number"`
-	Body     string `json:"body"`
+	Body     string `json:"body" jsonschema:"comment text"`
 }
 
 type PRMergeInput struct {
-	RepoPath string `json:"repo_path"`
-	Remote   string `json:"remote"`
+	RepoPath string `json:"repo_path" jsonschema:"container path of the repository"`
+	Remote   string `json:"remote" jsonschema:"remote whose repository holds the PR/MR"`
 	Number   int    `json:"number" jsonschema:"PR or MR number"`
 	Method   string `json:"method" jsonschema:"merge, squash or rebase"`
 }
