@@ -115,13 +115,15 @@ func (f *fakeForge) state() (merged, created, commented []string, calls int) {
 	return append([]string(nil), f.merged...), append([]string(nil), f.created...), append([]string(nil), f.commented...), f.approvalCalls
 }
 
-// countingRunner counts every git invocation that goes through gitexec; before,
-// if set, runs ahead of each invocation with its git subcommand.
+// countingRunner counts every git invocation that goes through gitexec; before
+// and after, if set, run around each invocation with its git subcommand.
 type countingRunner struct {
 	n      atomic.Int32
 	mu     sync.Mutex
 	before func(sub string)
+	after  func(sub string)
 	subs   []string
+	argv   [][]string
 }
 
 func (c *countingRunner) Run(ctx context.Context, dir string, env []string, name string, args ...string) (gitexec.Result, error) {
@@ -129,12 +131,30 @@ func (c *countingRunner) Run(ctx context.Context, dir string, env []string, name
 	sub := subcommand(args)
 	c.mu.Lock()
 	c.subs = append(c.subs, sub)
-	before := c.before
+	c.argv = append(c.argv, append([]string(nil), args...))
+	before, after := c.before, c.after
 	c.mu.Unlock()
 	if before != nil {
 		before(sub)
 	}
-	return gitexec.OSRunner{}.Run(ctx, dir, env, name, args...)
+	res, err := gitexec.OSRunner{}.Run(ctx, dir, env, name, args...)
+	if after != nil {
+		after(sub)
+	}
+	return res, err
+}
+
+// argsOf returns the full argument lists of every invocation of sub.
+func (c *countingRunner) argsOf(sub string) [][]string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out [][]string
+	for i, s := range c.subs {
+		if s == sub {
+			out = append(out, c.argv[i])
+		}
+	}
+	return out
 }
 
 func (c *countingRunner) subcommands() []string {
@@ -156,19 +176,21 @@ func subcommand(args []string) string {
 }
 
 type fixture struct {
-	deps    *Deps
-	cfg     *policy.Config
-	sess    session.Session
-	root    string
-	hostDir string
-	home    string
-	bare    string
-	upBare  string
-	forge   *fakeForge
-	runner  *countingRunner
-	mgr     *approval.Manager
-	notif   *memNotifier
-	auditP  string
+	tamperMu sync.Mutex
+	tampers  []string // OnTamper reasons
+	deps     *Deps
+	cfg      *policy.Config
+	sess     session.Session
+	root     string
+	hostDir  string
+	home     string
+	bare     string
+	upBare   string
+	forge    *fakeForge
+	runner   *countingRunner
+	mgr      *approval.Manager
+	notif    *memNotifier
+	auditP   string
 }
 
 func gitEnv() []string {
@@ -346,6 +368,14 @@ func newFixture(t *testing.T) *fixture {
 	f.deps = &Deps{
 		Gate: g, Policy: func() *policy.Config { return cfg }, Git: f.runner,
 		Forges: map[string]forge.Forge{"github": f.forge}, Sign: false,
+		OnTamper: func(sess session.Session, reason string) {
+			f.tamperMu.Lock()
+			defer f.tamperMu.Unlock()
+			if sess.ID != f.sess.ID {
+				reason = "wrong session " + sess.ID + ": " + reason
+			}
+			f.tampers = append(f.tampers, reason)
+		},
 	}
 	f.sess = session.Session{ID: "s1", Label: "lab", PathMap: []session.PathPair{{Container: "/workspace", Host: f.hostDir}}}
 	return f
@@ -468,4 +498,57 @@ func (f *fixture) assertOutPathFree(t *testing.T, out gate.Output) {
 	t.Helper()
 	f.assertPathFree(t, out.Stdout)
 	f.assertPathFree(t, out.Stderr)
+}
+
+func (f *fixture) tamperReasons() []string {
+	f.tamperMu.Lock()
+	defer f.tamperMu.Unlock()
+	return append([]string(nil), f.tampers...)
+}
+
+func (f *fixture) countTampers() int { return len(f.tamperReasons()) }
+
+// toolRecords returns all audit records of tool in order.
+func (f *fixture) toolRecords(t *testing.T, tool string) []audit.Record {
+	t.Helper()
+	var out []audit.Record
+	for _, r := range f.records(t) {
+		if r.Tool == tool {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// assertTamperHandled checks that exactly one tampering of tool was handled since
+// OnTamper had been called `before` times: the last audit record of tool is the
+// tamper-detected alert, one alert notification was delivered, OnTamper ran once
+// for this session, and nothing of it names a host path.
+func (f *fixture) assertTamperHandled(t *testing.T, tool string, before int) {
+	t.Helper()
+	reasons := f.tamperReasons()
+	if len(reasons) != before+1 {
+		t.Fatalf("OnTamper calls = %q, want exactly one more than %d", reasons, before)
+	}
+	reason := reasons[before]
+	if !strings.HasPrefix(reason, tool+": ") || !strings.Contains(reason, "tampering") {
+		t.Fatalf("OnTamper reason = %q", reason)
+	}
+	f.assertPathFree(t, reason)
+	r := f.lastRecord(t, tool)
+	if r.Phase != "alert" || r.Decision != "tamper-detected" || r.SessionID != f.sess.ID || r.Error != reason {
+		t.Fatalf("tamper audit = %+v", r)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for len(f.notif.byKind("alert")) < before+1 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(20 * time.Millisecond) // a duplicate alert would show up by now
+	alerts := f.notif.byKind("alert")
+	if len(alerts) != before+1 {
+		t.Fatalf("alerts = %+v, want %d", alerts, before+1)
+	}
+	if a := alerts[before]; a.ID != r.RequestID || !strings.Contains(a.Summary, reason) || a.URL != "" {
+		t.Fatalf("alert = %+v", a)
+	}
 }

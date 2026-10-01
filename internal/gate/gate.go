@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cwrau/gatekeeper-mcp/internal/approval"
 	"github.com/cwrau/gatekeeper-mcp/internal/audit"
@@ -29,8 +30,11 @@ const (
 
 const (
 	notifyTimeout = 30 * time.Second
-	// maxInfoInFlight bounds concurrent tier 1 notifications; more are dropped (and logged).
+	// maxInfoInFlight bounds concurrent tier 1 notifications (and, separately, alerts); more are
+	// dropped (and logged).
 	maxInfoInFlight = 8
+	// maxReasonRunes bounds a reject or alert reason in returned errors and audit records.
+	maxReasonRunes = 500
 )
 
 var (
@@ -83,12 +87,14 @@ type Gate struct {
 	ctx      context.Context
 	cancel   context.CancelFunc
 	infoSem  chan struct{}
+	alertSem chan struct{}
 }
 
 func (g *Gate) init() {
 	g.initOnce.Do(func() {
 		g.ctx, g.cancel = context.WithCancel(context.Background())
 		g.infoSem = make(chan struct{}, maxInfoInFlight)
+		g.alertSem = make(chan struct{}, maxInfoInFlight)
 	})
 }
 
@@ -123,9 +129,20 @@ func (g *Gate) write(rec audit.Record) error {
 	return nil
 }
 
+// boundReason cuts s to at most maxReasonRunes runes.
+func boundReason(s string) string {
+	if utf8.RuneCountInString(s) <= maxReasonRunes {
+		return s
+	}
+	const tail = "...[truncated]"
+	return string([]rune(s)[:maxReasonRunes-len(tail)]) + tail
+}
+
 // Reject audits a request refused before it reached the policy (bad input,
 // unsafe repo, failed four-eyes check) and returns the error for the agent.
+// The reason is cut to maxReasonRunes runes in both.
 func (g *Gate) Reject(sess session.Session, tool string, facts map[string]string, reason string) error {
+	reason = boundReason(reason)
 	err := fmt.Errorf("%w: %s", ErrRejected, reason)
 	id, idErr := newRequestID()
 	if idErr != nil {
@@ -136,6 +153,57 @@ func (g *Gate) Reject(sess session.Session, tool string, facts map[string]string
 		Tool: tool, Facts: facts, Tier: policy.Deny.String(), Decision: "denied", Error: reason,
 	})
 	return errors.Join(err, werr)
+}
+
+// Tamper audits a detected change of a repository while it was in use (decision
+// "tamper-detected", reason cut to maxReasonRunes runes) and sends an "alert"
+// notification in the background.
+func (g *Gate) Tamper(sess session.Session, tool string, facts map[string]string, reason string) error {
+	reason = boundReason(reason)
+	id, err := newRequestID()
+	if err != nil {
+		return err
+	}
+	werr := g.write(audit.Record{
+		RequestID: id, Phase: "alert", SessionID: sess.ID, SessionLabel: sess.Label,
+		Tool: tool, Facts: facts, Decision: "tamper-detected", Error: reason,
+	})
+	if g.Notifier != nil {
+		g.init()
+		g.startNotify(g.alertSem, approval.Notification{
+			Kind: "alert", ID: id, Summary: fmt.Sprintf("possible tampering in session %q (%s): %s", sess.Label, tool, reason),
+		})
+	}
+	return werr
+}
+
+// PendingRoom reports, without reserving anything, whether a tier 2 request of
+// sess would currently be refused by a pending cap. Do re-checks under its lock.
+func (g *Gate) PendingRoom(sess session.Session) error {
+	if g.Approval == nil {
+		return errors.New("no approval manager configured")
+	}
+	perSession, global, err := g.caps()
+	if err != nil {
+		return err
+	}
+	return capErr(g.Approval.PendingViews(), sess.ID, perSession, global)
+}
+
+func capErr(views []approval.View, sessionID string, perSession, global int) error {
+	mine := 0
+	for _, v := range views {
+		if v.SessionID == sessionID {
+			mine++
+		}
+	}
+	if mine >= perSession {
+		return fmt.Errorf("%w for this session; wait for a decision", ErrTooManyPending)
+	}
+	if len(views) >= global {
+		return fmt.Errorf("%w; wait for a decision", ErrTooManyPending)
+	}
+	return nil
 }
 
 // decide never returns a permissive tier on an internal problem: a missing
@@ -183,18 +251,8 @@ func (g *Gate) reserveApproval(r Request) (*approval.Handle, error) {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	views := g.Approval.PendingViews()
-	mine := 0
-	for _, v := range views {
-		if v.SessionID == r.Session.ID {
-			mine++
-		}
-	}
-	if mine >= perSession {
-		return nil, fmt.Errorf("%w for this session; wait for a decision", ErrTooManyPending)
-	}
-	if len(views) >= global {
-		return nil, fmt.Errorf("%w; wait for a decision", ErrTooManyPending)
+	if err := capErr(g.Approval.PendingViews(), r.Session.ID, perSession, global); err != nil {
+		return nil, err
 	}
 	return g.Approval.Reserve(r.Session.ID, int(policy.Tier2), r.Desc), nil
 }
@@ -311,42 +369,43 @@ func (g *Gate) run(ctx context.Context, r Request, id string, dec policy.Decisio
 		err = errors.Join(err, fmt.Errorf("action ran but its result could not be audited: %w", werr))
 	}
 	if dec.Tier == policy.Tier1 && g.Notifier != nil {
-		g.startInfo(approval.Notification{
+		g.init()
+		g.startNotify(g.infoSem, approval.Notification{
 			Kind: "info", ID: id, Summary: approval.Summarize(r.Desc) + " -> " + res.Decision, Tier: int(policy.Tier1),
 		})
 	}
 	return out, err
 }
 
-// startInfo sends a tier 1 notification in the background unless the gate is
-// closed or maxInfoInFlight are already running (then it is dropped and logged).
-func (g *Gate) startInfo(n approval.Notification) {
-	g.init()
+// startNotify sends a tier 1 info or an alert notification in the background
+// unless the gate is closed or sem is full (then it is dropped and logged). The
+// caller must have called g.init.
+func (g *Gate) startNotify(sem chan struct{}, n approval.Notification) {
 	if g.ctx.Err() != nil {
-		slog.Warn("tier 1 notification dropped: gate closed", "request_id", n.ID)
+		slog.Warn(n.Kind+" notification dropped: gate closed", "request_id", n.ID)
 		return
 	}
 	select {
-	case g.infoSem <- struct{}{}:
+	case sem <- struct{}{}:
 	default:
-		slog.Warn("tier 1 notification dropped: too many in flight", "request_id", n.ID)
+		slog.Warn(n.Kind+" notification dropped: too many in flight", "request_id", n.ID)
 		return
 	}
 	go func() {
-		defer func() { <-g.infoSem }()
-		g.notifyInfo(n)
+		defer func() { <-sem }()
+		g.notify(n)
 	}()
 }
 
-func (g *Gate) notifyInfo(n approval.Notification) {
+func (g *Gate) notify(n approval.Notification) {
 	defer func() {
 		if p := recover(); p != nil {
-			slog.Error("tier 1 notifier panicked", "request_id", n.ID, "panic_type", fmt.Sprintf("%T", p))
+			slog.Error(n.Kind+" notifier panicked", "request_id", n.ID, "panic_type", fmt.Sprintf("%T", p))
 		}
 	}()
 	ctx, cancel := context.WithTimeout(g.ctx, notifyTimeout)
 	defer cancel()
 	if err := g.Notifier.Notify(ctx, n); err != nil {
-		slog.Warn("tier 1 notification failed", "request_id", n.ID, "error", err)
+		slog.Warn(n.Kind+" notification failed", "request_id", n.ID, "error", err)
 	}
 }

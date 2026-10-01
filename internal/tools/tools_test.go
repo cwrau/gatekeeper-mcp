@@ -1203,11 +1203,12 @@ func TestRepoSwappedWhileWaitingIsRefused(t *testing.T) {
 				t.Fatal(err)
 			}
 			before := slices.Clone(f.runner.subcommands())
+			tampers := f.countTampers()
 			if err := f.mgr.DecideID(id, true, "admin-cli"); err != nil {
 				t.Fatal(err)
 			}
 			err := <-done
-			if !errors.Is(err, gitexec.ErrInvalidRepo) {
+			if !errors.Is(err, gitexec.ErrTampered) {
 				t.Fatalf("err = %v", err)
 			}
 			f.assertErrPathFree(t, err)
@@ -1229,9 +1230,11 @@ func TestRepoSwappedWhileWaitingIsRefused(t *testing.T) {
 			if op == "push" {
 				want = "state-changed"
 			}
-			if r := f.lastRecord(t, "git_"+op); r.Decision != want {
-				t.Fatalf("audit = %+v", r)
+			recs := f.toolRecords(t, "git_"+op)
+			if len(recs) < 2 || recs[len(recs)-2].Decision != want {
+				t.Fatalf("audit = %+v", recs)
 			}
+			f.assertTamperHandled(t, "git_"+op, tampers)
 		})
 	}
 }

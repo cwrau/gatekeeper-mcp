@@ -4,6 +4,16 @@
 // git config is checked before any git runs, and every action goes through the
 // gate (policy decision, audit, approval). Errors returned to the agent carry
 // container paths only; audit records and approval facts keep host paths.
+//
+// The sandbox can replace repository paths at any time. Pushes are bound to a
+// commit id that gitexec reads through os.Root beneath the mapped root, so a
+// push can only send the validated commit. Commit and fetch cannot be bound
+// that way: gitexec re-checks the repository identity right before git starts
+// and after it exits, and a swap in place only while git runs can still make
+// host git operate on another repository the host user can reach (see the
+// gitexec package doc). A detected change (gitexec.ErrTampered) is audited as
+// "tamper-detected", raises an "alert" notification and calls Deps.OnTamper,
+// which is meant to revoke the session.
 package tools
 
 import (
@@ -51,6 +61,8 @@ var (
 
 // AllRoots, if set, returns the mapped host roots of every session; the shadow
 // directory must not be reachable from any of them (nil: only the caller's roots).
+// OnTamper, if set, is called once per detected repository tampering with a
+// reason free of host paths.
 type Deps struct {
 	Gate     *gate.Gate
 	Policy   func() *policy.Config
@@ -58,6 +70,7 @@ type Deps struct {
 	Forges   map[string]forge.Forge
 	Sign     bool
 	AllRoots func() []string
+	OnTamper func(sess session.Session, reason string)
 }
 
 type CommitInput struct {
@@ -253,8 +266,12 @@ func (d *Deps) prepare(ctx context.Context, sess session.Session, cfg *policy.Co
 	if err := gitsafe.CheckConfig(entries, cfg.RepoConfigAllow); err != nil {
 		return nil, err
 	}
+	root, err := pathmap.RootOf(sess.PathMap, commonDir)
+	if err != nil {
+		return nil, err
+	}
 	return &repoCtx{
-		repo: gitexec.Repo{WorkTree: hostRepo, GitDir: gitDir, CommonDir: commonDir, Entries: entries, ShadowBase: base},
+		repo: gitexec.Repo{WorkTree: hostRepo, GitDir: gitDir, CommonDir: commonDir, Entries: entries, ShadowBase: base, Root: root},
 		urls: gitsafe.RemoteURLs(entries),
 	}, nil
 }
@@ -337,7 +354,26 @@ func (d *Deps) begin(sess session.Session, tool string, kv ...string) *call {
 func (c *call) reject(err error) error { return c.rejectWith(c.raw, err) }
 
 func (c *call) rejectWith(facts map[string]string, err error) error {
-	return toAgentIn(c.sess, c.wt, c.d.Gate.Reject(c.sess, c.tool, facts, err.Error()), err)
+	agentErr := toAgentIn(c.sess, c.wt, c.d.Gate.Reject(c.sess, c.tool, facts, err.Error()), err)
+	return c.checkTamper(facts, err, agentErr)
+}
+
+// checkTamper handles a detected repository change in err: it audits it as
+// tamper-detected, alerts and calls OnTamper. It returns agentErr, joined with
+// an audit failure if there was one.
+func (c *call) checkTamper(facts map[string]string, err, agentErr error) error {
+	if !errors.Is(err, gitexec.ErrTampered) {
+		return agentErr
+	}
+	reason := c.tool + ": " + containerizeIn(c.sess, c.wt, err.Error())
+	aerr := c.d.Gate.Tamper(c.sess, c.tool, facts, reason)
+	if c.d.OnTamper != nil {
+		c.d.OnTamper(c.sess, reason)
+	}
+	if aerr != nil {
+		return errors.Join(agentErr, toAgentIn(c.sess, c.wt, aerr))
+	}
+	return agentErr
 }
 
 // setup resolves the repo and the named remote, rejecting (audited) on any failure.
@@ -378,7 +414,7 @@ func (c *call) do(ctx context.Context, cfg *policy.Config, r gate.Request) (gate
 	// URL rewritten by the host's insteadOf to a local path).
 	out.Stdout, out.Stderr = containerizeIn(c.sess, c.wt, out.Stdout), containerizeIn(c.sess, c.wt, out.Stderr)
 	if err != nil {
-		return out, toAgentIn(c.sess, c.wt, err)
+		return out, c.checkTamper(r.Desc.Facts, err, toAgentIn(c.sess, c.wt, err))
 	}
 	return out, nil
 }
@@ -450,7 +486,14 @@ func (d *Deps) GitPush(ctx context.Context, sess session.Session, in PushInput) 
 	// Inspecting the repo and the remote is skipped when the policy denies the
 	// push anyway (the gate makes the decision and audits it).
 	var sha, remoteTip string
-	if cfg.Evaluate(a).Tier != policy.Deny {
+	if tier := cfg.Evaluate(a).Tier; tier != policy.Deny {
+		// Non-binding: a request that would be refused for the pending cap
+		// anyway must not cause local git runs or a network round trip first.
+		if tier == policy.Tier2 {
+			if err := c.d.Gate.PendingRoom(sess); err != nil {
+				return gate.Output{}, c.reject(err)
+			}
+		}
 		if sha, remoteTip, err = state(ctx); err != nil {
 			return gate.Output{}, c.reject(err)
 		}
@@ -637,7 +680,7 @@ var agentSentinels = []error{
 	gate.ErrDenied, gate.ErrRejected, gate.ErrTooManyPending, gate.ErrApprovalDenied, gate.ErrApprovalTimeout,
 	gate.ErrApprovalCancel, gate.ErrStateChanged, gate.ErrAudit, gate.ErrExitCode,
 	gate.ErrBadConfig, gitexec.ErrInvalidArgument, gitexec.ErrInvalidRepo, gitexec.ErrInvalidHead, gitexec.ErrDetachedHead,
-	gitexec.ErrShadowBase, gitexec.ErrUnknownBranch, gitexec.ErrRemote,
+	gitexec.ErrShadowBase, gitexec.ErrUnknownBranch, gitexec.ErrRemote, gitexec.ErrTampered,
 }
 
 func toAgent(sess session.Session, err error, also ...error) error {

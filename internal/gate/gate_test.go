@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cwrau/gatekeeper-mcp/internal/approval"
 	"github.com/cwrau/gatekeeper-mcp/internal/audit"
@@ -849,4 +850,98 @@ func (l *lockedWriter) String() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.w.String()
+}
+
+// ---------------------------------------------------------------- fix round 2
+
+func TestRejectReasonIsBounded(t *testing.T) {
+	e := newEnv(t, policy.Tier0, time.Second)
+	sess := session.Session{ID: "s1", Label: "lab"}
+	for _, tc := range []struct {
+		name, reason, want string
+	}{
+		{"at the bound", strings.Repeat("é", maxReasonRunes), strings.Repeat("é", maxReasonRunes)},
+		{"one over", strings.Repeat("é", maxReasonRunes+1), strings.Repeat("é", maxReasonRunes-14) + "...[truncated]"},
+		{"huge", strings.Repeat("x", 1<<16), strings.Repeat("x", maxReasonRunes-14) + "...[truncated]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := e.g.Reject(sess, "t", nil, tc.reason)
+			if !errors.Is(err, ErrRejected) || err.Error() != "rejected: "+tc.want {
+				t.Fatalf("err = %.80q...", err)
+			}
+			recs := e.records(t)
+			r := recs[len(recs)-1]
+			if r.Error != tc.want || utf8.RuneCountInString(r.Error) > maxReasonRunes {
+				t.Fatalf("audited reason has %d runes", utf8.RuneCountInString(r.Error))
+			}
+		})
+	}
+}
+
+func TestTamperIsAuditedAndAlerted(t *testing.T) {
+	e := newEnv(t, policy.Tier0, time.Second)
+	sess := session.Session{ID: "s1", Label: "lab"}
+	long := strings.Repeat("r", 2000)
+	if err := e.g.Tamper(sess, "git_commit", map[string]string{"repo": "/h/p"}, long); err != nil {
+		t.Fatal(err)
+	}
+	recs := e.records(t)
+	if len(recs) != 1 {
+		t.Fatalf("records = %+v", recs)
+	}
+	r := recs[0]
+	want := boundReason(long)
+	if r.Phase != "alert" || r.Decision != "tamper-detected" || r.SessionID != "s1" || r.SessionLabel != "lab" ||
+		r.Tool != "git_commit" || r.Facts["repo"] != "/h/p" || r.Error != want || r.RequestID == "" || len([]rune(want)) != maxReasonRunes {
+		t.Fatalf("record = %+v", r)
+	}
+	a := e.notif.waitFor(t, "alert")
+	if a.ID != r.RequestID || a.URL != "" || !strings.Contains(a.Summary, want) || !strings.Contains(a.Summary, `"lab"`) {
+		t.Fatalf("alert = %+v", a)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if n := len(e.notif.byKind("alert")); n != 1 {
+		t.Fatalf("%d alerts", n)
+	}
+}
+
+func TestTamperWithBrokenAuditReportsIt(t *testing.T) {
+	e := newEnv(t, policy.Tier0, time.Second)
+	e.g.Audit = nil
+	if err := e.g.Tamper(session.Session{ID: "s1"}, "t", nil, "x"); !errors.Is(err, ErrAudit) {
+		t.Fatalf("err = %v", err)
+	}
+	e.notif.waitFor(t, "alert") // the human is still alerted
+}
+
+func TestPendingRoomIsNonBinding(t *testing.T) {
+	e := newEnv(t, policy.Tier2, time.Minute)
+	e.g.MaxPendingGlobal = 4
+	s1, s2 := session.Session{ID: "s1"}, session.Session{ID: "s2"}
+	if err := e.g.PendingRoom(s1); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(e.mgr.PendingViews()); n != 0 {
+		t.Fatalf("PendingRoom reserved %d approvals", n)
+	}
+	for range DefaultMaxPendingPerSession {
+		e.mgr.Reserve("s1", int(policy.Tier2), approval.Desc{Tool: "t"})
+	}
+	if err := e.g.PendingRoom(s1); !errors.Is(err, ErrTooManyPending) || !strings.Contains(err.Error(), "this session") {
+		t.Fatalf("per-session cap: %v", err)
+	}
+	if err := e.g.PendingRoom(s2); err != nil {
+		t.Fatalf("other session: %v", err)
+	}
+	e.mgr.Reserve("s3", int(policy.Tier2), approval.Desc{Tool: "t"})
+	if err := e.g.PendingRoom(s2); !errors.Is(err, ErrTooManyPending) || strings.Contains(err.Error(), "this session") {
+		t.Fatalf("global cap: %v", err)
+	}
+	e.g.MaxPendingGlobal = -1
+	if err := e.g.PendingRoom(s2); !errors.Is(err, ErrBadConfig) {
+		t.Fatalf("negative cap: %v", err)
+	}
+	if len(e.notif.byKind("approval")) != 0 || len(e.records(t)) != 0 {
+		t.Fatal("PendingRoom notified or audited")
+	}
 }

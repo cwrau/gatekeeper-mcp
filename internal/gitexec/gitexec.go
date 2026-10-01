@@ -5,23 +5,29 @@
 // values, a validated copy of HEAD, and symlinks to the real objects, refs and packed-refs.
 // Repo config, config.worktree, hooks, info/, logs and worktrees are never visible to git; a repo
 // with objects/info/alternates is refused. Commit uses the real index via GIT_INDEX_FILE.
-// Only the https and ssh transports are allowed.
+// Only the https and ssh transports are allowed. Before git starts, the whole refs/ tree and the
+// top level of objects/ must contain only real directories and regular files.
 //
-// Repo paths are re-resolved right before the shadow is built and must still equal the resolved
-// paths the caller checked; a component swapped for a symlink in the meantime (e.g. .git now
-// pointing at another host repo) is refused. Residual window: a swap between that re-check and
-// git opening the paths is not detected (an fd-based openat2 design is future hardening). At worst
-// host git then operates on another host repo the host user can reach (that repo's integrity, or
-// pushing its objects to the policy-allowed remote); never code execution or credential exposure,
-// because git only ever sees the generated shadow config with hooks disabled. Pushes name an
-// explicit commit, so a pushed foreign repo would have to contain the approved commit.
+// Repository identity. The sandbox can rename and replace anything in the shared tree at any
+// time, and git opens the repository paths by name. Each call therefore records the identity of
+// the work tree, git dir, common dir, objects, refs, packed-refs and (for commit) index, and
+// re-checks it immediately before git starts (after the shadow is populated) and again after git
+// has exited: the paths must still resolve to themselves, none of the entries may be a symlink,
+// and each must be the same file (os.SameFile) as recorded. Any difference is ErrTampered; after
+// git exited the error says the operation may already have taken effect. Callers should treat
+// ErrTampered as an attack and revoke the session.
 //
-// Before git starts, the whole refs/ tree and the top level of objects/ are checked to contain
-// only real directories and regular files (no symlinks, FIFOs, devices), so git cannot be steered
-// into another host repo. Residual window: the sandbox can still swap an entry for a symlink
-// between that check and git's use. This is data integrity only: through refs git can only create
-// files holding a 41-byte object id at a path named by a ValidRef branch name (never dot-files),
-// and object file names are hash-derived.
+// Residual risk. These checks detect a swap, they cannot prevent one: a swap in place only while
+// git runs (between the two checks) is not detected. For Commit and Fetch, concurrent replacement
+// of repository paths can therefore make host git operate on another repository the host user can
+// reach (the integrity of that repository is at risk, and parts of its ref names or error text can
+// appear in git output, which is scrubbed of host paths). It never gives code execution or exposes
+// credentials, because git only ever sees the generated shadow config with hooks disabled. Pushes
+// are bound to a commit id: ResolveBranchTip reads the branch ref in pure Go through os.Root
+// beneath the mapped host root (Repo.Root), never following a symlink out of it, and Push sends
+// exactly that id, so content from another repository cannot be pushed unless that repository
+// already contains the commit. A complete fix would run git in a private mount namespace or use
+// fd-based openat2 end to end; that is future work.
 //
 // Caller requirements. The worktree .gitattributes is work-tree content and still read by git, so
 // filter drivers defined in the host's global git config (e.g. git-lfs) can be triggered by the
@@ -67,18 +73,22 @@ var (
 	ErrShadowBase      = errors.New("invalid shadow base")
 	ErrUnknownBranch   = errors.New("unknown branch")
 	ErrRemote          = errors.New("remote query failed")
+	// ErrTampered means the repository changed while it was being used: treat it as an attack.
+	ErrTampered = errors.New("repository changed while in use (possible tampering)")
 )
 
 // Repo describes a verified repository. All paths are absolute and already symlink-resolved.
 // Entries are the repo-local config entries that passed gitsafe.CheckConfig. ShadowBase must
 // live in the same directory tree as the repo (the host's includeIf gitdir rules pick identity
-// and signing key from the shadow path) but outside WorkTree, GitDir and CommonDir.
+// and signing key from the shadow path) but outside WorkTree, GitDir and CommonDir. Root is the
+// mapped host root that contains CommonDir; ResolveBranchTip reads refs only beneath it.
 type Repo struct {
 	WorkTree   string
 	GitDir     string
 	CommonDir  string
 	Entries    []gitsafe.Entry
 	ShadowBase string
+	Root       string
 }
 
 type Result struct {
@@ -168,6 +178,10 @@ var (
 	testWalkHook func(rel string)
 	// maxRefEntries bounds the refs/ walk; a var only so tests can lower it.
 	maxRefEntries = 200000
+	// testCheckHook, if set, runs right before each identity re-check with its point
+	// (checkBeforeExec, checkAfterExit, checkReadTip); tests use it to mutate the repo at
+	// exactly that point.
+	testCheckHook func(point string)
 	// baseMu serializes ShadowBase creation so no call sees it before its mode is fixed.
 	baseMu sync.Mutex
 )
@@ -180,6 +194,24 @@ func AllowLocalTransportsForTesting() (restore func()) {
 	prev := testProtocolArgs
 	testProtocolArgs = []string{"-c", "protocol.file.allow=always"}
 	return func() { testProtocolArgs = prev }
+}
+
+// Identity re-check points passed to the test hook.
+const (
+	checkBeforeExec = "before-exec"
+	checkAfterExit  = "after-exit"
+	checkReadTip    = "read-tip" // ResolveBranchTip, between its path re-check and the ref read
+)
+
+// SetCheckHookForTesting is for tests in other packages only and must never be called by
+// production code: hook runs right before each identity re-check with the point name
+// ("before-exec": the shadow is populated and git is about to start; "after-exit": git has
+// exited; "read-tip": ResolveBranchTip is about to read the ref). It is not safe for concurrent
+// use with Commit/Push/Fetch; call restore to undo it.
+func SetCheckHookForTesting(hook func(point string)) (restore func()) {
+	prev := testCheckHook
+	testCheckHook = hook
+	return func() { testCheckHook = prev }
 }
 
 var safeArgs = []string{
@@ -256,24 +288,154 @@ func Push(ctx context.Context, r Runner, repo Repo, url, branch, sha string, lea
 	return run(ctx, r, repo, false, append(args, "--", url, spec), argErr)
 }
 
-// ResolveBranchTip returns the commit refs/heads/<branch> points to in repo.
+// ResolveBranchTip returns the commit refs/heads/<branch> points to in repo. The ref is read in
+// pure Go beneath repo.Root (see readBranchTip), never by name through git; git only confirms in
+// the shadow that the id names a commit.
 func ResolveBranchTip(ctx context.Context, r Runner, repo Repo, branch string) (string, error) {
-	var argErr error
+	sc := newScrubber(repo, "")
 	if err := gitsafe.ValidRef(branch); err != nil {
-		argErr = fmt.Errorf("%w: %w", ErrInvalidArgument, err)
+		return "", sc.err(fmt.Errorf("%w: %w", ErrInvalidArgument, err))
 	}
-	res, err := run(ctx, r, repo, false, []string{"rev-parse", "--verify", "--quiet", "--end-of-options", "refs/heads/" + branch + "^{commit}"}, argErr)
+	sha, err := repo.readTip(branch)
+	if err != nil {
+		return "", sc.err(err)
+	}
+	res, err := run(ctx, r, repo, false, []string{"rev-parse", "--verify", "--quiet", "--end-of-options", sha + "^{commit}"}, nil)
 	if err != nil {
 		return "", err
 	}
-	if res.ExitCode != 0 {
-		return "", fmt.Errorf("%w: %q is not a local branch pointing at a commit", ErrUnknownBranch, branch)
-	}
-	sha := strings.TrimSuffix(res.Stdout, "\n")
-	if !validSHA(sha) {
-		return "", fmt.Errorf("%w: unexpected rev-parse output", ErrInvalidRepo)
+	if res.ExitCode != 0 || strings.TrimSuffix(res.Stdout, "\n") != sha {
+		return "", fmt.Errorf("%w: %q does not point at a commit", ErrUnknownBranch, branch)
 	}
 	return sha, nil
+}
+
+// readTip reads the branch tip beneath repo.Root. A read failure (including a vanished branch)
+// while the repo paths no longer resolve to themselves is reported as tampering.
+func (repo Repo) readTip(branch string) (string, error) {
+	if err := repo.checkPaths(); err != nil {
+		return "", err
+	}
+	if repo.Root == "" {
+		return "", fmt.Errorf("%w: no mapped root given", ErrInvalidRepo)
+	}
+	_, hexLen, err := shadowConfig(repo.Entries)
+	if err != nil {
+		return "", err
+	}
+	if err := repo.checkResolved(); err != nil {
+		return "", err
+	}
+	if testCheckHook != nil {
+		testCheckHook(checkReadTip)
+	}
+	sha, err := readBranchTip(repo.Root, repo.CommonDir, branch, hexLen)
+	if err != nil {
+		if terr := repo.checkResolved(); terr != nil {
+			return "", errors.Join(terr, err)
+		}
+	}
+	return sha, err
+}
+
+const (
+	maxLooseRef  = 64 << 10
+	maxPackedRef = 8 << 20
+)
+
+// readBranchTip returns the object id refs/heads/<branch> holds in the common dir, read through
+// os.Root opened at root: no path component, symlink or not, can lead outside root, and only
+// regular files are read (bounded, never blocking on a FIFO). A loose ref wins over packed-refs.
+// The branch name must already be valid (gitsafe.ValidRef).
+func readBranchTip(root, commonDir, branch string, hexLen int) (_ string, err error) {
+	rel, err := filepath.Rel(root, commonDir)
+	if err != nil || !filepath.IsLocal(rel) {
+		return "", fmt.Errorf("%w: common dir is not inside its mapped root", ErrInvalidRepo)
+	}
+	rt, err := os.OpenRoot(root)
+	if err != nil {
+		return "", fmt.Errorf("%w: open mapped root: %w", ErrInvalidRepo, osCause(err))
+	}
+	defer closeInto(&err, rt)
+	cd := rt
+	if rel != "." {
+		if cd, err = rt.OpenRoot(rel); err != nil {
+			return "", fmt.Errorf("%w: open <commondir> beneath its mapped root: %w", ErrInvalidRepo, osCause(err))
+		}
+		defer closeInto(&err, cd)
+	}
+	ref := "refs/heads/" + branch
+	data, ok, err := readRootFile(cd, ref, maxLooseRef)
+	if err != nil {
+		return "", fmt.Errorf("%w: <commondir>/%s: %w", ErrInvalidRepo, ref, err)
+	}
+	if ok {
+		s := strings.TrimSuffix(string(data), "\n")
+		if strings.HasPrefix(s, "ref:") {
+			return "", fmt.Errorf("%w: <commondir>/%s is a symbolic ref", ErrInvalidRepo, ref)
+		}
+		if len(s) != hexLen || !isLowerHex(s) {
+			return "", fmt.Errorf("%w: <commondir>/%s does not hold an object id", ErrInvalidRepo, ref)
+		}
+		return s, nil
+	}
+	data, ok, err = readRootFile(cd, "packed-refs", maxPackedRef)
+	if err != nil {
+		return "", fmt.Errorf("%w: <commondir>/packed-refs: %w", ErrInvalidRepo, err)
+	}
+	tip := ""
+	if ok {
+		for _, line := range strings.Split(string(data), "\n") {
+			sha, name, found := strings.Cut(line, " ")
+			if !found || name != ref {
+				continue
+			}
+			if tip != "" || len(sha) != hexLen || !isLowerHex(sha) {
+				return "", fmt.Errorf("%w: malformed packed-refs entry for %s", ErrInvalidRepo, ref)
+			}
+			tip = sha
+		}
+	}
+	if tip == "" {
+		return "", fmt.Errorf("%w: %q is not a local branch", ErrUnknownBranch, branch)
+	}
+	return tip, nil
+}
+
+// readRootFile reads name beneath r if it is a regular file; a missing file (or a missing or
+// non-directory parent) is ok=false. The open handle must be the file Lstat saw.
+func readRootFile(r *os.Root, name string, limit int64) (data []byte, ok bool, err error) {
+	fi, err := r.Lstat(name)
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, osCause(err)
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, false, fmt.Errorf("not a regular file (%v)", fi.Mode().Type())
+	}
+	f, err := r.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, false, osCause(err)
+	}
+	defer closeInto(&err, f)
+	st, err := f.Stat()
+	if err != nil {
+		return nil, false, osCause(err)
+	}
+	if !os.SameFile(fi, st) {
+		return nil, false, errors.New("replaced while being read")
+	}
+	data, err = readOpen(f, limit)
+	return data, err == nil, err
+}
+
+// closeInto closes c and reports a close error through *err unless it already holds one.
+func closeInto(err *error, c io.Closer) {
+	if cerr := c.Close(); cerr != nil && *err == nil {
+		*err = fmt.Errorf("close: %w", osCause(cerr))
+	}
 }
 
 // RemoteTip returns the commit refs/heads/<branch> points to at url, or "" if it does not exist.
@@ -341,6 +503,13 @@ func runShadow(ctx context.Context, r Runner, repo Repo, commit bool, args []str
 	if err != nil {
 		return Result{}, err
 	}
+	if err := repo.checkResolved(); err != nil {
+		return Result{}, err
+	}
+	snap, err := repo.identity(commit)
+	if err != nil {
+		return Result{}, err
+	}
 	packed, err := checkLayout(repo, commit)
 	if err != nil {
 		return Result{}, err
@@ -352,7 +521,7 @@ func runShadow(ctx context.Context, r Runner, repo Repo, commit bool, args []str
 	if commit && detached {
 		return Result{}, ErrDetachedHead
 	}
-	if err := repo.checkResolved(); err != nil {
+	if err := repo.checkIdentity(snap, false); err != nil {
 		return Result{}, err
 	}
 
@@ -375,7 +544,84 @@ func runShadow(ctx context.Context, r Runner, repo Repo, commit bool, args []str
 		env = append(env, "GIT_INDEX_FILE="+filepath.Join(repo.GitDir, "index"))
 	}
 	argv := slices.Concat(safeArgs, testProtocolArgs, args)
-	return r.Run(ctx, repo.WorkTree, env, "git", argv...)
+	if testCheckHook != nil {
+		testCheckHook(checkBeforeExec)
+	}
+	if err := repo.checkIdentity(snap, false); err != nil {
+		return Result{}, err
+	}
+	res, err = r.Run(ctx, repo.WorkTree, env, "git", argv...)
+	if testCheckHook != nil {
+		testCheckHook(checkAfterExit)
+	}
+	if terr := repo.checkIdentity(snap, true); terr != nil {
+		return res, errors.Join(fmt.Errorf("%w; the git operation may already have taken effect", terr), err)
+	}
+	return res, err
+}
+
+// identEntry is one recorded repository path; fi is nil when it did not exist.
+type identEntry struct {
+	name, path string
+	fi         fs.FileInfo
+	// gitReplaces marks a file git itself replaces (commit rewrites the index).
+	gitReplaces bool
+}
+
+// identity records what checkIdentity later compares against.
+func (repo Repo) identity(commit bool) ([]identEntry, error) {
+	snap := []identEntry{
+		{name: "<worktree>", path: repo.WorkTree},
+		{name: "<gitdir>", path: repo.GitDir},
+		{name: "<commondir>", path: repo.CommonDir},
+		{name: "<commondir>/objects", path: filepath.Join(repo.CommonDir, "objects")},
+		{name: "<commondir>/refs", path: filepath.Join(repo.CommonDir, "refs")},
+		{name: "<commondir>/packed-refs", path: filepath.Join(repo.CommonDir, "packed-refs")},
+	}
+	if commit {
+		snap = append(snap, identEntry{name: "<gitdir>/index", path: filepath.Join(repo.GitDir, "index"), gitReplaces: true})
+	}
+	for i, e := range snap {
+		fi, err := os.Lstat(e.path)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+		case err != nil:
+			return nil, fmt.Errorf("%w: %s: %w", ErrInvalidRepo, e.name, osCause(err))
+		default:
+			snap[i].fi = fi
+		}
+	}
+	return snap, nil
+}
+
+// checkIdentity returns ErrTampered unless the repo paths still resolve to themselves and every
+// recorded entry is still the same file (or still absent) and not a symlink. With afterExit, a
+// file git replaces itself only has to be a regular file or absent.
+func (repo Repo) checkIdentity(snap []identEntry, afterExit bool) error {
+	if err := repo.checkResolved(); err != nil {
+		if errors.Is(err, ErrTampered) {
+			return err
+		}
+		return fmt.Errorf("%w: %w", ErrTampered, err)
+	}
+	for _, e := range snap {
+		fi, err := os.Lstat(e.path)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("%w: %s: %w", ErrTampered, e.name, osCause(err))
+		}
+		exists := err == nil
+		switch {
+		case exists && fi.Mode()&fs.ModeSymlink != 0:
+			return fmt.Errorf("%w: %s is now a symlink", ErrTampered, e.name)
+		case afterExit && e.gitReplaces:
+			if exists && !fi.Mode().IsRegular() {
+				return fmt.Errorf("%w: %s is no longer a regular file", ErrTampered, e.name)
+			}
+		case (e.fi != nil) != exists || (exists && !os.SameFile(e.fi, fi)):
+			return fmt.Errorf("%w: %s was replaced", ErrTampered, e.name)
+		}
+	}
+	return nil
 }
 
 // osCause drops the path an os error embeds, keeping the errno for errors.Is.
@@ -395,6 +641,9 @@ func (repo Repo) checkPaths() error {
 			return fmt.Errorf("%w: %s path must be absolute and clean", ErrInvalidRepo, p.name)
 		}
 	}
+	if repo.Root != "" && (!filepath.IsAbs(repo.Root) || filepath.Clean(repo.Root) != repo.Root || !within(repo.Root, repo.CommonDir)) {
+		return fmt.Errorf("%w: mapped root must be absolute, clean and contain the common dir", ErrInvalidRepo)
+	}
 	return nil
 }
 
@@ -409,7 +658,7 @@ func (repo Repo) checkResolved() error {
 			return fmt.Errorf("%w: re-resolve %s: %w", ErrInvalidRepo, p.name, osCause(err))
 		}
 		if rp != p.path {
-			return fmt.Errorf("%w: %s changed since it was checked (it now resolves elsewhere)", ErrInvalidRepo, p.name)
+			return fmt.Errorf("%w: %s changed since it was checked (it now resolves elsewhere)", ErrTampered, p.name)
 		}
 	}
 	return nil
@@ -852,7 +1101,7 @@ func (e *scrubbedError) Unwrap() []error { return e.causes }
 
 var sentinels = []error{
 	ErrInvalidArgument, ErrInvalidRepo, ErrInvalidHead, ErrDetachedHead, ErrShadowBase, ErrUnknownBranch, ErrRemote,
-	context.Canceled, context.DeadlineExceeded, exec.ErrNotFound,
+	ErrTampered, context.Canceled, context.DeadlineExceeded, exec.ErrNotFound,
 }
 
 func (sc scrubber) err(err error) error {

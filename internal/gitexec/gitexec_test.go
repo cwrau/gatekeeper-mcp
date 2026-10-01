@@ -175,6 +175,7 @@ func repoFor(t *testing.T, workTree string) Repo {
 		CommonDir:  common,
 		Entries:    entries,
 		ShadowBase: filepath.Join(resolved(t, t.TempDir()), "shadow"),
+		Root:       filepath.Dir(common),
 	}
 }
 
@@ -1015,12 +1016,13 @@ func TestArgvEnvAndShadowContents(t *testing.T) {
 				},
 					[]string{"push", "--no-verify", "--no-recurse-submodules", "--force-with-lease=refs/heads/main:" + otherSHA, "--", "/r", fakeSHA + ":refs/heads/main"}, false},
 				{"rev-parse", func(r Runner) (Result, error) {
+					mustWrite(t, filepath.Join(repo.CommonDir, "refs", "heads", "feat", "x"), fakeSHA+"\n", 0o644)
 					sha, err := ResolveBranchTip(ctx(t), stdoutRunner{r, fakeSHA + "\n"}, repo, "feat/x")
 					if err == nil && sha != fakeSHA {
 						err = fmt.Errorf("sha = %q", sha)
 					}
 					return Result{}, err
-				}, []string{"rev-parse", "--verify", "--quiet", "--end-of-options", "refs/heads/feat/x^{commit}"}, false},
+				}, []string{"rev-parse", "--verify", "--quiet", "--end-of-options", fakeSHA + "^{commit}"}, false},
 				{"ls-remote", func(r Runner) (Result, error) {
 					_, err := RemoteTip(ctx(t), r, repo, "https://h/o/r", "feat/x")
 					return Result{}, err
@@ -2697,11 +2699,16 @@ func TestRepoPathSwappedAfterCheckIsRefused(t *testing.T) {
 					},
 					"ls-remote": func() error { _, err := RemoteTip(ctx(t), r, repo, bare, k.branch); return err },
 				}
+				// A swapped common dir under a linked worktree makes the git dir vanish: that
+				// is an unusable repo before anything was recorded, not a detected swap.
+				want := ErrTampered
+				if k.name == "linked-worktree" && which == "common dir" {
+					want = ErrInvalidRepo
+				}
 				for name, op := range ops {
 					err := op()
-					// A swapped common dir under a linked worktree also changes the git dir path.
-					if !errors.Is(err, ErrInvalidRepo) {
-						t.Errorf("%s: want ErrInvalidRepo, got %v", name, err)
+					if !errors.Is(err, want) {
+						t.Errorf("%s: want %v, got %v", name, want, err)
 						continue
 					}
 					assertPathFree(t, err.Error())
