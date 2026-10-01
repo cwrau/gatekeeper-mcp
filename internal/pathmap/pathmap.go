@@ -3,6 +3,8 @@ package pathmap
 import (
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -35,7 +37,9 @@ func Resolve(pm []session.PathPair, containerPath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return resolveInside(pm, filepath.Join(best.Host, rel))
+	// Only check containment against the selected root (longest-prefix match)
+	// to prevent escape via other mapped roots
+	return resolveInside([]session.PathPair{*best}, filepath.Join(best.Host, rel))
 }
 
 func resolveInside(pm []session.PathPair, p string) (string, error) {
@@ -55,20 +59,126 @@ func resolveInside(pm []session.PathPair, p string) (string, error) {
 	return "", ErrOutside
 }
 
+// readFileLimit reads a file with a size limit to prevent DoS via blocking/expanding files.
+// Requires the file to be a regular file (rejects symlinks, FIFOs, etc).
+func readFileLimit(path string, maxSize int64) ([]byte, error) {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("not a regular file: %v", fi.Mode())
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	data, err := io.ReadAll(io.LimitReader(f, maxSize))
+	if err != nil {
+		return nil, err
+	}
+	// Check if file exceeded limit
+	if int64(len(data)) == maxSize {
+		var b [1]byte
+		if n, _ := f.Read(b[:]); n > 0 {
+			return nil, fmt.Errorf("file exceeds size limit (%d bytes)", maxSize)
+		}
+	}
+	return data, nil
+}
+
+// readCommonDir reads the commondir file from a git directory.
+// Returns the gitDir itself if commondir doesn't exist.
+// Validates the resolved commondir is within the mapped roots.
+func readCommonDir(pm []session.PathPair, gitDir string) (string, error) {
+	commonPath := filepath.Join(gitDir, "commondir")
+	fi, err := os.Lstat(commonPath)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			// No commondir file; git directory is its own common directory
+			return gitDir, nil
+		}
+		return "", err
+	}
+
+	// Require regular file; reject directories, symlinks, FIFOs, etc.
+	if !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("commondir is not a regular file: %v", fi.Mode())
+	}
+
+	cd, err := readFileLimit(commonPath, 4096)
+	if err != nil {
+		return "", err
+	}
+	c := strings.TrimSpace(string(cd))
+	if !filepath.IsAbs(c) {
+		c = filepath.Join(gitDir, c)
+	}
+	// commondir can be in any mapped root (worktrees live elsewhere)
+	common, err := resolveInside(pm, c)
+	if err != nil {
+		return "", fmt.Errorf("commondir: %w", err)
+	}
+	return common, nil
+}
+
+// GitDirs returns the git directory and common directory for a repository.
+// Both directories are validated to be within the mapped roots.
+// Unlike Resolve, which restricts paths to a single container's root,
+// GitDirs allows gitdir and commondir in ANY mapped root to support
+// worktree scenarios where the common dir may live in another mapped tree.
 func GitDirs(pm []session.PathPair, hostRepo string) (string, string, error) {
-	dotgit := filepath.Join(hostRepo, ".git")
+	// Validate hostRepo is within the mapped roots
+	resolvedRepo, err := resolveInside(pm, hostRepo)
+	if err != nil {
+		return "", "", fmt.Errorf("hostRepo: %w", err)
+	}
+
+	dotgit := filepath.Join(resolvedRepo, ".git")
 	fi, err := os.Lstat(dotgit)
 	if err != nil {
 		return "", "", fmt.Errorf("not a git checkout: %w", err)
 	}
-	if fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+
+	if fi.IsDir() {
+		// Plain .git directory
 		real, err := resolveInside(pm, dotgit)
 		if err != nil {
 			return "", "", err
 		}
-		return real, real, nil
+		commonDir, err := readCommonDir(pm, real)
+		if err != nil {
+			return "", "", err
+		}
+		return real, commonDir, nil
 	}
-	data, err := os.ReadFile(dotgit)
+
+	if fi.Mode()&os.ModeSymlink != 0 {
+		// Symlinked .git: resolve it and verify it points to a directory
+		real, err := resolveInside(pm, dotgit)
+		if err != nil {
+			return "", "", err
+		}
+		// After resolving the symlink, verify it points to a directory, not a gitfile
+		st, err := os.Stat(real)
+		if err != nil {
+			return "", "", fmt.Errorf("stat resolved .git: %w", err)
+		}
+		if !st.IsDir() {
+			return "", "", errors.New("symlinked .git does not resolve to a directory")
+		}
+		commonDir, err := readCommonDir(pm, real)
+		if err != nil {
+			return "", "", err
+		}
+		return real, commonDir, nil
+	}
+
+	// .git is a regular file (gitdir pointer)
+	data, err := readFileLimit(dotgit, 4096)
 	if err != nil {
 		return "", "", err
 	}
@@ -78,22 +188,15 @@ func GitDirs(pm []session.PathPair, hostRepo string) (string, string, error) {
 	}
 	gd := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
 	if !filepath.IsAbs(gd) {
-		gd = filepath.Join(hostRepo, gd)
+		gd = filepath.Join(resolvedRepo, gd)
 	}
 	gitDir, err := resolveInside(pm, gd)
 	if err != nil {
 		return "", "", fmt.Errorf("gitdir: %w", err)
 	}
-	common := gitDir
-	if cd, err := os.ReadFile(filepath.Join(gitDir, "commondir")); err == nil {
-		c := strings.TrimSpace(string(cd))
-		if !filepath.IsAbs(c) {
-			c = filepath.Join(gitDir, c)
-		}
-		common, err = resolveInside(pm, c)
-		if err != nil {
-			return "", "", fmt.Errorf("commondir: %w", err)
-		}
+	commonDir, err := readCommonDir(pm, gitDir)
+	if err != nil {
+		return "", "", err
 	}
-	return gitDir, common, nil
+	return gitDir, commonDir, nil
 }
