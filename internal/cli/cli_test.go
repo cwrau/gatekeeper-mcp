@@ -75,8 +75,8 @@ func newHarness() *harness {
 func (h *harness) run(args ...string) int {
 	return Run(args, Env{
 		Stdin: strings.NewReader(h.stdin), Stdout: &h.stdout, Stderr: &h.stderr,
-		Getenv:     func(k string) string { return h.env[k] },
-		StdinIsTTY: func() bool { return h.tty },
+		Getenv:      func(k string) string { return h.env[k] },
+		Interactive: func() bool { return h.tty },
 		Dial: func(socket string) Client {
 			h.client.socket = socket
 			return h.client
@@ -295,6 +295,9 @@ func TestDecidePromptFlow(t *testing.T) {
 		{"approve -yes no tty", []string{"approve", "-yes", apprID}, false, "", ExitOK, []string{"pending", "approve " + apprID}, ""},
 		{"approve id -yes", []string{"approve", apprID, "-yes"}, false, "", ExitOK, []string{"pending", "approve " + apprID}, ""},
 		{"unknown id", []string{"approve", "-yes", "abcabcabcabc"}, true, "y\n", ExitError, []string{"pending"}, "no pending approval abcabcabcabc"},
+		{"answer too long", []string{"approve", apprID}, true, strings.Repeat(" ", 16) + "y\n", ExitError, []string{"pending"}, "answer longer than 16 bytes"},
+		{"answer at the cap", []string{"approve", apprID}, true, strings.Repeat(" ", 15) + "y\n", ExitOK, []string{"pending", "approve " + apprID}, ""},
+		{"deny prompt", []string{"deny", apprID}, true, "n\n", ExitError, []string{"pending"}, "Deny? [y/N] "},
 	} {
 		h := pendingHarness()
 		h.tty, h.stdin = tc.tty, tc.stdin
@@ -367,5 +370,26 @@ func TestOutputEscapesDisguisingRunes(t *testing.T) {
 	decodeStdout(t, h, &back)
 	if len(back) != 1 || !reflect.DeepEqual(back[0].Facts, facts) {
 		t.Fatalf("escaping changed the data: %+v", back)
+	}
+}
+
+func TestOutputKeepsHTMLCharacters(t *testing.T) {
+	h := newHarness()
+	h.client.pending = []admin.PendingView{{ID: apprID, Tool: "pr_create", Facts: map[string]string{"title": "a <b> & c"}}}
+	if got := h.run("pending"); got != ExitOK {
+		t.Fatalf("exit %d", got)
+	}
+	if raw := h.stdout.String(); !strings.Contains(raw, `"title": "a <b> & c"`) {
+		t.Fatalf("HTML characters escaped: %q", raw)
+	}
+}
+
+func TestReadAnswerStopsAtTheLine(t *testing.T) {
+	r := strings.NewReader("yes\nrest")
+	if got, err := readAnswer(r); err != nil || got != "yes" {
+		t.Fatalf("readAnswer = %q, %v", got, err)
+	}
+	if r.Len() != len("rest") {
+		t.Fatalf("read past the line: %d bytes left", r.Len())
 	}
 }

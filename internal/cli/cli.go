@@ -4,7 +4,6 @@
 package cli
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -28,7 +27,10 @@ const (
 	ExitUsage = 2
 )
 
-const maxIDLen = 64
+const (
+	maxIDLen    = 64
+	maxAnswerLn = 16
+)
 
 // Client is the part of admin.Client the CLI uses.
 type Client interface {
@@ -44,8 +46,9 @@ type Env struct {
 	Stdin          io.Reader
 	Stdout, Stderr io.Writer
 	Getenv         func(string) string
-	// StdinIsTTY reports whether Stdin is an interactive terminal.
-	StdinIsTTY func() bool
+	// Interactive reports whether both Stdin and Stderr are terminals, so the
+	// operator sees the facts on stderr and answers on stdin.
+	Interactive func() bool
 	// Dial returns a client for the admin socket at the given path.
 	Dial func(socket string) Client
 	// Serve runs the server until it is stopped.
@@ -354,12 +357,12 @@ func decide(args []string, env Env, approve bool) error {
 		return err
 	}
 	if !*yes {
-		if env.StdinIsTTY == nil || !env.StdinIsTTY() {
+		if env.Interactive == nil || !env.Interactive() {
 			return fmt.Errorf("refusing to %s without a terminal to confirm on; pass -yes after reading the action above", verb)
 		}
 		fmt.Fprintf(env.Stderr, "%s? [y/N] ", strings.ToUpper(verb[:1])+verb[1:])
-		line, err := bufio.NewReader(env.Stdin).ReadString('\n')
-		if err != nil && !errors.Is(err, io.EOF) {
+		line, err := readAnswer(env.Stdin)
+		if err != nil {
 			return fmt.Errorf("read confirmation: %w", err)
 		}
 		switch strings.ToLower(strings.TrimSpace(line)) {
@@ -374,6 +377,31 @@ func decide(args []string, env Env, approve bool) error {
 	return writeJSON(env.Stdout, map[string]string{"id": id, "status": past})
 }
 
+// readAnswer reads one line of at most maxAnswerLn bytes, byte by byte so
+// nothing beyond the line is consumed. EOF ends the line.
+func readAnswer(r io.Reader) (string, error) {
+	var line []byte
+	b := make([]byte, 1)
+	for {
+		n, err := r.Read(b)
+		if n == 1 {
+			if b[0] == '\n' {
+				return string(line), nil
+			}
+			if len(line) == maxAnswerLn {
+				return "", fmt.Errorf("answer longer than %d bytes", maxAnswerLn)
+			}
+			line = append(line, b[0])
+		}
+		if errors.Is(err, io.EOF) {
+			return string(line), nil
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+}
+
 // writeJSON writes v as indented JSON in which every rune that is not
 // printable or renders invisibly (bidi controls, zero-width and filler
 // characters) is \u-escaped, so untrusted facts cannot disguise themselves on
@@ -382,6 +410,8 @@ func writeJSON(w io.Writer, v any) error {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetIndent("", "  ")
+	// Terminal output, not HTML: keep <, > and & readable.
+	enc.SetEscapeHTML(false)
 	if err := enc.Encode(v); err != nil {
 		return err
 	}
