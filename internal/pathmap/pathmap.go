@@ -4,13 +4,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
 )
+
+const maxFileSize = 4096
 
 var ErrOutside = errors.New("path is outside the mapped roots")
 
@@ -59,32 +61,48 @@ func resolveInside(pm []session.PathPair, p string) (string, error) {
 	return "", ErrOutside
 }
 
-// readFileLimit reads a file with a size limit to prevent DoS via blocking/expanding files.
-// Requires the file to be a regular file (rejects symlinks, FIFOs, etc).
-func readFileLimit(path string, maxSize int64) ([]byte, error) {
-	fi, err := os.Lstat(path)
+// openRegularFile opens a regular file, protecting against TOCTOU race and symlink attacks.
+// Uses O_NOFOLLOW (reject symlinks) and O_NONBLOCK (don't hang on FIFO).
+// Returns the open file descriptor (which must be closed by caller) or an error.
+func openRegularFile(path string) (*os.File, error) {
+	// Use syscall constants for O_NOFOLLOW and O_NONBLOCK (POSIX)
+	flags := os.O_RDONLY | syscall.O_NOFOLLOW | syscall.O_NONBLOCK
+	f, err := os.OpenFile(path, flags, 0)
 	if err != nil {
 		return nil, err
 	}
+
+	// Verify the opened file is actually a regular file by fstat on the FD
+	fi, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
 	if !fi.Mode().IsRegular() {
+		f.Close()
 		return nil, fmt.Errorf("not a regular file: %v", fi.Mode())
 	}
+	return f, nil
+}
 
-	f, err := os.Open(path)
+// readFileLimit reads a file with a size limit to prevent DoS.
+// Uses openRegularFile to avoid TOCTOU race (Lstat then Open).
+func readFileLimit(path string) ([]byte, error) {
+	f, err := openRegularFile(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
 
-	data, err := io.ReadAll(io.LimitReader(f, maxSize))
+	data, err := io.ReadAll(io.LimitReader(f, maxFileSize))
 	if err != nil {
 		return nil, err
 	}
 	// Check if file exceeded limit
-	if int64(len(data)) == maxSize {
+	if int64(len(data)) == maxFileSize {
 		var b [1]byte
 		if n, _ := f.Read(b[:]); n > 0 {
-			return nil, fmt.Errorf("file exceeds size limit (%d bytes)", maxSize)
+			return nil, fmt.Errorf("file exceeds size limit (%d bytes)", maxFileSize)
 		}
 	}
 	return data, nil
@@ -92,25 +110,15 @@ func readFileLimit(path string, maxSize int64) ([]byte, error) {
 
 // readCommonDir reads the commondir file from a git directory.
 // Returns the gitDir itself if commondir doesn't exist.
-// Validates the resolved commondir is within the mapped roots.
+// Validates the resolved commondir is within the mapped roots and is a directory.
 func readCommonDir(pm []session.PathPair, gitDir string) (string, error) {
 	commonPath := filepath.Join(gitDir, "commondir")
-	fi, err := os.Lstat(commonPath)
+	cd, err := readFileLimit(commonPath)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) {
 			// No commondir file; git directory is its own common directory
 			return gitDir, nil
 		}
-		return "", err
-	}
-
-	// Require regular file; reject directories, symlinks, FIFOs, etc.
-	if !fi.Mode().IsRegular() {
-		return "", fmt.Errorf("commondir is not a regular file: %v", fi.Mode())
-	}
-
-	cd, err := readFileLimit(commonPath, 4096)
-	if err != nil {
 		return "", err
 	}
 	c := strings.TrimSpace(string(cd))
@@ -122,6 +130,16 @@ func readCommonDir(pm []session.PathPair, gitDir string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("commondir: %w", err)
 	}
+
+	// Require commondir target to be a directory
+	fi, err := os.Stat(common)
+	if err != nil {
+		return "", fmt.Errorf("commondir target: %w", err)
+	}
+	if !fi.IsDir() {
+		return "", fmt.Errorf("commondir target is not a directory: %v", fi.Mode())
+	}
+
 	return common, nil
 }
 
@@ -178,7 +196,7 @@ func GitDirs(pm []session.PathPair, hostRepo string) (string, string, error) {
 	}
 
 	// .git is a regular file (gitdir pointer)
-	data, err := readFileLimit(dotgit, 4096)
+	data, err := readFileLimit(dotgit)
 	if err != nil {
 		return "", "", err
 	}
@@ -194,6 +212,16 @@ func GitDirs(pm []session.PathPair, hostRepo string) (string, string, error) {
 	if err != nil {
 		return "", "", fmt.Errorf("gitdir: %w", err)
 	}
+
+	// Require gitdir target to be a directory
+	gitStat, err := os.Stat(gitDir)
+	if err != nil {
+		return "", "", fmt.Errorf("gitdir target: %w", err)
+	}
+	if !gitStat.IsDir() {
+		return "", "", fmt.Errorf("gitdir target is not a directory: %v", gitStat.Mode())
+	}
+
 	commonDir, err := readCommonDir(pm, gitDir)
 	if err != nil {
 		return "", "", err

@@ -37,16 +37,24 @@ func TestResolveOK(t *testing.T) {
 
 func TestResolveRejects(t *testing.T) {
 	root, pm := setup(t)
-	for _, p := range []string{"/workspace/../etc", "/workspace2", "/other", "relative"} {
-		if _, err := Resolve(pm, p); err == nil {
-			t.Errorf("%q accepted", p)
+	// These paths should all be rejected with ErrOutside
+	for _, p := range []string{"/workspace/../etc", "/workspace2", "/other"} {
+		_, err := Resolve(pm, p)
+		if err == nil || !errors.Is(err, ErrOutside) {
+			t.Errorf("%q: got err %v, want ErrOutside", p, err)
 		}
+	}
+	// Relative path gets different error (not absolute)
+	_, err := Resolve(pm, "relative")
+	if err == nil {
+		t.Errorf("relative: path accepted")
 	}
 	if err := os.Symlink("/etc", filepath.Join(root, "proj", "escape")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Resolve(pm, "/workspace/escape"); err == nil {
-		t.Error("symlink escape accepted")
+	_, escapeErr := Resolve(pm, "/workspace/escape")
+	if escapeErr == nil || !errors.Is(escapeErr, ErrOutside) {
+		t.Errorf("symlink escape: got err %v, want ErrOutside", escapeErr)
 	}
 }
 
@@ -114,8 +122,9 @@ func TestResolveContainmentSingleRoot(t *testing.T) {
 	}
 
 	// Resolve should reject the escape even though root2 is a mapped root
-	if _, err := Resolve(pm, "/workspace/escape"); err == nil {
-		t.Error("cross-root symlink escape accepted")
+	_, err := Resolve(pm, "/workspace/escape")
+	if err == nil || !errors.Is(err, ErrOutside) {
+		t.Errorf("cross-root symlink escape: got err %v, want ErrOutside", err)
 	}
 }
 
@@ -420,5 +429,119 @@ func TestGitDirsMultipleMappedRoots(t *testing.T) {
 	g, c, err := GitDirs(pm, wt)
 	if err != nil || g != gd1 || c != cd {
 		t.Fatalf("got %q %q %v", g, c, err)
+	}
+}
+
+func TestResolveSamePrefixSibling(t *testing.T) {
+	root, pm := setup(t)
+	// Create a sibling directory with a name that matches root as a string prefix
+	// e.g., root = .../proj, sibling = .../proj-evil
+	// A symlink in proj pointing to ../proj-evil should be rejected
+	parent := filepath.Dir(root)
+	projEvil := filepath.Join(parent, filepath.Base(root)+"-evil")
+	if err := os.Mkdir(projEvil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(projEvil)
+
+	// Create symlink inside proj pointing to proj-evil
+	linkName := filepath.Join(root, "proj", "escape")
+	if err := os.Symlink(projEvil, linkName); err != nil {
+		t.Fatal(err)
+	}
+
+	// Resolve should reject this with ErrOutside (within() boundary check on host side)
+	_, err := Resolve(pm, "/workspace/escape")
+	if err == nil || !errors.Is(err, ErrOutside) {
+		t.Errorf("same-prefix sibling escape: got err %v, want ErrOutside", err)
+	}
+}
+
+func TestResolveUncleanContainerWithDotDot(t *testing.T) {
+	root, _ := setup(t)
+	// Unclean Container entry with .. and trailing-slash Host
+	pm := []session.PathPair{
+		{Container: "/a/../workspace", Host: filepath.Join(root, "proj") + "/"},
+	}
+	got, err := Resolve(pm, "/workspace/sub")
+	if err != nil || got != filepath.Join(root, "proj", "sub") {
+		t.Fatalf("got %q %v (expected %q)", got, err, filepath.Join(root, "proj", "sub"))
+	}
+}
+
+func TestGitDirsGitdirInSecondRoot(t *testing.T) {
+	// GitDirs allows gitdir in any mapped root (worktree scenarios)
+	root, pm := setup(t)
+	root2 := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root2, "other"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pm = append(pm, session.PathPair{Container: "/other", Host: root2})
+
+	// Create gitdir in the second mapped root
+	gd := filepath.Join(root2, "other", ".git")
+	if err := os.Mkdir(gd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a worktree in first root pointing to gitdir in second root
+	wt := filepath.Join(root, "proj", "sub")
+	if err := os.WriteFile(filepath.Join(wt, ".git"), []byte("gitdir: "+gd+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	g, c, err := GitDirs(pm, wt)
+	if err != nil || g != gd || c != gd {
+		t.Fatalf("got %q %q %v", g, c, err)
+	}
+}
+
+func TestGitDirsSymlinkToGitFileInside(t *testing.T) {
+	// Symlinked .git to a regular gitfile inside the same root should be rejected
+	root, pm := setup(t)
+	// Create a gitfile (containing gitdir pointer)
+	gitFile := filepath.Join(root, "proj", "mygit")
+	if err := os.WriteFile(gitFile, []byte("gitdir: /tmp/fake\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create symlink .git pointing to the gitfile
+	symGit := filepath.Join(root, "proj", ".git")
+	if err := os.Symlink(gitFile, symGit); err != nil {
+		t.Fatal(err)
+	}
+
+	_, _, err := GitDirs(pm, filepath.Join(root, "proj"))
+	if err == nil {
+		t.Fatal("symlink to gitfile inside root accepted")
+	}
+	// Should not be ErrOutside (file is inside the root, just not a directory)
+	if errors.Is(err, ErrOutside) {
+		t.Errorf("symlink to gitfile inside: got ErrOutside, want different error")
+	}
+}
+
+func TestGitDirsOversizeCommondir(t *testing.T) {
+	// commondir file with 5000 bytes should error (exceeds limit)
+	root, pm := setup(t)
+	gd := filepath.Join(root, "proj", ".git")
+	if err := os.Mkdir(gd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a oversize commondir file
+	cdPath := filepath.Join(gd, "commondir")
+	oversizeData := make([]byte, 5000)
+	for i := range oversizeData {
+		oversizeData[i] = 'a'
+	}
+	oversizeData[4999] = '\n'
+	if err := os.WriteFile(cdPath, oversizeData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, _, err := GitDirs(pm, filepath.Join(root, "proj"))
+	if err == nil {
+		t.Fatal("oversize commondir accepted")
 	}
 }
