@@ -56,7 +56,7 @@ type Env struct {
 }
 
 const usageText = `usage:
-  gatekeeper serve -config FILE
+  gatekeeper serve [-config FILE]
   gatekeeper session register [-socket S] -label L [-profile P] [-expires 24h] -map CONTAINER=HOST [-map ...]
   gatekeeper session list [-socket S]
   gatekeeper session revoke [-socket S] ID
@@ -154,10 +154,35 @@ func serve(args []string, env Env) error {
 	if err != nil {
 		return err
 	}
-	if len(pos) != 0 || *cfg == "" {
-		return usageErr("serve: -config FILE is required and nothing else")
+	if len(pos) != 0 {
+		return usageErr("serve: only -config FILE is accepted")
 	}
-	return env.Serve(*cfg)
+	path, err := ConfigPath(*cfg, env.Getenv)
+	if err != nil {
+		return err
+	}
+	return env.Serve(path)
+}
+
+// ConfigPath resolves the config file: flag, else
+// $XDG_CONFIG_HOME/gatekeeper/config.yaml, else ~/.config/gatekeeper/config.yaml.
+// A default derived from the environment must be absolute.
+func ConfigPath(flagValue string, getenv func(string) string) (string, error) {
+	if flagValue != "" {
+		return flagValue, nil
+	}
+	p, from := "", ""
+	if dir := getenv("XDG_CONFIG_HOME"); dir != "" {
+		p, from = filepath.Join(dir, "gatekeeper", "config.yaml"), "$XDG_CONFIG_HOME"
+	} else if home := getenv("HOME"); home != "" {
+		p, from = filepath.Join(home, ".config", "gatekeeper", "config.yaml"), "$HOME"
+	} else {
+		return "", errors.New("no config file: pass -config or set XDG_CONFIG_HOME or HOME")
+	}
+	if !filepath.IsAbs(p) {
+		return "", fmt.Errorf("default config file from %s must be an absolute path, got %q", from, p)
+	}
+	return p, nil
 }
 
 // SocketPath resolves the admin socket: flag, else $GATEKEEPER_SOCKET, else

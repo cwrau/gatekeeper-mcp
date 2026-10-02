@@ -46,14 +46,14 @@ At most 8 approval notifications run at once. Beyond that a notification is drop
 
 ## Deployment
 
-Copy `examples/gatekeeper.yaml`, adjust it, and run the server as the host user, the one who owns the git, `gh` and `glab` credentials. A systemd user unit ships in `contrib/systemd/gatekeeper.service`. Put the built binary at `~/.local/bin/gatekeeper` and install the unit with `systemctl --user link contrib/systemd/gatekeeper.service`:
+Copy `examples/gatekeeper.yaml`, adjust it, and run the server as the host user, the one who owns the git, `gh` and `glab` credentials. A systemd user unit ships in `contrib/systemd/gatekeeper-mcp.service`. Put the built binary at `~/.local/bin/gatekeeper` and install the unit with `systemctl --user link contrib/systemd/gatekeeper-mcp.service`:
 
 ```ini
 [Unit]
-Description=gatekeeper-mcp
+Description=gatekeeper-mcp host-side MCP action server
 
 [Service]
-ExecStart=%h/.local/bin/gatekeeper serve -config %h/.config/gatekeeper/config.yaml
+ExecStart=%h/.local/bin/gatekeeper serve
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 ```

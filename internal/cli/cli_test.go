@@ -104,7 +104,6 @@ func TestUsageErrorsExitTwo(t *testing.T) {
 		{"help"},
 		{"session"},
 		{"session", "bogus"},
-		{"serve"},
 		{"serve", "-config"},
 		{"serve", "-config", "c.yaml", "extra"},
 		{"serve", "-nope"},
@@ -129,7 +128,7 @@ func TestUsageErrorsExitTwo(t *testing.T) {
 		if got := h.run(args...); got != ExitUsage {
 			t.Fatalf("%q: exit %d, want %d (stderr %q)", args, got, ExitUsage, h.stderr.String())
 		}
-		if !strings.Contains(h.stderr.String(), "usage:\n  gatekeeper serve -config FILE") {
+		if !strings.Contains(h.stderr.String(), "usage:\n  gatekeeper serve [-config FILE]") {
 			t.Fatalf("%q: no usage on stderr: %q", args, h.stderr.String())
 		}
 		if h.stdout.Len() != 0 || len(h.client.calls) != 0 || len(h.served) != 0 {
@@ -391,5 +390,31 @@ func TestReadAnswerStopsAtTheLine(t *testing.T) {
 	}
 	if r.Len() != len("rest") {
 		t.Fatalf("read past the line: %d bytes left", r.Len())
+	}
+}
+
+func TestServeDefaultConfigPath(t *testing.T) {
+	for _, tc := range []struct {
+		env  map[string]string
+		want string
+		fail bool
+	}{
+		{map[string]string{"XDG_CONFIG_HOME": "/x/cfg", "HOME": "/h"}, "/x/cfg/gatekeeper/config.yaml", false},
+		{map[string]string{"HOME": "/h"}, "/h/.config/gatekeeper/config.yaml", false},
+		{map[string]string{"XDG_CONFIG_HOME": "rel"}, "", true},
+		{map[string]string{}, "", true},
+	} {
+		h := newHarness()
+		h.env = tc.env
+		got := h.run("serve")
+		if tc.fail {
+			if got != ExitError || len(h.served) != 0 {
+				t.Fatalf("%v: exit %d, served %q", tc.env, got, h.served)
+			}
+			continue
+		}
+		if got != ExitOK || !reflect.DeepEqual(h.served, []string{tc.want}) {
+			t.Fatalf("%v: exit %d, served %q, want %q", tc.env, got, h.served, tc.want)
+		}
 	}
 }
