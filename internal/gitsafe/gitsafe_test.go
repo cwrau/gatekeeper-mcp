@@ -76,7 +76,7 @@ func TestCheckConfig(t *testing.T) {
 		t.Fatalf("empty config rejected: %v", err)
 	}
 	for _, key := range []string{
-		"core.sshCommand", "Core.SshCommand", "CORE.HOOKSPATH", "core.hooksPath", "core.fsmonitor", "core.pager",
+		"core.sshCommand", "Core.SshCommand", "core.fsmonitor", "core.pager",
 		"gpg.program", "gpg.ssh.program", "user.signingkey", "credential.helper",
 		"include.path", "includeIf.gitdir:/x.path", "Url.https://evil/.insteadOf", "url.x.pushInsteadOf",
 		"remote.origin.pushurl", "remote.origin.proxy", "filter.lfs.clean", "alias.x", "protocol.ext.allow",
@@ -89,6 +89,36 @@ func TestCheckConfig(t *testing.T) {
 		if err == nil {
 			t.Errorf("%q accepted", key)
 		}
+	}
+}
+
+// core.hooksPath is accepted but ignored: gitexec never copies it into the shadow config and
+// forces core.hooksPath=/dev/null (TestRepoHooksPathIgnored).
+func TestCheckConfigAcceptsToolMetadata(t *testing.T) {
+	for _, key := range []string{
+		"remote.origin.gh-resolved", "remote.o.dmb-enabled", "delete-merged-branches.configured",
+		"branch.feat/x.vscode-merge-base", "Branch.main.VSCode-Merge-Base",
+	} {
+		if err := CheckConfig([]Entry{{key, "x"}}, nil); err != nil {
+			t.Errorf("%q rejected: %v", key, err)
+		}
+	}
+}
+
+func TestCheckConfigAcceptsHooksPath(t *testing.T) {
+	for _, key := range []string{"core.hooksPath", "CORE.HOOKSPATH", "core.hookspath"} {
+		if err := CheckConfig([]Entry{{key, "/repo/.git/hooks"}}, nil); err != nil {
+			t.Errorf("%q rejected: %v", key, err)
+		}
+	}
+	for _, key := range []string{"core.hooksPath\n", "core.hooksPath ", "core.hooksPath.x"} {
+		if err := CheckConfig([]Entry{{key, "x"}}, nil); err == nil {
+			t.Errorf("%q accepted", key)
+		}
+	}
+	err := CheckConfig([]Entry{{"core.hooksPath", "/x"}, {"core.sshCommand", "evil"}}, nil)
+	if err == nil || !strings.Contains(err.Error(), "core.sshCommand") || strings.Contains(err.Error(), "hooksPath") {
+		t.Fatalf("got %v", err)
 	}
 }
 
@@ -126,7 +156,7 @@ func TestCheckConfigValueAndMultiValue(t *testing.T) {
 	if err := CheckConfig(ok, nil); err != nil {
 		t.Fatal(err)
 	}
-	bad := append(append([]Entry{}, ok...), Entry{"core.hookspath", ""})
+	bad := append(append([]Entry{}, ok...), Entry{"core.fsmonitor", ""})
 	if err := CheckConfig(bad, nil); err == nil {
 		t.Fatal("key with no value accepted")
 	}
@@ -147,7 +177,7 @@ func TestExtraAllowCannotOverrideHardDeny(t *testing.T) {
 		t.Fatal("hard deny overridden")
 	}
 	for _, key := range []string{
-		"core.sshcommand", "core.hookspath", "core.fsmonitor", "core.pager", "core.editor", "core.askpass",
+		"core.sshcommand", "core.fsmonitor", "core.pager", "core.editor", "core.askpass",
 		"core.gitproxy", "core.worktree", "gpg.program", "user.signingkey", "credential.helper",
 		"include.path", "includeif.gitdir:/x.path", "url.x.insteadof", "remote.o.proxy", "remote.o.pushurl",
 		"remote.o.receivepack", "remote.o.uploadpack", "remote.o.vcs", "filter.x.clean", "diff.x.textconv",
@@ -296,10 +326,13 @@ func TestLoadRepoConfigOddKeysAndValues(t *testing.T) {
 	if err == nil {
 		t.Fatal("hostile config accepted")
 	}
-	for _, k := range []string{"core.sshcommand", "core.hookspath", "url.https://evil/.insteadof", "includeif.gitdir:/x.path", "remote.a.b.pushurl"} {
+	for _, k := range []string{"core.sshcommand", "url.https://evil/.insteadof", "includeif.gitdir:/x.path", "remote.a.b.pushurl"} {
 		if !strings.Contains(err.Error(), k) {
 			t.Errorf("%q not reported: %v", k, err)
 		}
+	}
+	if strings.Contains(err.Error(), "core.hookspath") {
+		t.Errorf("ignored key reported: %v", err)
 	}
 }
 

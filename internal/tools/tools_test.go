@@ -358,7 +358,6 @@ func TestHostileConfigIsRefusedBeforeGit(t *testing.T) {
 	for _, kv := range [][2]string{
 		{"core.sshCommand", "touch " + marker},
 		{"core.fsmonitor", "touch " + marker},
-		{"core.hooksPath", "/tmp"},
 		{"hook.pre-commit.command", "touch " + marker},
 		{"filter.x.clean", "touch " + marker},
 		{"credential.helper", "!touch " + marker},
@@ -426,6 +425,8 @@ func TestPoisonedHooksAndAttributesDoNotRun(t *testing.T) {
 		mustWrite(t, filepath.Join(f.hostDir, ".git", "hooks", h), "#!/bin/sh\ntouch "+filepath.Join(markers, "hook-"+h)+"\n", 0o755)
 	}
 	mustWrite(t, filepath.Join(f.hostDir, ".git", "info", "attributes"), "* filter=evil\n", 0o644)
+	// A repository-set hooks path (pre-commit, husky) is accepted but never takes effect.
+	sh(t, f.hostDir, "config", "core.hooksPath", filepath.Join(f.hostDir, ".git", "hooks"))
 	if _, err := f.deps.GitCommit(bg(), f.sess, CommitInput{RepoPath: "/workspace", Message: "feat: a"}); err != nil {
 		t.Fatal(err)
 	}

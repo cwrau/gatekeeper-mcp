@@ -210,7 +210,7 @@ func matchAny(res []*regexp.Regexp, key string) bool {
 }
 
 var hardDenyPatterns = []string{
-	"core.sshcommand", "core.hookspath", "core.fsmonitor*", "core.pager", "core.editor",
+	"core.sshcommand", "core.fsmonitor*", "core.pager", "core.editor",
 	"core.askpass", "core.gitproxy", "core.worktree", "core.alternaterefscommand",
 	"core.attributesfile", "core.excludesfile", "core.sparsecheckout", "core.untrackedcache",
 	"extensions.partialclone", "extensions.refstorage",
@@ -227,6 +227,15 @@ var hardDenyPatterns = []string{
 
 var hardDeny = compile(hardDenyPatterns)
 
+// ignoredPatterns are keys CheckConfig accepts although they are not allowlisted: nothing ever
+// reads them. Host git runs against a generated shadow GIT_DIR whose config is built from a few
+// verified values (see gitexec.shadowConfig) and always gets -c core.hooksPath=/dev/null, so a
+// repository-set hooks path cannot take effect. Hook managers (pre-commit, husky, lefthook) set
+// it routinely, and refusing it would make those repositories unusable.
+var ignoredPatterns = []string{"core.hookspath"}
+
+var ignored = compile(ignoredPatterns)
+
 var defaultAllowPatterns = []string{
 	"core.repositoryformatversion", "core.filemode", "core.bare", "core.logallrefupdates",
 	"core.ignorecase", "core.precomposeunicode", "core.symlinks", "core.autocrlf", "core.eol",
@@ -234,6 +243,7 @@ var defaultAllowPatterns = []string{
 	"user.name", "user.email", "commit.gpgsign",
 	"branch.*.remote", "branch.*.merge", "branch.*.rebase", "branch.*.description",
 	"remote.*.url", "remote.*.fetch", "remote.*.tagopt", "remote.*.prune",
+	"remote.*.gh-resolved", "remote.*.dmb-enabled", "delete-merged-branches.*", "branch.*.vscode-merge-base",
 	"push.default", "push.autosetupremote", "pull.rebase", "pull.ff", "fetch.prune",
 	"rebase.autostash", "merge.ff", "init.defaultbranch",
 }
@@ -258,6 +268,9 @@ func CheckConfig(entries []Entry, extraAllow []string) error {
 	for _, e := range entries {
 		if hasControl(e.Key) {
 			bad = append(bad, fmt.Sprintf("%q", e.Key))
+			continue
+		}
+		if matchAny(ignored, e.Key) {
 			continue
 		}
 		if matchAny(hardDeny, e.Key) || !(matchAny(defaultAllow, e.Key) || matchAny(extra, e.Key)) {
