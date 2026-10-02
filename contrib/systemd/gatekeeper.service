@@ -1,0 +1,7 @@
+[Unit]
+Description=gatekeeper-mcp host-side MCP action server
+
+[Service]
+ExecStart=%h/.local/bin/gatekeeper serve -config %h/.config/gatekeeper/config.yaml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
