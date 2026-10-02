@@ -1,0 +1,11 @@
+[Unit]
+Description=gatekeeper-mcp listener for sandboxes
+
+# Binds every address so it keeps working when the host address changes. The
+# bearer token is the only barrier. A sandbox reaches this through
+# host.containers.internal. Needs localhost-proxy@.service (systemd-socket-proxyd
+# towards 127.0.0.2:%I); listen.mcp in the config must be 127.0.0.2:8790.
+[Socket]
+ListenStream=8787
+FreeBind=yes
+Service=localhost-proxy@8790.service
