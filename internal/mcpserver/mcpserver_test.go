@@ -326,6 +326,14 @@ type rawResp struct {
 	body   string
 }
 
+// withoutDate drops the Date header, which net/http sets per response and
+// changes whenever two responses straddle a second boundary.
+func withoutDate(h http.Header) http.Header {
+	c := h.Clone()
+	c.Del("Date")
+	return c
+}
+
 // raw sends one POST with the standard MCP headers plus hdr (a nil value
 // removes nothing: absent keys are simply not set).
 func raw(t *testing.T, e *env, method, body string, hdr map[string]string) rawResp {
@@ -435,7 +443,7 @@ func TestRejectsBadAuthorization(t *testing.T) {
 			ref = &r
 			continue
 		}
-		if r.body != ref.body || !reflect.DeepEqual(r.header, ref.header) {
+		if r.body != ref.body || !reflect.DeepEqual(withoutDate(r.header), withoutDate(ref.header)) {
 			t.Errorf("%s: response differs from the others: %+v vs %+v", name, r, *ref)
 		}
 	}
