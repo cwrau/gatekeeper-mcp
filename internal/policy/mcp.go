@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"slices"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/cwrau/gatekeeper-mcp/internal/mcpname"
 )
@@ -28,8 +31,11 @@ type MCPServer struct {
 }
 
 // globMatch matches s against pattern where * matches any run of characters
-// (including / and none) and ? matches exactly one rune.
+// (including / and none) and ? matches exactly one rune. Empty pattern never matches.
 func globMatch(pattern, s string) bool {
+	if pattern == "" {
+		return false
+	}
 	p, t := []rune(pattern), []rune(s)
 	pi, ti, star, mark := 0, 0, -1, 0
 	for ti < len(t) {
@@ -86,10 +92,13 @@ func (c *Config) evaluateMCP(a Action) Decision {
 	return Decision{Tier: Tier2, Reason: "no mcp rule matches; default tier 2"}
 }
 
-// MCPHidden reports whether a tool is left out of tools/list: the first rule
-// that matches the tool name and has no argument conditions decides (deny
-// hides); argument-conditional rules are skipped because their outcome depends
-// on a call. With no such rule the server default decides.
+// MCPHidden reports whether a tool is left out of tools/list. It only
+// decides what tools/list shows: the first unconditional rule (no argument
+// conditions) that matches the tool name decides (deny hides); argument-conditional
+// rules are skipped because their outcome depends on the call's arguments.
+// With no such rule the server default decides. MCPHidden and Evaluate may
+// disagree (e.g., a tool can be hidden but still allowed with certain arguments):
+// Evaluate is the authority on what is allowed for any given call.
 func (c *Config) MCPHidden(server, tool string) bool {
 	srv := c.MCP[server]
 	for _, r := range srv.Rules {
@@ -101,36 +110,131 @@ func (c *Config) MCPHidden(server, tool string) bool {
 }
 
 // ScalarArgs returns the top-level scalar members of a JSON object as strings:
-// strings unquoted, numbers and booleans as their JSON text. Objects, arrays
-// and null are omitted. Empty input is an empty object; any other non-object is
-// an error.
+// strings unquoted, numbers canonicalized (1e3 and 1000.0 both become 1000),
+// booleans as "true" or "false". Objects, arrays and null are omitted.
+// Empty input is an empty object; null or any other non-object is an error.
+// Errors if input contains invalid UTF-8, duplicate keys, or keys that differ
+// only in case.
 func ScalarArgs(raw []byte) (map[string]string, error) {
 	raw = bytes.TrimSpace(raw)
 	out := map[string]string{}
 	if len(raw) == 0 {
 		return out, nil
 	}
-	var members map[string]json.RawMessage
+	if !utf8.Valid(raw) {
+		return nil, errors.New("arguments contain invalid UTF-8")
+	}
+	if bytes.Equal(raw, []byte("null")) {
+		return nil, errors.New("arguments must be a JSON object")
+	}
+
+	// First pass: check for duplicate/case-fold keys using UseNumber for literals
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, errors.New("arguments must be a JSON object")
+	}
+	if tok != json.Delim('{') {
+		return nil, errors.New("arguments must be a JSON object")
+	}
+
+	seenLower := map[string]string{}
+	numLiterals := map[string]json.Number{}
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, errors.New("arguments must be a JSON object")
+		}
+		if tok == json.Delim('}') {
+			break
+		}
+		k := tok.(string)
+		kLower := strings.ToLower(k)
+		if orig, seen := seenLower[kLower]; seen {
+			return nil, fmt.Errorf("duplicate argument key %q", orig)
+		}
+		seenLower[kLower] = k
+
+		// For the value, we need to consume it properly
+		// If it's a number, capture it; otherwise just skip it
+		v, err := dec.Token()
+		if err != nil {
+			return nil, errors.New("arguments contain an invalid value")
+		}
+
+		// If the value is a complex type (Delim), we need to skip its contents
+		if d, ok := v.(json.Delim); ok {
+			// For arrays '[' or objects '{', we need to skip to the matching closing delimiter
+			if d == '[' || d == '{' {
+				depth := 1
+				for depth > 0 && dec.More() {
+					t, err := dec.Token()
+					if err != nil {
+						return nil, errors.New("arguments contain an invalid value")
+					}
+					if t == '[' || t == '{' {
+						depth++
+					} else if t == ']' || t == '}' {
+						depth--
+					}
+				}
+			}
+		} else if num, ok := v.(json.Number); ok {
+			// Record number literals for length check
+			numLiterals[k] = num
+		}
+	}
+
+	// Check number literal lengths
+	for k, num := range numLiterals {
+		if len(num.String()) > 64 {
+			return nil, fmt.Errorf("argument %q has a number literal longer than 64 bytes", k)
+		}
+	}
+
+	// Second pass: process values with standard decoding
+	var members map[string]interface{}
 	if err := json.Unmarshal(raw, &members); err != nil {
 		return nil, errors.New("arguments must be a JSON object")
 	}
+
 	for k, v := range members {
-		v = bytes.TrimSpace(v)
-		if len(v) == 0 {
-			continue
-		}
-		switch {
-		case v[0] == '"':
-			var s string
-			if err := json.Unmarshal(v, &s); err != nil {
-				return nil, errors.New("arguments contain an invalid string")
+		switch val := v.(type) {
+		case string:
+			out[k] = val
+		case float64:
+			canonical, err := canonicalizeNumber(json.Number(strconv.FormatFloat(val, 'f', -1, 64)).String())
+			if err != nil {
+				return nil, err
 			}
-			out[k] = s
-		case string(v) == "true", string(v) == "false", v[0] == '-', v[0] >= '0' && v[0] <= '9':
-			out[k] = string(v)
+			out[k] = canonical
+		case bool:
+			if val {
+				out[k] = "true"
+			} else {
+				out[k] = "false"
+			}
+		case nil, map[string]interface{}, []interface{}:
+			// objects, arrays, null are omitted
 		}
 	}
+
 	return out, nil
+}
+
+func canonicalizeNumber(s string) (string, error) {
+	r := new(big.Rat)
+	if _, ok := r.SetString(s); !ok {
+		return "", fmt.Errorf("invalid number %q", s)
+	}
+
+	if r.IsInt() {
+		return r.Num().String(), nil
+	}
+
+	f, _ := r.Float64()
+	return strconv.FormatFloat(f, 'f', -1, 64), nil
 }
 
 // validGlob allows printable ASCII except the characters path.Match would
@@ -148,7 +252,14 @@ func validGlob(g string) bool {
 }
 
 func (c *Config) validateMCP() error {
-	for name, srv := range c.MCP {
+	names := make([]string, 0, len(c.MCP))
+	for name := range c.MCP {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+
+	for _, name := range names {
+		srv := c.MCP[name]
 		if !mcpname.Valid(name) {
 			return fmt.Errorf("mcp: server name %q must match [a-z0-9][a-z0-9_-]{0,63}", name)
 		}
@@ -163,7 +274,13 @@ func (c *Config) validateMCP() error {
 			if r.Tier == nil {
 				return fmt.Errorf("%s (%s): tier is required", where, r.Tool)
 			}
-			for arg, pats := range r.Args {
+			argNames := make([]string, 0, len(r.Args))
+			for arg := range r.Args {
+				argNames = append(argNames, arg)
+			}
+			slices.Sort(argNames)
+			for _, arg := range argNames {
+				pats := r.Args[arg]
 				if arg == "" {
 					return fmt.Errorf("%s (%s): argument name must not be empty", where, r.Tool)
 				}

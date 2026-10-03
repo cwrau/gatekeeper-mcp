@@ -1,7 +1,9 @@
 package policy
 
 import (
+	"strings"
 	"testing"
+	"time"
 )
 
 func tp(t Tier) *Tier { return &t }
@@ -149,5 +151,189 @@ func TestMCPConfigLoadValidation(t *testing.T) {
 		{"quoted default", "mcp:\n  a:\n    default: '1'\n", "tier must be"},
 	} {
 		t.Run(tc.name, func(t *testing.T) { loadErr(t, header+goodRemotes+tc.yaml, tc.want) })
+	}
+}
+
+func TestScalarArgsNumberCanonicalization(t *testing.T) {
+	cases := []struct {
+		input string
+		want  string
+	}{
+		{`{"n":1e3}`, "1000"},
+		{`{"n":1000.0}`, "1000"},
+		{`{"n":1000}`, "1000"},
+		{`{"n":-0}`, "0"},
+		{`{"n":1.50}`, "1.5"},
+	}
+	for _, tc := range cases {
+		got, err := ScalarArgs([]byte(tc.input))
+		if err != nil {
+			t.Errorf("ScalarArgs(%q): %v", tc.input, err)
+			continue
+		}
+		if got["n"] != tc.want {
+			t.Errorf("ScalarArgs(%q): n=%q, want %q", tc.input, got["n"], tc.want)
+		}
+	}
+}
+
+func TestScalarArgsLargeInteger(t *testing.T) {
+	input := `{"n":` + strings.Repeat("1", 100) + `}`
+	_, err := ScalarArgs([]byte(input))
+	if err == nil {
+		t.Fatal("accepted number literal longer than 64 bytes")
+	}
+}
+
+func TestScalarArgsStringEscapes(t *testing.T) {
+	got, err := ScalarArgs([]byte(`{"s":"hello\nworld","e":"❌"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got["s"] != "hello\nworld" {
+		t.Errorf("escape: got %q", got["s"])
+	}
+	if got["e"] != "❌" {
+		t.Errorf("unicode: got %q", got["e"])
+	}
+}
+
+func TestScalarArgsEmptyObject(t *testing.T) {
+	got, err := ScalarArgs([]byte(`{}`))
+	if err != nil || len(got) != 0 {
+		t.Fatalf("empty object: got %v, %v", got, err)
+	}
+}
+
+func TestScalarArgsWhitespacePadded(t *testing.T) {
+	got, err := ScalarArgs([]byte(`  {  "a" : "b"  }  `))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got["a"] != "b" {
+		t.Fatalf("got %v", got)
+	}
+}
+
+func TestScalarArgsNull(t *testing.T) {
+	_, err := ScalarArgs([]byte(`null`))
+	if err == nil {
+		t.Fatal("null accepted")
+	}
+}
+
+func TestScalarArgsDuplicateKey(t *testing.T) {
+	_, err := ScalarArgs([]byte(`{"domain":"lock","domain":"light"}`))
+	if err == nil {
+		t.Fatal("duplicate key accepted")
+	}
+}
+
+func TestScalarArgsCaseFoldDuplicate(t *testing.T) {
+	_, err := ScalarArgs([]byte(`{"a":1,"A":2}`))
+	if err == nil {
+		t.Fatal("case-fold duplicate accepted")
+	}
+}
+
+func TestScalarArgsInvalidUTF8(t *testing.T) {
+	_, err := ScalarArgs([]byte{'{', '"', 'a', '"', ':', '"', 0xFF, '"', '}'})
+	if err == nil {
+		t.Fatal("invalid UTF-8 accepted")
+	}
+}
+
+func TestScalarArgsNestedDuplicate(t *testing.T) {
+	got, err := ScalarArgs([]byte(`{"a":{"k":1,"k":2}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got["a"]; ok {
+		t.Fatal("nested object with duplicate keys should be omitted")
+	}
+}
+
+func TestMCPArgFallThroughToLaterRule(t *testing.T) {
+	c := cfgWith("m", MCPServer{Rules: []MCPRule{
+		{Tool: "x", Args: map[string][]string{"a": {"bad"}}, Tier: tp(Tier0)},
+		{Tool: "x", Tier: tp(Tier1)},
+	}})
+	if got := c.Evaluate(Action{Server: "m", Tool: "x", Args: map[string]string{"a": "good"}}).Tier; got != Tier1 {
+		t.Fatalf("arg mismatch didn't fall through: tier %v", got)
+	}
+}
+
+func TestMCPArgFallThroughToDefault(t *testing.T) {
+	c := cfgWith("m", MCPServer{
+		Default: tp(Tier1),
+		Rules: []MCPRule{
+			{Tool: "x", Args: map[string][]string{"a": {"bad"}}, Tier: tp(Tier0)},
+		},
+	})
+	if got := c.Evaluate(Action{Server: "m", Tool: "x", Args: map[string]string{"a": "good"}}).Tier; got != Tier1 {
+		t.Fatalf("arg mismatch didn't fall through to default: tier %v", got)
+	}
+}
+
+func TestGlobMatchPathological(t *testing.T) {
+	pattern := strings.Repeat("a*", 5) + "b"
+	s := strings.Repeat("a", 5000)
+	done := make(chan bool, 1)
+	go func() {
+		globMatch(pattern, s)
+		done <- true
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("glob match timeout on pathological pattern")
+	}
+}
+
+func TestGlobMatchEmptyPattern(t *testing.T) {
+	if globMatch("", "") {
+		t.Error("empty pattern should not match empty string")
+	}
+	if globMatch("", "x") {
+		t.Error("empty pattern should not match non-empty")
+	}
+}
+
+func TestScalarArgsDenyTier(t *testing.T) {
+	c := cfgWith("m", MCPServer{Rules: []MCPRule{
+		{Tool: "x", Tier: tp(Deny)},
+	}})
+	if got := c.Evaluate(Action{Server: "m", Tool: "x"}).Tier; got != Deny {
+		t.Fatalf("deny tier not applied: %v", got)
+	}
+}
+
+func TestScalarArgsNumberGlobMatch(t *testing.T) {
+	c := cfgWith("m", MCPServer{Rules: []MCPRule{
+		{Tool: "x", Args: map[string][]string{"n": {"1000"}}, Tier: tp(Tier0)},
+	}})
+	args, err := ScalarArgs([]byte(`{"n":1e3}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.Evaluate(Action{Server: "m", Tool: "x", Args: args}).Tier; got != Tier0 {
+		t.Fatalf("canonicalized number didn't match glob: tier %v", got)
+	}
+}
+
+func TestMCPHiddenAndEvaluateDisagree(t *testing.T) {
+	c := cfgWith("m", MCPServer{Rules: []MCPRule{
+		{Tool: "x", Args: map[string][]string{"a": {"1"}}, Tier: tp(Tier0)},
+		{Tool: "x", Tier: tp(Deny)},
+	}})
+	if !c.MCPHidden("m", "x") {
+		t.Fatal("tool should be hidden by unconditional deny rule")
+	}
+	args, err := ScalarArgs([]byte(`{"a":"1"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.Evaluate(Action{Server: "m", Tool: "x", Args: args}).Tier; got != Tier0 {
+		t.Fatalf("evaluate with matching arg should be Tier0, not %v", got)
 	}
 }
