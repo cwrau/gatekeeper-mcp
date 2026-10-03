@@ -447,7 +447,7 @@ func TestStartupFailureReleasesEverything(t *testing.T) {
 
 func TestStartupSweepsStaleShadowDirs(t *testing.T) {
 	w := newWorld(t)
-	store, err := session.Open(w.sessionsPath)
+	store, err := session.Open(w.dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -485,7 +485,7 @@ func TestAdminRefusesGatekeeperStateAsAHostPath(t *testing.T) {
 	sshDir := filepath.Join(w.home, ".ssh")
 	mustMkdir(t, sshDir, 0o700)
 	for _, d := range []string{
-		filepath.Dir(w.socket), filepath.Dir(w.sessionsPath), filepath.Dir(w.auditPath), filepath.Join(w.root, "state"),
+		filepath.Dir(w.socket), filepath.Dir(w.sessionsPath), filepath.Dir(w.dbPath), filepath.Dir(w.auditPath), filepath.Join(w.root, "state"),
 		filepath.Dir(w.cfgPath), w.home, sshDir, w.root,
 	} {
 		_, err := s.admin.Register(admin.RegisterRequest{Label: "x", PathMap: []session.PathPair{{Container: "/w", Host: d}}})

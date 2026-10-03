@@ -64,6 +64,7 @@ type world struct {
 	markers          string
 	cfgPath          string
 	sessionsPath     string
+	dbPath           string // default state_db: next to sessions_path
 	auditPath        string
 	socket           string
 	notif            *recNotifier
@@ -171,6 +172,7 @@ func newWorld(t *testing.T) *world {
 		markers:      filepath.Join(root, "markers"),
 		cfgPath:      filepath.Join(root, "etc", "gatekeeper.yaml"),
 		sessionsPath: filepath.Join(root, "state", "sessions", "sessions.json"),
+		dbPath:       filepath.Join(root, "state", "sessions", "gatekeeper.db"),
 		auditPath:    filepath.Join(root, "state", "audit", "audit.jsonl"),
 		socket:       filepath.Join(root, "run", "gatekeeper", "admin.sock"),
 		notif:        &recNotifier{},

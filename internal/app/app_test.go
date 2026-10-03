@@ -247,6 +247,10 @@ func TestRestartOnlyNamesEverySettingThatNeedsARestart(t *testing.T) {
 		{"listen.admin_socket", "run/admin.sock", "run/other.sock"},
 		{"audit_path", "audit.jsonl", "audit2.jsonl"},
 		{"sessions_path", "sessions.json", "sessions2.json"},
+		{"state_db", "sessions.json\n", "sessions.json\nstate_db: " + filepath.Join(dir, "other.db") + "\n"},
+		{"upstreams.max_processes", "remotes:", "upstreams:\n  max_processes: 5\nremotes:"},
+		{"upstreams.idle_timeout", "remotes:", "upstreams:\n  idle_timeout: 0s\nremotes:"},
+		{"upstreams.path", "remotes:", "upstreams:\n  path: /usr/bin\nremotes:"},
 		{"approval.base_url", "base_url: https://g", "base_url: https://h"},
 		{"approval.timeout", "base_url: https://g", "base_url: https://g\n  timeout: 5m"},
 		{"approval.client_ip_header", "base_url: https://g", "base_url: https://g\n  client_ip_header: X-Real-IP"},
@@ -577,8 +581,8 @@ func TestAdminServerSettings(t *testing.T) {
 func TestForbiddenRootsCoverStateConfigAndCredentials(t *testing.T) {
 	t.Setenv("HOME", "/home/u")
 	t.Setenv("XDG_CONFIG_HOME", "/home/u/xdg")
-	got := forbiddenRoots("/run/gk/admin.sock", "/state/s/sessions.json", "/state/a/audit.jsonl", "/etc/gk/config.yaml")
-	want := []string{"/run/gk", "/state/s", "/state/a", "/etc/gk", "/home/u/.gitconfig", "/home/u/.ssh", "/home/u/xdg/git", "/home/u/xdg/gh", "/home/u/xdg/glab-cli"}
+	got := forbiddenRoots("/run/gk/admin.sock", "/state/s/sessions.json", "/state/d/gatekeeper.db", "/state/a/audit.jsonl", "/etc/gk/config.yaml")
+	want := []string{"/run/gk", "/state/s", "/state/d", "/state/a", "/etc/gk", "/home/u/.gitconfig", "/home/u/.ssh", "/home/u/xdg/git", "/home/u/xdg/gh", "/home/u/xdg/glab-cli"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("forbiddenRoots = %q, want %q", got, want)
 	}

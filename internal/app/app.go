@@ -132,7 +132,7 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	a.cfg.Store(cfg)
 	a.bgCtx, a.bgCancel = context.WithCancel(context.Background())
 
-	if a.sessions, err = session.Open(cfg.SessionsPath); err != nil {
+	if a.sessions, err = session.Open(cfg.StateDB); err != nil {
 		return err
 	}
 	defer func() {
@@ -140,6 +140,11 @@ func RunWith(ctx context.Context, o Options) (err error) {
 			err = errors.Join(err, fmt.Errorf("close session store: %w", cerr))
 		}
 	}()
+	if n, ierr := a.sessions.ImportLegacy(cfg.SessionsPath); ierr != nil {
+		return fmt.Errorf("import legacy sessions: %w", ierr)
+	} else if n > 0 {
+		slog.Info("imported legacy sessions", "count", n, "renamed_to", cfg.SessionsPath+".imported")
+	}
 	al, err := audit.Open(cfg.AuditPath)
 	if err != nil {
 		return err
@@ -219,7 +224,7 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	apprSrv := approvalServer(track.wrap(a.mgr.PageHandler(approval.NewRateLimiter(int(cfg.Approval.RateLimit), pageWindow), cfg.Approval.ClientIPHeader)), base)
 	adminSrv := adminServer(&admin.API{
 		Sessions: a.sessions, Approvals: a.mgr,
-		ForbiddenRoots: forbiddenRoots(listen.AdminSocket, cfg.SessionsPath, cfg.AuditPath, cfgPath),
+		ForbiddenRoots: forbiddenRoots(listen.AdminSocket, cfg.SessionsPath, cfg.StateDB, cfg.AuditPath, cfgPath),
 	}, base)
 
 	servers := []*http.Server{mcpSrv, apprSrv, adminSrv}
@@ -303,8 +308,8 @@ func (t *inflight) closeAndWait(d time.Duration) bool {
 // gatekeeper's own socket, state and config directories and the host user's
 // git, ssh and forge credentials. It is a guard rail, not a complete list:
 // the integrator must keep every other credential store out of the sandbox.
-func forbiddenRoots(socket, sessions, auditPath, configPath string) []string {
-	roots := []string{filepath.Dir(socket), filepath.Dir(sessions), filepath.Dir(auditPath), filepath.Dir(configPath)}
+func forbiddenRoots(socket, sessions, stateDB, auditPath, configPath string) []string {
+	roots := []string{filepath.Dir(socket), filepath.Dir(sessions), filepath.Dir(stateDB), filepath.Dir(auditPath), filepath.Dir(configPath)}
 	if home, err := os.UserHomeDir(); err == nil && filepath.IsAbs(home) {
 		roots = append(roots, filepath.Join(home, ".gitconfig"), filepath.Join(home, ".ssh"))
 	}
@@ -428,6 +433,10 @@ func restartOnly(prev, next *policy.Config) []string {
 		{"listen.admin_socket", prev.Listen.AdminSocket != next.Listen.AdminSocket},
 		{"audit_path", prev.AuditPath != next.AuditPath},
 		{"sessions_path", prev.SessionsPath != next.SessionsPath},
+		{"state_db", prev.StateDB != next.StateDB},
+		{"upstreams.idle_timeout", !durPtrEqual(prev.Upstreams.IdleTimeout, next.Upstreams.IdleTimeout)},
+		{"upstreams.max_processes", prev.Upstreams.MaxProcesses != next.Upstreams.MaxProcesses},
+		{"upstreams.path", prev.Upstreams.Path != next.Upstreams.Path},
 		{"notify_command", !slices.Equal(prev.NotifyCommand, next.NotifyCommand)},
 		{"approval.timeout", prev.Approval.Timeout != next.Approval.Timeout},
 		{"approval.base_url", prev.Approval.BaseURL != next.Approval.BaseURL},
@@ -564,4 +573,11 @@ func (a *app) stopBackground() {
 	a.bgMu.Unlock()
 	a.bgCancel()
 	a.bg.Wait()
+}
+
+func durPtrEqual(a, b *time.Duration) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }

@@ -143,6 +143,7 @@ type Config struct {
 	NotifyCommand []string `yaml:"notify_command"`
 	AuditPath     string   `yaml:"audit_path"`
 	SessionsPath  string   `yaml:"sessions_path"`
+	StateDB       string   `yaml:"state_db"`
 	Listen        struct {
 		MCP         string `yaml:"mcp"`
 		Approval    string `yaml:"approval"`
@@ -162,6 +163,7 @@ type Config struct {
 	Remotes         []Remote           `yaml:"remotes"`
 	Rules           []Rule             `yaml:"rules"`
 	Profiles        map[string]Profile `yaml:"profiles"`
+	Upstreams       UpstreamSettings   `yaml:"upstreams"`
 }
 
 var knownTools = map[string]bool{
@@ -180,6 +182,20 @@ const (
 	// Sub-second timeouts are almost certainly a unit mistake.
 	minTimeout = time.Second
 )
+
+const (
+	DefaultUpstreamIdleTimeout  = 30 * time.Minute
+	DefaultMaxUpstreamProcesses = 32
+	maxUpstreamProcesses        = 1024
+)
+
+// UpstreamSettings tunes the upstream MCP pool. A nil IdleTimeout means the
+// default; an explicit 0s disables idle reaping.
+type UpstreamSettings struct {
+	IdleTimeout  *time.Duration `yaml:"idle_timeout"`
+	MaxProcesses Int            `yaml:"max_processes"`
+	Path         string         `yaml:"path"`
+}
 
 // Load reads, strictly parses (unknown keys and duplicate keys are errors),
 // defaults and validates the config at file.
@@ -212,6 +228,16 @@ func Load(file string) (*Config, error) {
 	}
 	if c.Limits.Tier2RequestsPerMinute == 0 {
 		c.Limits.Tier2RequestsPerMinute = defaultTier2PerMinute
+	}
+	if c.StateDB == "" && c.SessionsPath != "" {
+		c.StateDB = filepath.Join(filepath.Dir(c.SessionsPath), "gatekeeper.db")
+	}
+	if c.Upstreams.IdleTimeout == nil {
+		d := DefaultUpstreamIdleTimeout
+		c.Upstreams.IdleTimeout = &d
+	}
+	if c.Upstreams.MaxProcesses == 0 {
+		c.Upstreams.MaxProcesses = DefaultMaxUpstreamProcesses
 	}
 	if err := c.validate(); err != nil {
 		return nil, fmt.Errorf("%s: %w", file, err)
@@ -306,7 +332,7 @@ func (c *Config) validate() error {
 		}
 	}
 	for _, p := range []struct{ name, v string }{
-		{"audit_path", c.AuditPath}, {"sessions_path", c.SessionsPath}, {"admin_socket", c.Listen.AdminSocket},
+		{"audit_path", c.AuditPath}, {"sessions_path", c.SessionsPath}, {"state_db", c.StateDB}, {"admin_socket", c.Listen.AdminSocket},
 	} {
 		if !filepath.IsAbs(p.v) || filepath.Clean(p.v) != p.v || p.v == "/" {
 			return fmt.Errorf("%s must be an absolute, clean path, got %q", p.name, p.v)
@@ -328,6 +354,19 @@ func (c *Config) validate() error {
 	} {
 		if l.v < 1 || int(l.v) > l.max {
 			return fmt.Errorf("%s must be between 1 and %d (0 or unset: default), got %d", l.name, l.max, l.v)
+		}
+	}
+	if *c.Upstreams.IdleTimeout < 0 {
+		return fmt.Errorf("upstreams.idle_timeout must not be negative, got %s", *c.Upstreams.IdleTimeout)
+	}
+	if c.Upstreams.MaxProcesses < 1 || int(c.Upstreams.MaxProcesses) > maxUpstreamProcesses {
+		return fmt.Errorf("upstreams.max_processes must be between 1 and %d (0 or unset: default), got %d", maxUpstreamProcesses, c.Upstreams.MaxProcesses)
+	}
+	if p := c.Upstreams.Path; p != "" {
+		for _, dir := range strings.Split(p, ":") {
+			if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
+				return fmt.Errorf("upstreams.path must be a colon-separated list of absolute, clean directories, got %q", p)
+			}
 		}
 	}
 	u, err := url.Parse(c.Approval.BaseURL)

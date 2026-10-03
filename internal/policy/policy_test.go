@@ -664,3 +664,43 @@ func TestLimits(t *testing.T) {
 		loadErr(t, mk("limits:\n"+tc.y), tc.want)
 	}
 }
+
+// baseWith is a valid config; extra top-level YAML is appended to it.
+func baseWith(extra string) string { return header + goodRemotes + extra }
+
+func TestStateDBDefaultsNextToSessionsPath(t *testing.T) {
+	cfg := load(t, baseWith(""))
+	if want := "/tmp/gatekeeper.db"; cfg.StateDB != want {
+		t.Fatalf("StateDB = %q, want %q", cfg.StateDB, want)
+	}
+	cfg = load(t, baseWith("state_db: /var/lib/gk/state.db\n"))
+	if cfg.StateDB != "/var/lib/gk/state.db" {
+		t.Fatalf("explicit StateDB = %q", cfg.StateDB)
+	}
+}
+
+func TestStateDBMustBeAbsoluteAndClean(t *testing.T) {
+	for _, bad := range []string{"relative.db", "/a/../b.db", "/"} {
+		loadErr(t, baseWith("state_db: "+bad+"\n"), "state_db")
+	}
+}
+
+func TestUpstreamSettingsDefaultsAndValidation(t *testing.T) {
+	cfg := load(t, baseWith(""))
+	if cfg.Upstreams.IdleTimeout == nil || *cfg.Upstreams.IdleTimeout != 30*time.Minute || cfg.Upstreams.MaxProcesses != 32 {
+		t.Fatalf("defaults = %+v", cfg.Upstreams)
+	}
+	cfg = load(t, baseWith("upstreams:\n  idle_timeout: 0s\n  max_processes: 5\n  path: /usr/bin:/home/u/.local/bin\n"))
+	if *cfg.Upstreams.IdleTimeout != 0 || cfg.Upstreams.MaxProcesses != 5 || cfg.Upstreams.Path != "/usr/bin:/home/u/.local/bin" {
+		t.Fatalf("explicit = %+v", cfg.Upstreams)
+	}
+	for yaml, want := range map[string]string{
+		"upstreams:\n  idle_timeout: -1s\n":    "upstreams.idle_timeout",
+		"upstreams:\n  max_processes: 2000\n":  "upstreams.max_processes",
+		"upstreams:\n  max_processes: -1\n":    "upstreams.max_processes",
+		"upstreams:\n  path: relative/dir\n":   "upstreams.path",
+		"upstreams:\n  path: /usr/bin::/bin\n": "upstreams.path",
+	} {
+		loadErr(t, baseWith(yaml), want)
+	}
+}

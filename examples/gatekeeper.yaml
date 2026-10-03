@@ -15,6 +15,14 @@ limits:
   tier2_requests_per_minute: 6
 audit_path: /home/me/.local/state/gatekeeper/audit.jsonl
 sessions_path: /home/me/.local/state/gatekeeper/sessions.json
+# state_db defaults to gatekeeper.db next to sessions_path. sessions_path is only
+# read once to import an old sessions.json into the db (it is then renamed to
+# sessions.json.imported).
+# state_db: /home/me/.local/state/gatekeeper/gatekeeper.db
+# upstreams:
+#   idle_timeout: 30m   # 0s disables stopping idle stdio upstreams
+#   max_processes: 32
+#   path: /home/me/.local/bin:/usr/bin   # PATH for stdio upstreams
 notify_command:
   - agent-notification
 remotes:
