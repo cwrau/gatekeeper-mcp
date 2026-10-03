@@ -685,6 +685,12 @@ func TestStateDBMustBeAbsoluteAndClean(t *testing.T) {
 	}
 }
 
+func TestStateDBMustNotShareAFileWithTheOtherStores(t *testing.T) {
+	for _, shared := range []string{"/tmp/sessions.json", "/tmp/audit.jsonl"} {
+		loadErr(t, baseWith("state_db: "+shared+"\n"), "state_db must differ")
+	}
+}
+
 func TestUpstreamSettingsDefaultsAndValidation(t *testing.T) {
 	cfg := load(t, baseWith(""))
 	if cfg.Upstreams.IdleTimeout == nil || *cfg.Upstreams.IdleTimeout != 30*time.Minute || cfg.Upstreams.MaxProcesses != 32 {
@@ -694,12 +700,19 @@ func TestUpstreamSettingsDefaultsAndValidation(t *testing.T) {
 	if *cfg.Upstreams.IdleTimeout != 0 || cfg.Upstreams.MaxProcesses != 5 || cfg.Upstreams.Path != "/usr/bin:/home/u/.local/bin" {
 		t.Fatalf("explicit = %+v", cfg.Upstreams)
 	}
+	if cfg = load(t, baseWith("upstreams:\n  max_processes: 0\n")); cfg.Upstreams.MaxProcesses != 32 {
+		t.Fatalf("max_processes: 0 = %d, want the default 32", cfg.Upstreams.MaxProcesses)
+	}
 	for yaml, want := range map[string]string{
-		"upstreams:\n  idle_timeout: -1s\n":    "upstreams.idle_timeout",
-		"upstreams:\n  max_processes: 2000\n":  "upstreams.max_processes",
-		"upstreams:\n  max_processes: -1\n":    "upstreams.max_processes",
-		"upstreams:\n  path: relative/dir\n":   "upstreams.path",
-		"upstreams:\n  path: /usr/bin::/bin\n": "upstreams.path",
+		"upstreams:\n  path: \"/usr/bin:\"\n":   "upstreams.path",
+		"upstreams:\n  path: \":/usr/bin\"\n":   "upstreams.path",
+		"upstreams:\n  path: /usr/bin:./bin\n":  "upstreams.path",
+		"upstreams:\n  path: /usr/bin:../bin\n": "upstreams.path",
+		"upstreams:\n  idle_timeout: -1s\n":     "upstreams.idle_timeout",
+		"upstreams:\n  max_processes: 2000\n":   "upstreams.max_processes",
+		"upstreams:\n  max_processes: -1\n":     "upstreams.max_processes",
+		"upstreams:\n  path: relative/dir\n":    "upstreams.path",
+		"upstreams:\n  path: /usr/bin::/bin\n":  "upstreams.path",
 	} {
 		loadErr(t, baseWith(yaml), want)
 	}

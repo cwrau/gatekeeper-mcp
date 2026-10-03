@@ -366,6 +366,25 @@ func validGlob(g string) bool {
 	return true
 }
 
+// maxArgNameLen bounds a policy argument name. Call arguments are bounded too
+// (the proxy refuses long keys), so a longer name could never match.
+const maxArgNameLen = 128
+
+// validArgName allows printable ASCII only: the policy compares names with the
+// call's top-level keys, and a name with a control or non-ASCII character is
+// either a typo or an attempt to hide a rule behind an invisible difference.
+func validArgName(n string) bool {
+	if n == "" || len(n) > maxArgNameLen {
+		return false
+	}
+	for i := 0; i < len(n); i++ {
+		if n[i] < 0x20 || n[i] >= 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 func (c *Config) validateMCP() error {
 	names := make([]string, 0, len(c.MCP))
 	for name := range c.MCP {
@@ -378,6 +397,11 @@ func (c *Config) validateMCP() error {
 		if !mcpname.Valid(name) {
 			return fmt.Errorf("mcp: server name %q must match [a-z0-9][a-z0-9_-]{0,63}", name)
 		}
+		// Argument names of this server's rules by folded spelling. The proxy
+		// denies a call that spells a policy argument in another case, so two
+		// rules that differ only in case would make one of them dead or the
+		// choice between them depend on the caller.
+		spelled := map[string]string{}
 		for i, r := range srv.Rules {
 			where := fmt.Sprintf("mcp %s rule %d", name, i)
 			if r.Tool == "" {
@@ -396,9 +420,13 @@ func (c *Config) validateMCP() error {
 			slices.Sort(argNames)
 			for _, arg := range argNames {
 				pats := r.Args[arg]
-				if arg == "" {
-					return fmt.Errorf("%s (%s): argument name must not be empty", where, r.Tool)
+				if !validArgName(arg) {
+					return fmt.Errorf("%s (%s): an argument name must be 1 to %d bytes of printable ASCII", where, r.Tool, maxArgNameLen)
 				}
+				if prev, ok := spelled[strings.ToLower(arg)]; ok && prev != arg {
+					return fmt.Errorf("%s (%s): two argument names of this server's rules differ only in case", where, r.Tool)
+				}
+				spelled[strings.ToLower(arg)] = arg
 				if len(pats) == 0 {
 					return fmt.Errorf("%s (%s): args.%s needs at least one pattern", where, r.Tool, arg)
 				}

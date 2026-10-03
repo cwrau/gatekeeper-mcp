@@ -340,6 +340,11 @@ func (c *Config) validate() error {
 			return fmt.Errorf("%s must be an absolute, clean path, got %q", p.name, p.v)
 		}
 	}
+	// The state db is opened as SQLite and written; the other two files have
+	// their own formats, so sharing a path would corrupt one of them.
+	if c.StateDB == c.SessionsPath || c.StateDB == c.AuditPath {
+		return fmt.Errorf("state_db must differ from sessions_path and audit_path, got %q", c.StateDB)
+	}
 	if c.Approval.Timeout < minTimeout {
 		return fmt.Errorf("approval.timeout must be at least %s (write a unit, e.g. 10m), got %s", minTimeout, c.Approval.Timeout)
 	}

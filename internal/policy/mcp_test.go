@@ -257,11 +257,29 @@ func TestMCPConfigLoadValidation(t *testing.T) {
 		{"empty arg globs", "mcp:\n  a:\n    rules:\n      - tool: x\n        args:\n          k: []\n        tier: 0\n", "at least one pattern"},
 		{"bad arg glob", "mcp:\n  a:\n    rules:\n      - tool: x\n        args:\n          k: ['a\\b']\n        tier: 0\n", "pattern"},
 		{"empty arg name", "mcp:\n  a:\n    rules:\n      - tool: x\n        args:\n          '': [a]\n        tier: 0\n", "argument name"},
+		{"arg names differing in case across rules", "mcp:\n  a:\n    rules:\n      - tool: x\n        args:\n          Dry_Run: [a]\n        tier: 0\n      - tool: y\n        args:\n          dry_run: [a]\n        tier: 0\n", "mcp a rule 1 (y): two argument names of this server's rules differ only in case"},
+		{"arg names differing in case in one rule", "mcp:\n  a:\n    rules:\n      - tool: x\n        args:\n          k: [a]\n          K: [a]\n        tier: 0\n", "mcp a rule 0 (x): two argument names"},
+		{"arg name with a control character", "mcp:\n  a:\n    rules:\n      - tool: x\n        args:\n          \"k\\tx\": [a]\n        tier: 0\n", "printable ASCII"},
+		{"arg name with DEL", "mcp:\n  a:\n    rules:\n      - tool: x\n        args:\n          \"k\\x7f\": [a]\n        tier: 0\n", "printable ASCII"},
+		{"non-ASCII arg name", "mcp:\n  a:\n    rules:\n      - tool: x\n        args:\n          kö: [a]\n        tier: 0\n", "printable ASCII"},
+		{"arg name over 128 bytes", "mcp:\n  a:\n    rules:\n      - tool: x\n        args:\n          " + strings.Repeat("k", 129) + ": [a]\n        tier: 0\n", "1 to 128 bytes"},
 		{"quoted tier", "mcp:\n  a:\n    rules:\n      - tool: x\n        tier: '0'\n", "tier must be"},
 		{"unknown key in rule", "mcp:\n  a:\n    rules:\n      - tool: x\n        tier: 0\n        match: {}\n", "match"},
 		{"quoted default", "mcp:\n  a:\n    default: '1'\n", "tier must be"},
 	} {
 		t.Run(tc.name, func(t *testing.T) { loadErr(t, header+goodRemotes+tc.yaml, tc.want) })
+	}
+}
+
+func TestMCPArgNameValidationAccepts(t *testing.T) {
+	for name, y := range map[string]string{
+		"128 bytes":                    "mcp:\n  a:\n    rules:\n      - tool: x\n        args:\n          " + strings.Repeat("k", 128) + ": [a]\n        tier: 0\n",
+		"same name in several rules":   "mcp:\n  a:\n    rules:\n      - tool: x\n        args:\n          k: [a]\n        tier: 0\n      - tool: y\n        args:\n          k: [b]\n        tier: 1\n",
+		"names with space and dash":    "mcp:\n  a:\n    rules:\n      - tool: x\n        args:\n          'dry-run x': [a]\n        tier: 0\n",
+		"case differs across servers":  "mcp:\n  a:\n    rules:\n      - tool: x\n        args:\n          K: [a]\n        tier: 0\n  b:\n    rules:\n      - tool: x\n        args:\n          k: [a]\n        tier: 0\n",
+		"different names, same prefix": "mcp:\n  a:\n    rules:\n      - tool: x\n        args:\n          dry: [a]\n          dry_run: [a]\n        tier: 0\n",
+	} {
+		t.Run(name, func(t *testing.T) { load(t, header+goodRemotes+y) })
 	}
 }
 
