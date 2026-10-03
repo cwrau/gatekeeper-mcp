@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"math/big"
 	"slices"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -65,8 +64,17 @@ func (r MCPRule) matches(a Action) bool {
 		return false
 	}
 	for name, pats := range r.Args {
-		v, ok := a.Args[name]
-		if !ok {
+		// Fold-aware lookup: find the key in a.Args that matches name under EqualFold
+		var v string
+		var found bool
+		for k, val := range a.Args {
+			if strings.EqualFold(k, name) {
+				v = val
+				found = true
+				break
+			}
+		}
+		if !found {
 			return false
 		}
 		if !slices.ContainsFunc(pats, func(p string) bool { return globMatch(p, v) }) {
@@ -117,124 +125,195 @@ func (c *Config) MCPHidden(server, tool string) bool {
 // only in case.
 func ScalarArgs(raw []byte) (map[string]string, error) {
 	raw = bytes.TrimSpace(raw)
-	out := map[string]string{}
 	if len(raw) == 0 {
-		return out, nil
+		return map[string]string{}, nil
+	}
+	if len(raw) > 1024*1024 {
+		return nil, errors.New("arguments too large")
 	}
 	if !utf8.Valid(raw) {
 		return nil, errors.New("arguments contain invalid UTF-8")
 	}
-	if bytes.Equal(raw, []byte("null")) {
-		return nil, errors.New("arguments must be a JSON object")
-	}
 
-	// First pass: check for duplicate/case-fold keys using UseNumber for literals
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
+
 	tok, err := dec.Token()
 	if err != nil {
 		return nil, errors.New("arguments must be a JSON object")
 	}
-	if tok != json.Delim('{') {
+	d, ok := tok.(json.Delim)
+	if !ok || d != '{' {
 		return nil, errors.New("arguments must be a JSON object")
 	}
 
-	seenLower := map[string]string{}
-	numLiterals := map[string]json.Number{}
+	out := make(map[string]string)
+	seenFold := make(map[string]string) // normalized fold -> original key
+	keyCount := 0
+
 	for dec.More() {
 		tok, err := dec.Token()
 		if err != nil {
-			return nil, errors.New("arguments must be a JSON object")
+			return nil, errors.New("arguments contain an invalid key")
 		}
-		if tok == json.Delim('}') {
+
+		d, ok := tok.(json.Delim)
+		if ok && d == '}' {
 			break
 		}
-		k := tok.(string)
-		kLower := strings.ToLower(k)
-		if orig, seen := seenLower[kLower]; seen {
-			return nil, fmt.Errorf("duplicate argument key %q", orig)
-		}
-		seenLower[kLower] = k
 
-		// For the value, we need to consume it properly
-		// If it's a number, capture it; otherwise just skip it
-		v, err := dec.Token()
+		k, ok := tok.(string)
+		if !ok {
+			return nil, errors.New("arguments must have string keys")
+		}
+
+		// Check key for control characters and U+FFFD
+		if err := validateKeyOrString(k); err != nil {
+			return nil, err
+		}
+
+		keyCount++
+		if keyCount > 256 {
+			return nil, errors.New("arguments has more than 256 keys")
+		}
+
+		// Check for case-fold duplicates using Unicode-aware comparison
+		kFold := strings.ToLower(strings.ToLower(k))
+		if _, exists := seenFold[kFold]; exists {
+			return nil, errors.New("arguments contain duplicate keys")
+		}
+		seenFold[kFold] = k
+
+		// Read the value
+		valTok, err := dec.Token()
 		if err != nil {
 			return nil, errors.New("arguments contain an invalid value")
 		}
 
-		// If the value is a complex type (Delim), we need to skip its contents
-		if d, ok := v.(json.Delim); ok {
-			// For arrays '[' or objects '{', we need to skip to the matching closing delimiter
-			if d == '[' || d == '{' {
-				depth := 1
-				for depth > 0 && dec.More() {
-					t, err := dec.Token()
-					if err != nil {
-						return nil, errors.New("arguments contain an invalid value")
-					}
-					if t == '[' || t == '{' {
-						depth++
-					} else if t == ']' || t == '}' {
-						depth--
-					}
-				}
-			}
-		} else if num, ok := v.(json.Number); ok {
-			// Record number literals for length check
-			numLiterals[k] = num
-		}
-	}
-
-	// Check number literal lengths
-	for k, num := range numLiterals {
-		if len(num.String()) > 64 {
-			return nil, fmt.Errorf("argument %q has a number literal longer than 64 bytes", k)
-		}
-	}
-
-	// Second pass: process values with standard decoding
-	var members map[string]interface{}
-	if err := json.Unmarshal(raw, &members); err != nil {
-		return nil, errors.New("arguments must be a JSON object")
-	}
-
-	for k, v := range members {
-		switch val := v.(type) {
+		// Handle the value based on type
+		switch v := valTok.(type) {
 		case string:
-			out[k] = val
-		case float64:
-			canonical, err := canonicalizeNumber(json.Number(strconv.FormatFloat(val, 'f', -1, 64)).String())
+			if err := validateKeyOrString(v); err != nil {
+				return nil, err
+			}
+			out[k] = v
+		case json.Number:
+			canonical, err := canonicalNumberFrom(v.String())
 			if err != nil {
 				return nil, err
 			}
 			out[k] = canonical
 		case bool:
-			if val {
+			if v {
 				out[k] = "true"
 			} else {
 				out[k] = "false"
 			}
-		case nil, map[string]interface{}, []interface{}:
-			// objects, arrays, null are omitted
+		case nil:
+			// Omit null values
+		default:
+			// Handle arrays and objects by skipping them
+			if d, ok := valTok.(json.Delim); ok {
+				if d == '[' || d == '{' {
+					if err := skipValue(dec, d); err != nil {
+						return nil, err
+					}
+				}
+			}
 		}
+	}
+
+	// Read the closing '}'
+	tok, err = dec.Token()
+	if err != nil {
+		return nil, errors.New("arguments must be a JSON object")
+	}
+	d, ok = tok.(json.Delim)
+	if !ok || d != '}' {
+		return nil, errors.New("arguments must be a JSON object")
+	}
+
+	// Ensure no trailing tokens
+	if _, err := dec.Token(); err == nil {
+		return nil, errors.New("arguments must be a JSON object")
+	} else if err.Error() != "EOF" {
+		return nil, errors.New("arguments must be a JSON object")
 	}
 
 	return out, nil
 }
 
-func canonicalizeNumber(s string) (string, error) {
+func validateKeyOrString(s string) error {
+	for _, r := range s {
+		if r == '\u0000' || r == '�' {
+			return errors.New("arguments contain invalid characters")
+		}
+	}
+	return nil
+}
+
+func skipValue(dec *json.Decoder, start json.Delim) error {
+	depth := 1
+	for depth > 0 {
+		tok, err := dec.Token()
+		if err != nil {
+			return errors.New("invalid nested structure")
+		}
+		d, ok := tok.(json.Delim)
+		if !ok {
+			continue
+		}
+		if (start == '[' && d == '[') || (start == '{' && d == '{') {
+			depth++
+		} else if (start == '[' && d == ']') || (start == '{' && d == '}') {
+			depth--
+		}
+	}
+	return nil
+}
+
+func canonicalNumberFrom(lit string) (string, error) {
+	if len(lit) > 64 {
+		return "", errors.New("number literal too long")
+	}
+
+	// Check exponent magnitude
+	if idx := strings.IndexAny(lit, "eE"); idx >= 0 {
+		expStr := lit[idx+1:]
+		if len(expStr) > 0 {
+			if expStr[0] == '+' || expStr[0] == '-' {
+				expStr = expStr[1:]
+			}
+			expVal := 0
+			for _, ch := range expStr {
+				if ch < '0' || ch > '9' {
+					break
+				}
+				expVal = expVal*10 + int(ch-'0')
+			}
+			if expVal > 400 {
+				return "", errors.New("exponent too large")
+			}
+		}
+	}
+
 	r := new(big.Rat)
-	if _, ok := r.SetString(s); !ok {
-		return "", fmt.Errorf("invalid number %q", s)
+	if _, ok := r.SetString(lit); !ok {
+		return "", errors.New("invalid number")
 	}
 
 	if r.IsInt() {
 		return r.Num().String(), nil
 	}
 
-	f, _ := r.Float64()
-	return strconv.FormatFloat(f, 'f', -1, 64), nil
+	// For fractions, use exact decimal expansion then trim trailing zeros
+	s := r.FloatString(500)
+	// Trim trailing zeros after the decimal point
+	if idx := strings.Index(s, "."); idx >= 0 {
+		s = strings.TrimRight(s, "0")
+		s = strings.TrimRight(s, ".")
+	}
+	return s, nil
 }
 
 // validGlob allows printable ASCII except the characters path.Match would
