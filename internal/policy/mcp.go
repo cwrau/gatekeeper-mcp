@@ -124,7 +124,13 @@ func (c *Config) MCPHidden(server, tool string) bool {
 // Errors if input contains invalid UTF-8, duplicate keys, or keys that differ
 // only in case.
 func ScalarArgs(raw []byte) (map[string]string, error) {
-	raw = bytes.TrimSpace(raw)
+	// Trim only JSON whitespace (space, tab, CR, LF), not Unicode whitespace
+	for len(raw) > 0 && (raw[0] == ' ' || raw[0] == '\t' || raw[0] == '\r' || raw[0] == '\n') {
+		raw = raw[1:]
+	}
+	for len(raw) > 0 && (raw[len(raw)-1] == ' ' || raw[len(raw)-1] == '\t' || raw[len(raw)-1] == '\r' || raw[len(raw)-1] == '\n') {
+		raw = raw[:len(raw)-1]
+	}
 	if len(raw) == 0 {
 		return map[string]string{}, nil
 	}
@@ -148,7 +154,7 @@ func ScalarArgs(raw []byte) (map[string]string, error) {
 	}
 
 	out := make(map[string]string)
-	seenFold := make(map[string]string) // normalized fold -> original key
+	var seenKeys []string
 	keyCount := 0
 
 	for dec.More() {
@@ -177,12 +183,13 @@ func ScalarArgs(raw []byte) (map[string]string, error) {
 			return nil, errors.New("arguments has more than 256 keys")
 		}
 
-		// Check for case-fold duplicates using Unicode-aware comparison
-		kFold := strings.ToLower(strings.ToLower(k))
-		if _, exists := seenFold[kFold]; exists {
-			return nil, errors.New("arguments contain duplicate keys")
+		// Check for case-fold duplicates: compare against all seen keys
+		for _, prev := range seenKeys {
+			if strings.EqualFold(prev, k) {
+				return nil, errors.New("arguments contain duplicate keys")
+			}
 		}
-		seenFold[kFold] = k
+		seenKeys = append(seenKeys, k)
 
 		// Read the value
 		valTok, err := dec.Token()
@@ -245,7 +252,7 @@ func ScalarArgs(raw []byte) (map[string]string, error) {
 
 func validateKeyOrString(s string) error {
 	for _, r := range s {
-		if r == '\u0000' || r == '�' {
+		if (r >= '\u0000' && r <= '\u001F') || r == '\u007F' || r == '�' {
 			return errors.New("arguments contain invalid characters")
 		}
 	}
@@ -290,9 +297,9 @@ func canonicalNumberFrom(lit string) (string, error) {
 					break
 				}
 				expVal = expVal*10 + int(ch-'0')
-			}
-			if expVal > 400 {
-				return "", errors.New("exponent too large")
+				if expVal > 400 {
+					return "", errors.New("exponent too large")
+				}
 			}
 		}
 	}
