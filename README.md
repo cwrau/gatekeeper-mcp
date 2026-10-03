@@ -2,6 +2,8 @@
 
 A host-side MCP server that lets a sandboxed coding agent commit, push, open pull/merge requests and merge them without ever holding a credential. The host keeps the git identity, the signing key and the `gh`/`glab` logins: author and committer always come from the host user's global (or `includeIf`) git config, and a repository-local `user.*` is ignored. Every action is checked against a tiered policy and written to an audit log. Dangerous actions wait until a human approves them out of band, and a merge also needs an approving review from someone other than the author and the host user.
 
+Gatekeeper can also proxy the host's existing MCP servers (stdio, http and sse), so the sandbox never holds their credentials. Their tool calls go through the same policy, approval and audit as the git tools (see [Upstream MCP servers](#upstream-mcp-servers)).
+
 One static Go binary. Three listeners: MCP over streamable HTTP for the sandbox, a loopback-only approval page, and an admin API on a unix socket used by the CLI.
 
 ## Tools and default tiers
@@ -20,14 +22,17 @@ Tiers: 0 runs and is logged, 1 runs, is logged and sends an info notification, 2
 
 A push sends the commit that the branch pointed to when the request was checked, and a forced push uses a lease on the remote tip that was shown. Both are re-checked after approval. If anything changed, the push is refused with "state changed since approval was granted". `pr_merge` pins the PR head commit in the same way. Remotes are named by the agent, but git always gets the remote's validated URL, never the name. A remote must match an allowlisted `host` and `path` in the policy.
 
+These tools are served at `/mcp`. Registered upstream MCP servers are served at `/mcp/<name>`, and their calls are tiered by the `mcp:` policy section instead of `rules`.
+
 ## Integration contract
 
 An integrator, for example a sandbox manager plugin, must:
 
-1. Register each sandbox session: `gatekeeper session register -label NAME -map /workspace=/home/me/proj [-map ...] [-expires 24h]`. The JSON on stdout holds the session `id` and its `token`. The token is shown exactly once, and the server stores only its SHA-256. Host paths are resolved through symlinks at registration time. They must be existing directories, must not be `/`, and must neither be nor contain the directories that hold the admin socket, the session store, the audit log or the config file, nor the host user's `~/.gitconfig`, `~/.ssh` or the `git`, `gh` and `glab-cli` config directories. That check is a guard rail, not a complete list (see step 3). A linked worktree needs both the worktree and the main repository mapped, because its common git dir lives in the main repository.
-2. Inject the token into the sandbox and configure the MCP client to send `Authorization: Bearer <token>` to `listen.mcp`. Every request is authenticated. A request that carries an `Origin` header is refused (403).
-3. Mount every mapped repository live and read-write, so the sandbox's `.git` is the same set of files as the host checkout. Never expose any of these to the sandbox read-write (and the credentials not at all): the gatekeeper config file and its directory, `~/.gitconfig`, `~/.config/git`, `~/.ssh`, `~/.config/gh`, `~/.config/glab-cli`, any other credential store (gpg, password managers, cloud CLIs), `$HOME` itself, the admin socket's directory and the state directories, or any ancestor of them. A sandbox that can write the host's git, ssh or forge config, or the gatekeeper's policy, gets host code execution or credentials.
-4. Revoke the session when the sandbox goes away: `gatekeeper session revoke ID`. Revocation cancels the session's pending approvals. A later tier 0 or 1 call of the session is refused at decision time, and a tier 2 request that is still in flight is refused before it can ask for approval and again before an approved action runs. An action that is already running is not canceled; it runs to completion (bounded by 10 minutes).
+1. Register each sandbox session: `gatekeeper session register -label NAME -map /workspace=/home/me/proj [-map ...] [-expires 24h]`. The JSON on stdout holds the session `id` and its `token`. The token is shown exactly once, and the server stores only its SHA-256. Host paths are resolved through symlinks at registration time. They must be existing directories, must not be `/`, and must neither be nor contain the directories that hold the admin socket, the state database, the audit log or the config file, nor the host user's `~/.gitconfig`, `~/.ssh` or the `git`, `gh` and `glab-cli` config directories. They also must not equal, contain or lie inside the stdio upstream working directory `<state dir>/upstream`. That check is a guard rail, not a complete list (see step 4). A linked worktree needs both the worktree and the main repository mapped, because its common git dir lives in the main repository.
+2. Register upstream MCP servers (optional): `gatekeeper upstream set SESSION < definitions.json`. The input is a JSON object of name to standard MCP server entry, or an `mcpServers` document. It replaces the session's whole set and is idempotent, so call it on every launch and resume. The server stores the definitions in its state database. Each upstream is then served at `<listen.mcp>/mcp/<name>` with the same bearer token. Tool names and schemas are the upstream's own.
+3. Inject the token into the sandbox and configure the MCP client to send `Authorization: Bearer <token>` to `listen.mcp` and to each `listen.mcp/mcp/<name>`. Every request is authenticated. A request that carries an `Origin` header is refused (403).
+4. Mount every mapped repository live and read-write, so the sandbox's `.git` is the same set of files as the host checkout. Never expose any of these to the sandbox read-write (and the credentials not at all): the gatekeeper config file and its directory, `~/.gitconfig`, `~/.config/git`, `~/.ssh`, `~/.config/gh`, `~/.config/glab-cli`, any other credential store (gpg, password managers, cloud CLIs), `$HOME` itself, the admin socket's directory and the state directories, or any ancestor of them. That includes the state database (`state_db`), its directory with the `-wal` and `-shm` files, and `<state dir>/upstream`: the database holds upstream secrets in plain form. A sandbox that can write the host's git, ssh or forge config, or the gatekeeper's policy, gets host code execution or credentials.
+5. Revoke the session when the sandbox goes away: `gatekeeper session revoke ID`. Revocation cancels the session's pending approvals, deletes its upstream definitions and stops its upstream connections. A later tier 0 or 1 call of the session is refused at decision time, and a tier 2 request that is still in flight is refused before it can ask for approval and again before an approved action runs. An action that is already running is not canceled; it runs to completion (bounded by 10 minutes).
 
 A tier 2 call blocks until it is decided or `approval.timeout` (default 10 minutes) passes. Set the MCP client's tool-call timeout above that, for example `MCP_TOOL_TIMEOUT=900000` (milliseconds) for Claude Code.
 
@@ -43,6 +48,109 @@ The admin socket defaults to `-socket`, then `$GATEKEEPER_SOCKET`, then `$XDG_RU
 A tier 1 action sends an `info` notification after it ran. Detected repository tampering revokes the session, cancels its pending approvals and sends one `alert` notification (no approval id) naming the revoked session.
 
 At most 8 approval notifications run at once. Beyond that a notification is dropped and logged; the approval stays pending and `gatekeeper pending` still lists it.
+
+## Upstream MCP servers
+
+Gatekeeper can connect to MCP servers on the host and offer their tools to a session, so the credentials those servers need stay on the host. Every call goes through the same gate as the git tools: a decision from the `mcp:` policy section, an audit record and, at tier 2, human approval.
+
+### Registration
+
+```
+gatekeeper upstream set [-socket S] [-f FILE] SESSION
+gatekeeper upstream list [-socket S] SESSION
+```
+
+`upstream set` reads a JSON object of name to definition from stdin or `FILE` (at most 64 KiB). A document of the form `{"mcpServers": {...}}` is accepted too, but only as the sole top-level key. The input replaces the session's whole set atomically, so repeating it changes nothing. `{}` clears the set. `null` and non-objects are refused. Invalid input never changes the stored set. A session has at most 64 upstreams, and names match `[a-z0-9][a-z0-9_-]{0,63}`. If a key appears twice in the JSON, the last one wins; the stored canonical form is what runs.
+
+A definition is either a stdio server or a remote one:
+
+```json
+{
+  "home-assistant": {
+    "command": "/home/me/.local/bin/ha-mcp",
+    "args": ["--stdio"],
+    "env": {"HASS_TOKEN": "..."}
+  },
+  "docs": {
+    "type": "http",
+    "url": "https://mcp.example.com/mcp",
+    "headers": {"Authorization": "Bearer ..."}
+  }
+}
+```
+
+stdio takes `command`, `args` and `env` (`type` is optional). `http` and `sse` take `type`, `url` and `headers`; a header value must not contain control characters other than tab. Mixing the two shapes is refused. OAuth-authenticated remote servers cannot be registered, because only static headers are supported.
+
+`upstream list` prints each upstream's name, type and a 12-character hex fingerprint of its definition. No command, URL, header or env value appears anywhere: not in the CLI output, not in the admin API, not in the logs.
+
+Registering a stdio upstream is code execution as the host user. The admin socket is the only way to register one.
+
+### Endpoints
+
+Each registered upstream is served at `<listen.mcp>/mcp/<name>` with the same bearer token as `/mcp`. `/mcp` keeps serving the git and forge tools. An invalid name, an unknown upstream, an upstream of another session and `/mcp/<name>/extra` all give the same plain 404, after the Origin (403), bearer (401), method (405) and body size (413) checks.
+
+Tool names and input schemas are the upstream's own. Tools whose names do not match `[A-Za-z0-9_.-]{1,128}` are skipped. Only tools are forwarded. Resources, prompts, sampling, elicitation and notifications other than `tools/list_changed` are not.
+
+Upstream errors reach the agent as fixed texts only: `upstream unavailable`, `upstream capacity reached` and `upstream rejected the call: code N`. A tool result is returned to the agent unmodified: gatekeeper does not filter prompt-injection content in results.
+
+### Policy
+
+```yaml
+mcp:
+  home-assistant:
+    default: 2             # optional, 2 if absent
+    rules:
+      - tool: ha_get_*
+        tier: 0
+      - tool: ha_call_service
+        args:
+          domain: [light, switch]
+        tier: 1
+      - tool: ha_restart
+        tier: deny
+```
+
+- The first matching rule wins. `tool` and the `args` patterns are globs: `*` matches any run of characters (including `/`) and `?` matches one character. A pattern is printable ASCII without `[`, `]` and `\`, and it cannot be empty.
+- `args` maps a top-level argument name to a list of patterns. A rule matches when the tool matches and every named argument is present and matches one of its patterns.
+- A string argument is compared by its decoded text, a boolean as `true` or `false`, and a number by its exact decimal value, so `1e3`, `1000.0` and `1000` are the same, and the string `"1000"` matches the same patterns as the number. Objects, arrays and null are not scalars: a rule that names such an argument does not match, and neither does a rule that names an argument the call lacks.
+- A call with a top-level key that differs from a policy argument name only in case or Unicode folding is denied outright, and no rule is tried.
+- A call that no rule matches runs at the server's `default`, tier 2 if unset. A registered upstream without an `mcp:` entry runs everything at tier 2. An `mcp:` entry for a name nobody registered is allowed.
+- Tiers are the plain scalars `deny`, `0`, `1` and `2`. A malformed rule or glob is a config load error. There are no per-profile overrides for `mcp:`.
+- A tool that an unconditional rule (one without `args`) or the default sets to `deny` is left out of `tools/list`. That only hides the tool. The decision on every call is authoritative, so a rule with `args` can still allow a call to a hidden tool.
+- A deny rule keyed on an argument name covers only the exact and the case-folded spellings. An upstream that maps other spellings onto the same parameter, such as `dryRun` for `dry_run` or `-` and `_` folding, can skip a conditional deny rule. For dangerous tools, prefer `default: deny` and explicit allow rules.
+
+### Approval and audit
+
+The human sees the server name, the tool name and the complete arguments as indented JSON, sanitized like all approval text. Arguments whose indented form is over 16 KiB are refused, never truncated, and a result over 4 MiB is refused. What runs is exactly what was approved: the same bytes are shown, hashed for the audit and sent to the upstream.
+
+The arguments must be one JSON object. A call is refused before any decision if its top-level arguments contain duplicate keys, keys that differ only in case or Unicode folding, invalid UTF-8, control characters (other than tab, newline and carriage return in string values), `null`, trailing data, more than 256 keys, or if the input is over 1 MiB. Gatekeeper and the upstream could otherwise read such arguments differently.
+
+The tier 1 info notification shows only `mcp:<server>/<tool>` and the argument names. The tier 2 approval notification summary includes the argument text, truncated, like the git tools do. The full text is on the approval page and in `gatekeeper pending`.
+
+Audit records of a proxied call have the tool `mcp:<server>/<tool>` and the facts `server`, `tool`, `arg_names` and `args_sha256`, the SHA-256 of the arguments with sorted keys. They never contain argument values or upstream secrets.
+
+### Process model
+
+- A stdio upstream is started lazily, once per session, as the host user. Its working directory is `<state dir>/upstream/` (mode 0700), the directory of `state_db` plus `upstream`. Its environment is only `HOME`, `USER`, `LANG` and `PATH` plus the definition's `env`; nothing else is inherited. `upstreams.path` is both the `PATH` it gets and where a bare command name is searched, so use absolute directories. It defaults to gatekeeper's own `PATH`.
+- Connections are dropped, and on Linux the stdio process group is killed, on revoke, detected tampering, expiry, a changed definition and shutdown. An idle stdio upstream is stopped after `upstreams.idle_timeout`. It loses its state and starts again on the next call. A revoked or expired session can no longer create or use upstream connections.
+- At most `upstreams.max_processes` stdio processes run at once; more calls fail with `upstream capacity reached`. A failing upstream is retried with exponential backoff from 500 ms up to 30 s.
+- http and sse upstreams connect from gatekeeper, so a URL that only the host can reach works from inside the sandbox. The stored headers go only to the definition URL's own scheme and host:port. An SSE `endpoint` event that names another origin is refused, and a default port written out explicitly counts as a different origin. Redirects are not followed. `HTTP_PROXY` and `HTTPS_PROXY` from gatekeeper's environment are honored, so such a proxy sees the headers of plain http upstreams.
+- Stdio servers that take file paths (a filesystem MCP, for example) see host paths, not container paths. Keep those inside the sandbox's mapped directories.
+
+### Configuration
+
+```yaml
+sessions_path: /home/me/.local/state/gatekeeper/sessions.json
+state_db: /home/me/.local/state/gatekeeper/gatekeeper.db   # optional
+upstreams:                                                  # all optional
+  idle_timeout: 30m
+  max_processes: 32
+  path: /home/me/.local/bin:/usr/bin
+```
+
+- `state_db` holds the sessions and the upstream definitions in one SQLite database. It defaults to `gatekeeper.db` next to `sessions_path`. Tokens are stored as their SHA-256 only. The upstream definitions, including their secrets, are stored in plain form. This is gatekeeper's first at-rest store of secrets: the database, its directory, the `-wal` and `-shm` files and `<state dir>/upstream` must never be visible to a sandbox. The database is created with mode 0600 in a 0700 directory. Revoking or expiring a session deletes its upstreams in the same transaction.
+- `sessions_path` is only the one-time import source. At startup, if the database has no sessions and the file exists, its sessions are imported in one transaction and the file is renamed to `<sessions_path>.imported`. It is never deleted. A malformed file aborts startup with an error.
+- `upstreams.idle_timeout` (default 30m; `0s` never stops idle upstreams), `upstreams.max_processes` (default 32, 1 to 1024) and `upstreams.path` (default: gatekeeper's own `PATH`; absolute, clean directories separated by `:`). Changing any of them needs a restart.
 
 ## Deployment
 
@@ -63,9 +171,9 @@ The unit deliberately has no `[Install]` section. Wiring it into boot (a `Wanted
 - `listen.mcp` must be reachable from the sandbox network, for example the docker bridge address. `listen.approval` must be a loopback address. `localhost` is bound as `127.0.0.1` and never resolved. Route the approval path to it through a reverse proxy or tunnel. The sandbox can reach that public hostname too, so the UUID in the URL is the only barrier. Put access control in front of the route; Cloudflare Access is the recommended option.
 - With rootless podman and pasta the sandbox only reaches the host through `host.containers.internal`, which lands on the host's LAN address, never on loopback. `contrib/systemd/gatekeeper-mcp-proxy.socket` covers that without hardcoding an address: it listens on port 8787 on every interface and forwards through `localhost-proxy@8790.service` (systemd-socket-proxyd to `127.0.0.2:8790`), so set `listen.mcp: 127.0.0.2:8790`. The bearer token is then the only barrier on the network, so keep session expiries short. Point the sandbox at `http://host.containers.internal:8787/mcp`.
 - If you set `approval.client_ip_header` (for example `CF-Connecting-IP`), the proxy must overwrite that header, otherwise a client can pick its own rate-limit key. Behind a tunnel without the header, every client shares the proxy's address and one client can use up the page's rate limit (`approval.rate_limit` requests per minute per client) for everyone.
-- `audit_path`, `sessions_path` and `listen.admin_socket` must be absolute and clean. Missing directories are created with mode 0700. An existing audit or socket directory must not be accessible to group or others, and the socket directory must be owned by the server's user. The audit log and session store files are mode 0600.
+- `audit_path`, `sessions_path`, `state_db` and `listen.admin_socket` must be absolute and clean. Missing directories are created with mode 0700. An existing audit or socket directory must not be accessible to group or others, and the socket directory must be owned by the server's user. The audit log and the state database are mode 0600. Sessions and upstream definitions live in the state database (see [Configuration](#configuration)); `sessions_path` is only read once, to import an old session file.
 - The server sets its own HTTP timeouts. The MCP listener has no write timeout, because a call can wait for approval. Header read timeout is 10 s and idle timeout 60 s. The approval page has 10 s header, 15 s read, 30 s write and 60 s idle timeouts. Nothing logs requests or headers.
-- `SIGHUP` reloads the config file. Rules, remotes, profiles and `repo_config_allow` apply to the next call. Listener addresses, the state paths, `notify_command`, the `approval` settings and the `limits` need a restart; the server logs which of them changed. An invalid file keeps the running config.
+- `SIGHUP` reloads the config file. Rules, remotes, profiles and `repo_config_allow` apply to the next call. Listener addresses, the state paths (including `state_db`), `notify_command`, the `approval` settings, the `limits` and the `upstreams` settings need a restart; the server logs which of them changed. An invalid file keeps the running config.
 - `SIGINT`/`SIGTERM` shut down: the listeners stop accepting, waiting approvals are canceled, running actions get a 10 s grace period and are then canceled, in-flight handlers and notifiers are awaited (bounded), the audit log is closed last and the admin socket is removed. A shutdown can take up to about 25 s.
 - At startup and then hourly, stale per-call shadow git directories older than one hour are removed.
 
