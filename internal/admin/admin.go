@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -19,7 +20,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/cwrau/gatekeeper-mcp/internal/approval"
+	"github.com/cwrau/gatekeeper-mcp/internal/mcpname"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
+	"github.com/cwrau/gatekeeper-mcp/internal/upstream"
 )
 
 const (
@@ -30,6 +33,8 @@ const (
 	maxPathEntries = 16
 	maxPathBytes   = 4096
 	adminChannel   = "admin-cli"
+
+	maxUpstreamsPerSession = 64
 )
 
 type RegisterRequest struct {
@@ -62,6 +67,14 @@ type PendingView struct {
 	ExpiresAt time.Time         `json:"expires_at"`
 }
 
+// UpstreamView describes a registered upstream without any of its values. Hash
+// is a short fingerprint of the definition, enough to see that it changed.
+type UpstreamView struct {
+	Name string `json:"name"`
+	Type string `json:"type"`
+	Hash string `json:"hash"`
+}
+
 type API struct {
 	Sessions  *session.Store
 	Approvals *approval.Manager
@@ -69,6 +82,8 @@ type API struct {
 	// no registered host path may equal or contain. It is a guard rail, not a complete list of
 	// what must stay out of a sandbox.
 	ForbiddenRoots []string
+	// OnRevoke, if set, is called with the id after a session was revoked.
+	OnRevoke func(sessionID string)
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -262,7 +277,96 @@ func (a *API) revoke(w http.ResponseWriter, r *http.Request) {
 		if a.Approvals != nil {
 			a.Approvals.CancelSession(r.PathValue("id"))
 		}
+		if a.OnRevoke != nil {
+			a.OnRevoke(r.PathValue("id"))
+		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "revoked"})
+	}
+}
+
+func upstreamViews(list []session.StoredUpstream) []UpstreamView {
+	out := make([]UpstreamView, 0, len(list))
+	for _, u := range list {
+		v := UpstreamView{Name: u.Name, Type: "unknown", Hash: u.Hash}
+		if def, err := upstream.ParseDef(u.Definition); err == nil {
+			v.Type = string(def.Kind())
+		}
+		if len(v.Hash) > 12 {
+			v.Hash = v.Hash[:12]
+		}
+		out = append(out, v)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// setUpstreams replaces the session's whole upstream set. Everything is
+// validated before anything is stored, so a rejected request changes nothing.
+// Error text carries only value-free ParseDef sentences and validated names;
+// an invalid name is never echoed.
+func (a *API) setUpstreams(w http.ResponseWriter, r *http.Request) {
+	if !isJSON(r) {
+		fail(w, http.StatusUnsupportedMediaType, "content type must be application/json")
+		return
+	}
+	var raw map[string]json.RawMessage
+	dec := json.NewDecoder(r.Body)
+	err := dec.Decode(&raw)
+	if err == nil {
+		if _, err2 := dec.Token(); err2 != io.EOF {
+			err = errors.New("trailing data")
+		}
+	}
+	if err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			fail(w, http.StatusRequestEntityTooLarge, "request body too large")
+			return
+		}
+		fail(w, http.StatusBadRequest, "body must be a JSON object mapping upstream names to definitions")
+		return
+	}
+	if len(raw) > maxUpstreamsPerSession {
+		fail(w, http.StatusBadRequest, "too many upstreams")
+		return
+	}
+	defs := make(map[string]session.StoredUpstream, len(raw))
+	for name, body := range raw {
+		if !mcpname.Valid(name) {
+			fail(w, http.StatusBadRequest, "upstream names must match [a-z0-9][a-z0-9_-]{0,63}")
+			return
+		}
+		def, perr := upstream.ParseDef(body)
+		if perr != nil {
+			fail(w, http.StatusBadRequest, "upstream "+name+": "+perr.Error())
+			return
+		}
+		defs[name] = session.StoredUpstream{Name: name, Definition: def.Canonical(), Hash: def.Hash()}
+	}
+	switch err := a.Sessions.SetUpstreams(r.PathValue("id"), defs); {
+	case errors.Is(err, session.ErrNoSession):
+		fail(w, http.StatusNotFound, "no such session")
+	case err != nil:
+		fail(w, http.StatusInternalServerError, "internal error")
+	default:
+		list, lerr := a.Sessions.Upstreams(r.PathValue("id"))
+		if lerr != nil {
+			fail(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		writeJSON(w, http.StatusOK, upstreamViews(list))
+	}
+}
+
+func (a *API) listUpstreams(w http.ResponseWriter, r *http.Request) {
+	list, err := a.Sessions.Upstreams(r.PathValue("id"))
+	switch {
+	case errors.Is(err, session.ErrNoSession):
+		fail(w, http.StatusNotFound, "no such session")
+	case err != nil:
+		fail(w, http.StatusInternalServerError, "internal error")
+	default:
+		writeJSON(w, http.StatusOK, upstreamViews(list))
 	}
 }
 
@@ -298,6 +402,8 @@ func (a *API) Handler() http.Handler {
 		{"POST", "/sessions", a.register},
 		{"GET", "/sessions", a.list},
 		{"DELETE", "/sessions/{id}", a.revoke},
+		{"PUT", "/sessions/{id}/upstreams", a.setUpstreams},
+		{"GET", "/sessions/{id}/upstreams", a.listUpstreams},
 		{"GET", "/pending", a.pending},
 		{"POST", "/pending/{id}/approve", a.decide(true)},
 		{"POST", "/pending/{id}/deny", a.decide(false)},

@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"unicode"
@@ -39,6 +40,8 @@ type Client interface {
 	Revoke(id string) error
 	Pending() ([]admin.PendingView, error)
 	Decide(id string, approve bool) error
+	SetUpstreams(id string, defs map[string]json.RawMessage) ([]admin.UpstreamView, error)
+	Upstreams(id string) ([]admin.UpstreamView, error)
 }
 
 // Env is everything the CLI touches outside its arguments.
@@ -60,6 +63,8 @@ const usageText = `usage:
   gatekeeper session register [-socket S] -label L [-profile P] [-expires 24h] -map CONTAINER=HOST [-map ...]
   gatekeeper session list [-socket S]
   gatekeeper session revoke [-socket S] ID
+  gatekeeper upstream set [-socket S] [-f FILE] SESSION     (definitions as JSON on stdin or in FILE)
+  gatekeeper upstream list [-socket S] SESSION
   gatekeeper pending [-socket S]
   gatekeeper approve [-socket S] [-yes] ID
   gatekeeper deny [-socket S] [-yes] ID
@@ -113,6 +118,17 @@ func run(args []string, env Env) error {
 			return revoke(rest[1:], env)
 		}
 		return usageErr("session: unknown subcommand %q", rest[0])
+	case "upstream":
+		if len(rest) == 0 {
+			return usageErr("upstream: missing subcommand")
+		}
+		switch rest[0] {
+		case "set":
+			return upstreamSet(rest[1:], env)
+		case "list":
+			return upstreamList(rest[1:], env)
+		}
+		return usageErr("upstream: unknown subcommand %q", rest[0])
 	case "pending":
 		return pending(rest, env)
 	case "approve":
@@ -463,4 +479,90 @@ func displaySafe(s string) string {
 		}
 	}
 	return b.String()
+}
+
+// maxUpstreamInput bounds the definitions read from stdin or a file.
+const maxUpstreamInput = 1 << 20
+
+func upstreamSet(args []string, env Env) error {
+	fs := newFlags("upstream set")
+	dial := adminFlags(fs, env)
+	file := fs.String("f", "-", "definitions JSON file (- for stdin)")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	id, err := oneID("upstream set", pos)
+	if err != nil {
+		return err
+	}
+	var src io.Reader = env.Stdin
+	if *file != "-" {
+		f, err := os.Open(*file)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		src = f
+	}
+	data, err := io.ReadAll(io.LimitReader(src, maxUpstreamInput+1))
+	if err != nil {
+		return err
+	}
+	if len(data) > maxUpstreamInput {
+		return usageErr("upstream set: input is larger than 1 MiB")
+	}
+	defs, err := parseDefinitions(data)
+	if err != nil {
+		return usageErr("upstream set: %v", err)
+	}
+	c, err := dial()
+	if err != nil {
+		return err
+	}
+	views, err := c.SetUpstreams(id, defs)
+	if err != nil {
+		return err
+	}
+	return writeJSON(env.Stdout, views)
+}
+
+// parseDefinitions accepts either a bare {"name": {...}} object or an MCP
+// {"mcpServers": {...}} document. Its errors never quote the input, which
+// holds secrets.
+func parseDefinitions(data []byte) (map[string]json.RawMessage, error) {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(data, &top); err != nil {
+		return nil, errors.New("input must be a JSON object")
+	}
+	if inner, ok := top["mcpServers"]; ok && len(top) == 1 {
+		var defs map[string]json.RawMessage
+		if err := json.Unmarshal(inner, &defs); err != nil {
+			return nil, errors.New("mcpServers must be a JSON object")
+		}
+		return defs, nil
+	}
+	return top, nil
+}
+
+func upstreamList(args []string, env Env) error {
+	fs := newFlags("upstream list")
+	dial := adminFlags(fs, env)
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	id, err := oneID("upstream list", pos)
+	if err != nil {
+		return err
+	}
+	c, err := dial()
+	if err != nil {
+		return err
+	}
+	views, err := c.Upstreams(id)
+	if err != nil {
+		return err
+	}
+	return writeJSON(env.Stdout, views)
 }

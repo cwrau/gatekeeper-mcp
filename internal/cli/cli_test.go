@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -26,6 +28,9 @@ type fakeClient struct {
 	register admin.RegisterRequest
 	pending  []admin.PendingView
 	err      error
+
+	upstreamID   string
+	upstreamDefs map[string]json.RawMessage
 }
 
 func (f *fakeClient) Register(r admin.RegisterRequest) (admin.RegisterResponse, error) {
@@ -42,6 +47,17 @@ func (f *fakeClient) Sessions() ([]admin.SessionView, error) {
 func (f *fakeClient) Revoke(id string) error {
 	f.calls = append(f.calls, "revoke "+id)
 	return f.err
+}
+
+func (f *fakeClient) SetUpstreams(id string, defs map[string]json.RawMessage) ([]admin.UpstreamView, error) {
+	f.calls = append(f.calls, "set-upstreams "+id)
+	f.upstreamID, f.upstreamDefs = id, defs
+	return []admin.UpstreamView{{Name: "ha", Type: "stdio", Hash: "abcdef012345"}}, f.err
+}
+
+func (f *fakeClient) Upstreams(id string) ([]admin.UpstreamView, error) {
+	f.calls = append(f.calls, "upstreams "+id)
+	return []admin.UpstreamView{{Name: "ha", Type: "stdio", Hash: "abcdef012345"}}, f.err
 }
 
 func (f *fakeClient) Pending() ([]admin.PendingView, error) {
@@ -123,6 +139,13 @@ func TestUsageErrorsExitTwo(t *testing.T) {
 		{"approve", "a1/../b"},
 		{"deny", ""},
 		{"deny", "-yes"},
+		{"upstream"},
+		{"upstream", "bogus"},
+		{"upstream", "set"},
+		{"upstream", "set", "a", "b"},
+		{"upstream", "set", "../x"},
+		{"upstream", "list"},
+		{"upstream", "list", "a", "b"},
 	} {
 		h := newHarness()
 		if got := h.run(args...); got != ExitUsage {
@@ -416,5 +439,93 @@ func TestServeDefaultConfigPath(t *testing.T) {
 		if got != ExitOK || !reflect.DeepEqual(h.served, []string{tc.want}) {
 			t.Fatalf("%v: exit %d, served %q, want %q", tc.env, got, h.served, tc.want)
 		}
+	}
+}
+
+const cliSecret = "CLI-SECRET-VALUE"
+
+func TestUpstreamSetReadsStdinAndAcceptsTheMcpServersWrapper(t *testing.T) {
+	h := newHarness()
+	h.stdin = `{"mcpServers":{"ha":{"command":"npx","env":{"TOKEN":"` + cliSecret + `"}}}}`
+	if got := h.run("upstream", "set", sessID); got != ExitOK {
+		t.Fatalf("exit %d, stderr %q", got, h.stderr.String())
+	}
+	if h.client.upstreamID != sessID || len(h.client.upstreamDefs) != 1 {
+		t.Fatalf("client got %q %v", h.client.upstreamID, h.client.upstreamDefs)
+	}
+	def, ok := h.client.upstreamDefs["ha"]
+	if !ok || !strings.Contains(string(def), `"command":"npx"`) {
+		t.Fatalf("definition = %s (the mcpServers wrapper must be removed)", def)
+	}
+	var views []admin.UpstreamView
+	decodeStdout(t, h, &views)
+	if len(views) != 1 || views[0].Name != "ha" {
+		t.Fatalf("views = %+v", views)
+	}
+	if out := h.stdout.String() + h.stderr.String(); strings.Contains(out, cliSecret) {
+		t.Fatalf("a secret reached the CLI output: %q", out)
+	}
+}
+
+func TestUpstreamSetAcceptsABareMapFromAFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "defs.json")
+	if err := os.WriteFile(path, []byte(`{"a":{"command":"c"},"b":{"type":"http","url":"https://x.example/mcp"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := newHarness()
+	if got := h.run("upstream", "set", "-f", path, sessID); got != ExitOK {
+		t.Fatalf("exit %d, stderr %q", got, h.stderr.String())
+	}
+	if len(h.client.upstreamDefs) != 2 || h.client.upstreamDefs["a"] == nil || h.client.upstreamDefs["b"] == nil {
+		t.Fatalf("defs = %v", h.client.upstreamDefs)
+	}
+}
+
+func TestUpstreamSetRejectsInputThatIsNotAnObject(t *testing.T) {
+	for _, in := range []string{`[1]`, `"x"`, `{not ` + cliSecret, `{"mcpServers":[1]}`, ``} {
+		h := newHarness()
+		h.stdin = in
+		if got := h.run("upstream", "set", sessID); got != ExitUsage {
+			t.Errorf("%q: exit %d, want %d", in, got, ExitUsage)
+		}
+		if len(h.client.calls) != 0 {
+			t.Errorf("%q: the client was called: %v", in, h.client.calls)
+		}
+		if strings.Contains(h.stdout.String()+h.stderr.String(), cliSecret) {
+			t.Errorf("%q: input echoed: %q", in, h.stderr.String())
+		}
+	}
+}
+
+func TestUpstreamSetRejectsOversizedInput(t *testing.T) {
+	h := newHarness()
+	h.stdin = `{"a":{"command":"` + strings.Repeat("x", maxUpstreamInput) + `"}}`
+	if got := h.run("upstream", "set", sessID); got != ExitUsage {
+		t.Fatalf("exit %d, want %d", got, ExitUsage)
+	}
+	if len(h.client.calls) != 0 {
+		t.Fatalf("the client was called: %v", h.client.calls)
+	}
+}
+
+func TestUpstreamSetMissingFileIsAnError(t *testing.T) {
+	h := newHarness()
+	if got := h.run("upstream", "set", "-f", filepath.Join(t.TempDir(), "nope.json"), sessID); got != ExitError {
+		t.Fatalf("exit %d, want %d", got, ExitError)
+	}
+	if len(h.client.calls) != 0 {
+		t.Fatalf("the client was called: %v", h.client.calls)
+	}
+}
+
+func TestUpstreamList(t *testing.T) {
+	h := newHarness()
+	if got := h.run("upstream", "list", sessID); got != ExitOK {
+		t.Fatalf("exit %d, stderr %q", got, h.stderr.String())
+	}
+	var views []admin.UpstreamView
+	decodeStdout(t, h, &views)
+	if len(views) != 1 || views[0].Type != "stdio" || len(h.client.calls) != 1 || h.client.calls[0] != "upstreams "+sessID {
+		t.Fatalf("views = %+v, calls = %v", views, h.client.calls)
 	}
 }

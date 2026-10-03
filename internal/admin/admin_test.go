@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -613,5 +614,154 @@ func TestRevokeCancelsTheSessionsPendingApprovals(t *testing.T) {
 	views := mgr.PendingViews()
 	if len(views) != 1 || views[0].ID != hb.ID {
 		t.Fatalf("pending = %+v, want only the other session's", views)
+	}
+}
+
+func putJSON(t *testing.T, h http.Handler, path, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	return do(h, "PUT", path, "application/json", body)
+}
+
+func registerSession(t *testing.T, store *session.Store) session.Session {
+	t.Helper()
+	dir := t.TempDir()
+	sess, _, err := store.Register("t", "", []session.PathPair{{Container: "/w", Host: dir}}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sess
+}
+
+const upstreamSecret = "ADMIN-SECRET-VALUE"
+
+func TestSetAndListUpstreams(t *testing.T) {
+	h, store, _ := newHandler(t)
+	sess := registerSession(t, store)
+	body := `{"ha":{"command":"npx","args":["x"],"env":{"TOKEN":"` + upstreamSecret + `"}},"docs":{"type":"http","url":"https://e.example/mcp","headers":{"Authorization":"Bearer ` + upstreamSecret + `"}}}`
+	rec := putJSON(t, h, "/sessions/"+sess.ID+"/upstreams", body)
+	if rec.Code != 200 {
+		t.Fatalf("PUT = %d %s", rec.Code, rec.Body)
+	}
+	if strings.Contains(rec.Body.String(), upstreamSecret) {
+		t.Fatalf("PUT response leaks a secret: %s", rec.Body)
+	}
+	var views []UpstreamView
+	if err := json.Unmarshal(rec.Body.Bytes(), &views); err != nil || len(views) != 2 || views[0].Name != "docs" || views[0].Type != "http" || views[1].Name != "ha" || views[1].Type != "stdio" || len(views[0].Hash) != 12 {
+		t.Fatalf("views = %+v, %v", views, err)
+	}
+	get := httptest.NewRecorder()
+	h.ServeHTTP(get, httptest.NewRequest("GET", "/sessions/"+sess.ID+"/upstreams", nil))
+	if get.Code != 200 || strings.Contains(get.Body.String(), upstreamSecret) {
+		t.Fatalf("GET = %d %s", get.Code, get.Body)
+	}
+	stored, err := store.Upstreams(sess.ID)
+	if err != nil || len(stored) != 2 {
+		t.Fatalf("stored = %+v, %v", stored, err)
+	}
+}
+
+func TestSetUpstreamsReplacesTheWholeSet(t *testing.T) {
+	h, store, _ := newHandler(t)
+	sess := registerSession(t, store)
+	_ = putJSON(t, h, "/sessions/"+sess.ID+"/upstreams", `{"a":{"command":"c"},"b":{"command":"d"}}`)
+	rec := putJSON(t, h, "/sessions/"+sess.ID+"/upstreams", `{"c":{"command":"e"}}`)
+	if rec.Code != 200 {
+		t.Fatalf("PUT = %d", rec.Code)
+	}
+	stored, _ := store.Upstreams(sess.ID)
+	if len(stored) != 1 || stored[0].Name != "c" {
+		t.Fatalf("stored = %+v", stored)
+	}
+	empty := putJSON(t, h, "/sessions/"+sess.ID+"/upstreams", `{}`)
+	if empty.Code != 200 {
+		t.Fatalf("empty PUT = %d", empty.Code)
+	}
+	if stored, _ := store.Upstreams(sess.ID); len(stored) != 0 {
+		t.Fatalf("an empty set must clear the upstreams: %+v", stored)
+	}
+}
+
+func TestSetUpstreamsRejectsInvalidInputWithoutEchoingValues(t *testing.T) {
+	h, store, _ := newHandler(t)
+	sess := registerSession(t, store)
+	if rec := putJSON(t, h, "/sessions/"+sess.ID+"/upstreams", `{"keep":{"command":"c"}}`); rec.Code != 200 {
+		t.Fatalf("seed PUT = %d", rec.Code)
+	}
+	tooMany := "{"
+	for i := 0; i < 65; i++ {
+		if i > 0 {
+			tooMany += ","
+		}
+		tooMany += fmt.Sprintf(`"u%d":{"command":"c"}`, i)
+	}
+	tooMany += "}"
+	cases := map[string]string{
+		"bad name":              `{"Bad":{"command":"c"}}`,
+		"bad name with secret":  `{"` + upstreamSecret + `":{"command":"c"}}`,
+		"bad definition":        `{"a":{"command":"c","url":"https://` + upstreamSecret + `"}}`,
+		"unknown field":         `{"a":{"command":"c","bogus":"` + upstreamSecret + `"}}`,
+		"valid then invalid":    `{"a":{"command":"c"},"b":{"command":"c","url":"https://` + upstreamSecret + `"}}`,
+		"not an object":         `[1]`,
+		"definition not object": `{"a":"` + upstreamSecret + `"}`,
+		"too many upstreams":    tooMany,
+		"trailing data":         `{"a":{"command":"c"}} {}`,
+	}
+	for name, body := range cases {
+		rec := putJSON(t, h, "/sessions/"+sess.ID+"/upstreams", body)
+		if rec.Code != 400 {
+			t.Errorf("%s: status = %d, want 400 (%s)", name, rec.Code, rec.Body)
+		}
+		if strings.Contains(rec.Body.String(), upstreamSecret) {
+			t.Errorf("%s: the error echoes a value: %s", name, rec.Body)
+		}
+	}
+	if stored, _ := store.Upstreams(sess.ID); len(stored) != 1 || stored[0].Name != "keep" {
+		t.Fatalf("a rejected request must not change the set: %+v", stored)
+	}
+}
+
+func TestSetUpstreamsBodyTooLargeIs413(t *testing.T) {
+	h, store, _ := newHandler(t)
+	sess := registerSession(t, store)
+	body := `{"a":{"command":"` + strings.Repeat("x", maxBodyBytes) + `"}}`
+	rec := putJSON(t, h, "/sessions/"+sess.ID+"/upstreams", body)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want 413 (%.100s)", rec.Code, rec.Body)
+	}
+	if stored, _ := store.Upstreams(sess.ID); len(stored) != 0 {
+		t.Fatalf("stored = %+v", stored)
+	}
+}
+
+func TestUpstreamsUnknownSessionAndWrongContentType(t *testing.T) {
+	h, _, _ := newHandler(t)
+	if rec := putJSON(t, h, "/sessions/nope/upstreams", `{}`); rec.Code != 404 {
+		t.Fatalf("unknown session PUT = %d", rec.Code)
+	}
+	get := httptest.NewRecorder()
+	h.ServeHTTP(get, httptest.NewRequest("GET", "/sessions/nope/upstreams", nil))
+	if get.Code != 404 {
+		t.Fatalf("unknown session GET = %d", get.Code)
+	}
+	if rec := do(h, "PUT", "/sessions/x/upstreams", "text/plain", `{}`); rec.Code != 415 {
+		t.Fatalf("wrong content type = %d", rec.Code)
+	}
+}
+
+func TestRevokeCallsOnRevoke(t *testing.T) {
+	store, _ := openStore(t)
+	var got []string
+	api := &API{Sessions: store, Approvals: approval.NewManager(time.Minute, "https://g", nil), OnRevoke: func(id string) { got = append(got, id) }}
+	h := api.Handler()
+	sess := registerSession(t, store)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("DELETE", "/sessions/"+sess.ID, nil))
+	if rec.Code != 200 || len(got) != 1 || got[0] != sess.ID {
+		t.Fatalf("status = %d, OnRevoke calls = %v", rec.Code, got)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("DELETE", "/sessions/"+sess.ID, nil))
+	if rec.Code != 404 || len(got) != 1 {
+		t.Fatalf("second revoke: status = %d, calls = %v", rec.Code, got)
 	}
 }

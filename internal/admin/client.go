@@ -161,3 +161,21 @@ func (c *Client) timeout() time.Duration {
 	}
 	return c.Timeout
 }
+
+func (c *Client) SetUpstreams(id string, defs map[string]json.RawMessage) ([]UpstreamView, error) {
+	if id == "" || id == "." || id == ".." {
+		return nil, errors.New("a valid session id is required")
+	}
+	var out []UpstreamView
+	err := c.do("PUT", "/sessions/"+url.PathEscape(id)+"/upstreams", defs, &out)
+	return out, err
+}
+
+func (c *Client) Upstreams(id string) ([]UpstreamView, error) {
+	if id == "" || id == "." || id == ".." {
+		return nil, errors.New("a valid session id is required")
+	}
+	var out []UpstreamView
+	err := c.do("GET", "/sessions/"+url.PathEscape(id)+"/upstreams", nil, &out)
+	return out, err
+}

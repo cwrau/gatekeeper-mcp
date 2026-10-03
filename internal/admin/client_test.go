@@ -2,6 +2,7 @@ package admin
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -332,5 +333,27 @@ func TestClientMessageTruncationIsRuneSafe(t *testing.T) {
 	}
 	if got := serverMessage([]byte("{\"error\":\"a\u200bb\u202ec\"}"), 400); got != "abc" {
 		t.Fatalf("format characters kept: %q", got)
+	}
+}
+
+func TestClientUpstreams(t *testing.T) {
+	c, store, _ := newAPI(t)
+	sess := registerSession(t, store)
+	views, err := c.SetUpstreams(sess.ID, map[string]json.RawMessage{"a": json.RawMessage(`{"command":"c"}`)})
+	if err != nil || len(views) != 1 || views[0].Name != "a" || views[0].Type != "stdio" {
+		t.Fatalf("SetUpstreams = %+v, %v", views, err)
+	}
+	got, err := c.Upstreams(sess.ID)
+	if err != nil || len(got) != 1 || got[0].Name != "a" {
+		t.Fatalf("Upstreams = %+v, %v", got, err)
+	}
+	if _, err := c.SetUpstreams("", nil); err == nil {
+		t.Fatal("an empty session id must be refused before any request")
+	}
+	if _, err := c.Upstreams(".."); err == nil {
+		t.Fatal("a dot-dot session id must be refused before any request")
+	}
+	if _, err := c.Upstreams("nosuchsession"); err == nil {
+		t.Fatal("an unknown session must be an error")
 	}
 }
