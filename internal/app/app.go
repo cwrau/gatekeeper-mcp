@@ -314,11 +314,11 @@ func (t *inflight) closeAndWait(d time.Duration) bool {
 	}
 }
 
-// upstreamDir is the working directory shared by all stdio upstreams. A sandbox
-// that could write there would plant files (.npmrc, node_modules/.bin, ...)
-// that the host-side upstream processes pick up, so it is a forbidden tree
-// (nothing inside it may be mapped), unlike the directories of gatekeeper's
-// files, which are only forbidden as a whole.
+// upstreamDir holds the per-session working directories of the stdio upstreams
+// (<upstreamDir>/<session id>). A sandbox that could write there would plant
+// files (.npmrc, node_modules/.bin, ...) that the host-side upstream processes
+// pick up, so it is a forbidden tree (nothing inside it may be mapped), unlike
+// the directories of gatekeeper's files, which are only forbidden as a whole.
 func upstreamDir(cfg *policy.Config) string {
 	return filepath.Join(filepath.Dir(cfg.StateDB), "upstream")
 }

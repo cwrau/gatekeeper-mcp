@@ -46,7 +46,12 @@ type Options struct {
 	MaxProcesses int
 	// Path is the PATH of stdio upstreams; empty uses the server's own.
 	Path string
-	// StateDir is the working directory of stdio upstreams (created 0700).
+	// StateDir holds one working directory per session, <StateDir>/<session
+	// id>, for that session's stdio upstreams: state they write relative to
+	// their cwd (memory files, browser profiles, package caches) must not leak
+	// between sessions. Both levels are created 0700 on the first dial; a
+	// session's directory is removed with CloseSession and when Sweep drops the
+	// session. Empty leaves stdio upstreams in gatekeeper's own cwd.
 	StateDir string
 	// Active reports whether a session may still use upstreams; nil means every
 	// session does. get and ensure refuse an inactive session, so a call that
@@ -54,7 +59,8 @@ type Options struct {
 	// start a process) after CloseSession ran. Sweep keeps its own argument.
 	Active func(sessionID string) bool
 	Now    func() time.Time
-	// Dial builds the transport for d. nil means the production dial. The
+	// Dial builds the transport for d. nil means the production dial. dir is the
+	// session's working directory for a stdio upstream, empty otherwise. The
 	// returned *exec.Cmd (may be nil) lets the pool kill the process group.
 	Dial func(d Def, env []string, dir string) (mcp.Transport, *exec.Cmd, error)
 }
@@ -205,14 +211,65 @@ func (p *Pool) baseEnv(d Def) []string {
 	return env
 }
 
-func (p *Pool) dial(d Def) (mcp.Transport, *exec.Cmd, error) {
-	if p.o.StateDir != "" {
-		if err := os.MkdirAll(p.o.StateDir, 0o700); err != nil {
+// validSessionID reports whether id is a plain session id: lowercase hex, which
+// is what the session store generates. It is checked before the id becomes part
+// of a path, so no id can address a directory outside StateDir.
+func validSessionID(id string) bool {
+	if id == "" || len(id) > 64 {
+		return false
+	}
+	for _, c := range id {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// sessionDir returns the working directory of a session's stdio upstreams,
+// creating it (and StateDir) 0700. Chmod follows MkdirAll because MkdirAll
+// leaves an existing directory's mode alone and honors the umask on a new one.
+// The error carries no detail; the caller maps it to ErrUnavailable.
+func (p *Pool) sessionDir(session string) (string, error) {
+	if p.o.StateDir == "" {
+		return "", nil
+	}
+	if !validSessionID(session) {
+		return "", errors.New("invalid session id")
+	}
+	dir := filepath.Join(p.o.StateDir, session)
+	for _, d := range []string{p.o.StateDir, dir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			return "", err
+		}
+		if err := os.Chmod(d, 0o700); err != nil {
+			return "", err
+		}
+	}
+	return dir, nil
+}
+
+// removeSessionDir deletes a session's working directory after its processes
+// were killed. An invalid id never reaches the filesystem.
+func (p *Pool) removeSessionDir(session string) {
+	if p.o.StateDir == "" || !validSessionID(session) {
+		return
+	}
+	if err := os.RemoveAll(filepath.Join(p.o.StateDir, session)); err != nil {
+		slog.Warn("removing the session working directory failed", "session_id", session)
+	}
+}
+
+func (p *Pool) dial(session string, d Def) (mcp.Transport, *exec.Cmd, error) {
+	var dir string
+	if d.Kind() == KindStdio {
+		var err error
+		if dir, err = p.sessionDir(session); err != nil {
 			return nil, nil, err
 		}
 	}
 	if p.o.Dial != nil {
-		return p.o.Dial(d, p.baseEnv(d), p.o.StateDir)
+		return p.o.Dial(d, p.baseEnv(d), dir)
 	}
 	switch d.Kind() {
 	case KindHTTP:
@@ -226,19 +283,21 @@ func (p *Pool) dial(d Def) (mcp.Transport, *exec.Cmd, error) {
 	}
 	// Built by hand: exec.Command would resolve a bare name against gatekeeper's
 	// own PATH instead of the one the upstream gets.
-	cmd := &exec.Cmd{Path: path, Args: append([]string{d.Command}, d.Args...), Dir: p.o.StateDir, Env: p.baseEnv(d)}
+	cmd := &exec.Cmd{Path: path, Args: append([]string{d.Command}, d.Args...), Dir: dir, Env: p.baseEnv(d)}
 	setProcAttr(cmd)
 	return &mcp.CommandTransport{Command: cmd, TerminateDuration: terminateGrace}, cmd, nil
 }
 
 // lookPath resolves a bare command name against Options.Path (or gatekeeper's
-// PATH when that is empty); a name with a slash is used as given.
+// PATH when that is empty); a name with a slash is used as given. Relative PATH
+// entries are skipped: the process starts in the session directory, so "." would
+// be checked here against gatekeeper's cwd but resolved there against another.
 func (p *Pool) lookPath(command string) (string, error) {
 	if strings.Contains(command, "/") {
 		return command, nil
 	}
 	for _, dir := range filepath.SplitList(cmp.Or(p.o.Path, os.Getenv("PATH"))) {
-		if dir == "" {
+		if !filepath.IsAbs(dir) {
 			continue
 		}
 		cand := filepath.Join(dir, command)
@@ -271,13 +330,13 @@ func (e *entry) ensure(ctx context.Context) (cs *mcp.ClientSession, done func(),
 		if stdio && !e.p.reserveProc() {
 			return nil, nil, ErrCapacity
 		}
-		tr, cmd, derr := e.p.dial(e.def)
+		tr, cmd, derr := e.p.dial(e.k.session, e.def)
 		if derr != nil {
 			if stdio {
 				e.p.releaseProc()
 			}
 			e.backoffLocked(now)
-			slog.Warn("upstream dial failed", "session", e.k.session, "upstream", e.k.name)
+			slog.Warn("upstream dial failed", "session_id", e.k.session, "upstream", e.k.name)
 			return nil, nil, ErrUnavailable
 		}
 		client := mcp.NewClient(&mcp.Implementation{Name: "gatekeeper-mcp", Version: "0"}, &mcp.ClientOptions{
@@ -301,7 +360,7 @@ func (e *entry) ensure(ctx context.Context) (cs *mcp.ClientSession, done func(),
 				e.p.releaseProc()
 			}
 			e.backoffLocked(now)
-			slog.Warn("upstream connect failed", "session", e.k.session, "upstream", e.k.name)
+			slog.Warn("upstream connect failed", "session_id", e.k.session, "upstream", e.k.name)
 			return nil, nil, ErrUnavailable
 		}
 		e.cs, e.live, e.fails = sess, stdio, 0
@@ -478,6 +537,7 @@ func (p *Pool) CloseSession(sessionID string) {
 	}
 	p.mu.Unlock()
 	retireAll(drop)
+	p.removeSessionDir(sessionID)
 }
 
 // Sweep forgets entries of sessions that are no longer active and stops idle
@@ -523,6 +583,13 @@ func (p *Pool) Sweep(active func(sessionID string) bool) {
 	}
 	retireAll(gone)
 	wg.Wait()
+	removed := map[string]bool{}
+	for _, e := range gone {
+		if !removed[e.k.session] {
+			removed[e.k.session] = true
+			p.removeSessionDir(e.k.session)
+		}
+	}
 }
 
 // Close closes every connection; later calls fail with ErrUnavailable.

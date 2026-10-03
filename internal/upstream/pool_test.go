@@ -47,7 +47,7 @@ func (c *clock) Add(d time.Duration) {
 func TestToolsPassSchemasThrough(t *testing.T) {
 	var calls, dials atomic.Int32
 	p := newTestPool(t, Options{Dial: fakeDial(echoServer(&calls), &dials)})
-	tools, err := p.Tools(context.Background(), "s1", "up", stdioDef())
+	tools, err := p.Tools(context.Background(), "a1", "up", stdioDef())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +55,7 @@ func TestToolsPassSchemasThrough(t *testing.T) {
 		t.Fatalf("tools = %+v", tools)
 	}
 	// Second call hits the cache: one dial in total.
-	if _, err := p.Tools(context.Background(), "s1", "up", stdioDef()); err != nil {
+	if _, err := p.Tools(context.Background(), "a1", "up", stdioDef()); err != nil {
 		t.Fatal(err)
 	}
 	if dials.Load() != 1 {
@@ -66,7 +66,7 @@ func TestToolsPassSchemasThrough(t *testing.T) {
 func TestCallRoundTrip(t *testing.T) {
 	var calls, dials atomic.Int32
 	p := newTestPool(t, Options{Dial: fakeDial(echoServer(&calls), &dials)})
-	res, err := p.Call(context.Background(), "s1", "up", stdioDef(), "echo", echoArgs(t, "hi"))
+	res, err := p.Call(context.Background(), "a1", "up", stdioDef(), "echo", echoArgs(t, "hi"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +78,7 @@ func TestCallRoundTrip(t *testing.T) {
 func TestSessionsDoNotShareConnections(t *testing.T) {
 	var calls, dials atomic.Int32
 	p := newTestPool(t, Options{Dial: fakeDial(echoServer(&calls), &dials)})
-	for _, sid := range []string{"s1", "s2"} {
+	for _, sid := range []string{"a1", "a2"} {
 		if _, err := p.Call(context.Background(), sid, "up", stdioDef(), "echo", echoArgs(t, "x")); err != nil {
 			t.Fatal(err)
 		}
@@ -93,8 +93,8 @@ func TestChangedDefinitionStartsANewConnectionAndClosesTheOld(t *testing.T) {
 	p := newTestPool(t, Options{Dial: fakeDial(echoServer(&calls), &dials)})
 	d1 := Def{Command: "c", Env: map[string]string{"TOKEN": "one"}}
 	d2 := Def{Command: "c", Env: map[string]string{"TOKEN": "two"}}
-	_, _ = p.Call(context.Background(), "s1", "up", d1, "echo", echoArgs(t, "a"))
-	_, _ = p.Call(context.Background(), "s1", "up", d2, "echo", echoArgs(t, "b"))
+	_, _ = p.Call(context.Background(), "a1", "up", d1, "echo", echoArgs(t, "a"))
+	_, _ = p.Call(context.Background(), "a1", "up", d2, "echo", echoArgs(t, "b"))
 	if dials.Load() != 2 {
 		t.Fatalf("dials = %d, want 2", dials.Load())
 	}
@@ -107,16 +107,16 @@ func TestUnavailableUpstreamBacksOff(t *testing.T) {
 	var dials atomic.Int32
 	clk := &clock{t: time.Unix(1000, 0)}
 	p := newTestPool(t, Options{Dial: fakeDial(nil, &dials), Now: clk.Now})
-	_, err := p.Call(context.Background(), "s1", "up", stdioDef(), "echo", nil)
+	_, err := p.Call(context.Background(), "a1", "up", stdioDef(), "echo", nil)
 	if !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("err = %v", err)
 	}
 	// Within the backoff window no new dial happens.
-	if _, err := p.Call(context.Background(), "s1", "up", stdioDef(), "echo", nil); !errors.Is(err, ErrUnavailable) || dials.Load() != 1 {
+	if _, err := p.Call(context.Background(), "a1", "up", stdioDef(), "echo", nil); !errors.Is(err, ErrUnavailable) || dials.Load() != 1 {
 		t.Fatalf("err = %v, dials = %d", err, dials.Load())
 	}
 	clk.Add(time.Minute)
-	_, _ = p.Call(context.Background(), "s1", "up", stdioDef(), "echo", nil)
+	_, _ = p.Call(context.Background(), "a1", "up", stdioDef(), "echo", nil)
 	if dials.Load() != 2 {
 		t.Fatalf("dials after the window = %d, want 2", dials.Load())
 	}
@@ -125,15 +125,15 @@ func TestUnavailableUpstreamBacksOff(t *testing.T) {
 func TestProcessCap(t *testing.T) {
 	var calls, dials atomic.Int32
 	p := newTestPool(t, Options{MaxProcesses: 1, Dial: fakeDial(echoServer(&calls), &dials)})
-	if _, err := p.Call(context.Background(), "s1", "a", stdioDef(), "echo", echoArgs(t, "x")); err != nil {
+	if _, err := p.Call(context.Background(), "a1", "a", stdioDef(), "echo", echoArgs(t, "x")); err != nil {
 		t.Fatal(err)
 	}
-	_, err := p.Call(context.Background(), "s1", "b", Def{Command: "other"}, "echo", echoArgs(t, "x"))
+	_, err := p.Call(context.Background(), "a1", "b", Def{Command: "other"}, "echo", echoArgs(t, "x"))
 	if !errors.Is(err, ErrCapacity) {
 		t.Fatalf("err = %v, want ErrCapacity", err)
 	}
 	// http upstreams do not count against the process cap.
-	if _, err := p.Call(context.Background(), "s1", "h", Def{Type: "http", URL: "https://x"}, "echo", echoArgs(t, "x")); errors.Is(err, ErrCapacity) {
+	if _, err := p.Call(context.Background(), "a1", "h", Def{Type: "http", URL: "https://x"}, "echo", echoArgs(t, "x")); errors.Is(err, ErrCapacity) {
 		t.Fatalf("http upstream hit the process cap: %v", err)
 	}
 }
@@ -142,18 +142,18 @@ func TestSweepClosesIdleAndInactive(t *testing.T) {
 	var calls, dials atomic.Int32
 	clk := &clock{t: time.Unix(1000, 0)}
 	p := newTestPool(t, Options{IdleTimeout: 10 * time.Minute, Now: clk.Now, Dial: fakeDial(echoServer(&calls), &dials)})
-	_, _ = p.Call(context.Background(), "s1", "up", stdioDef(), "echo", echoArgs(t, "x"))
-	_, _ = p.Call(context.Background(), "s2", "up", stdioDef(), "echo", echoArgs(t, "x"))
+	_, _ = p.Call(context.Background(), "a1", "up", stdioDef(), "echo", echoArgs(t, "x"))
+	_, _ = p.Call(context.Background(), "a2", "up", stdioDef(), "echo", echoArgs(t, "x"))
 	clk.Add(11 * time.Minute)
-	p.Sweep(func(id string) bool { return id == "s1" })
+	p.Sweep(func(id string) bool { return id == "a1" })
 	if n := p.entryCount(); n != 1 {
 		t.Fatalf("entries after sweep = %d, want only the idle-but-active s1 entry", n)
 	}
-	if p.connected("s1", "up") {
+	if p.connected("a1", "up") {
 		t.Fatal("idle stdio upstream must be disconnected")
 	}
 	// The next call reconnects.
-	if _, err := p.Call(context.Background(), "s1", "up", stdioDef(), "echo", echoArgs(t, "y")); err != nil {
+	if _, err := p.Call(context.Background(), "a1", "up", stdioDef(), "echo", echoArgs(t, "y")); err != nil {
 		t.Fatal(err)
 	}
 	if dials.Load() != 3 {
@@ -170,7 +170,7 @@ func TestSweepNeverClosesAnInFlightCall(t *testing.T) {
 	p.testHookBeforeCall = func() { close(started); <-release }
 	done := make(chan error, 1)
 	go func() {
-		_, err := p.Call(context.Background(), "s1", "up", stdioDef(), "echo", echoArgs(t, "x"))
+		_, err := p.Call(context.Background(), "a1", "up", stdioDef(), "echo", echoArgs(t, "x"))
 		done <- err
 	}()
 	<-started
@@ -185,9 +185,9 @@ func TestSweepNeverClosesAnInFlightCall(t *testing.T) {
 func TestCloseSessionRemovesEntries(t *testing.T) {
 	var calls, dials atomic.Int32
 	p := newTestPool(t, Options{Dial: fakeDial(echoServer(&calls), &dials)})
-	_, _ = p.Call(context.Background(), "s1", "up", stdioDef(), "echo", echoArgs(t, "x"))
-	_, _ = p.Call(context.Background(), "s2", "up", stdioDef(), "echo", echoArgs(t, "x"))
-	p.CloseSession("s1")
+	_, _ = p.Call(context.Background(), "a1", "up", stdioDef(), "echo", echoArgs(t, "x"))
+	_, _ = p.Call(context.Background(), "a2", "up", stdioDef(), "echo", echoArgs(t, "x"))
+	p.CloseSession("a1")
 	if n := p.entryCount(); n != 1 {
 		t.Fatalf("entries = %d", n)
 	}
@@ -200,7 +200,7 @@ func TestRealStdioUpstreamEnvAndProcessCleanup(t *testing.T) {
 	const secret = "STDIO-SECRET-1"
 	p := newTestPool(t, Options{IdleTimeout: time.Hour})
 	d := helperDef(secret)
-	tools, err := p.Tools(context.Background(), "s1", "up", d)
+	tools, err := p.Tools(context.Background(), "a1", "up", d)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,18 +211,18 @@ func TestRealStdioUpstreamEnvAndProcessCleanup(t *testing.T) {
 	if !names["echo"] || !names["env"] {
 		t.Fatalf("tools = %v", names)
 	}
-	res, err := p.Call(context.Background(), "s1", "up", d, "env", nil)
+	res, err := p.Call(context.Background(), "a1", "up", d, "env", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(textOf(res), "\nUPSTREAM_SECRET="+secret+"\n") && !strings.HasSuffix(textOf(res), "\nUPSTREAM_SECRET="+secret) {
 		t.Fatalf("the definition's env did not reach the process: %q", textOf(res))
 	}
-	pid := p.pid("s1", "up")
+	pid := p.pid("a1", "up")
 	if pid == 0 {
 		t.Fatal("no pid recorded for a stdio upstream")
 	}
-	p.CloseSession("s1")
+	p.CloseSession("a1")
 	if processAlive(pid) {
 		t.Fatalf("process %d still alive after CloseSession", pid)
 	}
@@ -233,7 +233,7 @@ func TestToolsErrorsNeverContainSecrets(t *testing.T) {
 	var dials atomic.Int32
 	p := newTestPool(t, Options{Dial: fakeDial(nil, &dials)})
 	d := Def{Type: "http", URL: "https://example.invalid/mcp?token=" + secret, Headers: map[string]string{"Authorization": "Bearer " + secret}}
-	_, err := p.Tools(context.Background(), "s1", "up", d)
+	_, err := p.Tools(context.Background(), "a1", "up", d)
 	if err == nil {
 		t.Fatal("expected an error")
 	}
@@ -246,7 +246,7 @@ func TestUpstreamRPCErrorKeepsConnectionAndHidesText(t *testing.T) {
 	var calls, dials atomic.Int32
 	p := newTestPool(t, Options{Dial: fakeDial(echoServer(&calls), &dials)})
 	for range 2 {
-		_, err := p.Call(context.Background(), "s1", "up", stdioDef(), "no_such_tool", nil)
+		_, err := p.Call(context.Background(), "a1", "up", stdioDef(), "no_such_tool", nil)
 		if err == nil || errors.Is(err, ErrUnavailable) {
 			t.Fatalf("err = %v, want an upstream rejection", err)
 		}
@@ -262,11 +262,11 @@ func TestUpstreamRPCErrorKeepsConnectionAndHidesText(t *testing.T) {
 func TestCallAfterCloseSessionDoesNotLeakAConnection(t *testing.T) {
 	var calls, dials atomic.Int32
 	p := newTestPool(t, Options{Dial: fakeDial(echoServer(&calls), &dials)})
-	e, err := p.get("s1", "up", stdioDef())
+	e, err := p.get("a1", "up", stdioDef())
 	if err != nil {
 		t.Fatal(err)
 	}
-	p.CloseSession("s1")
+	p.CloseSession("a1")
 	if _, _, err := e.ensure(context.Background()); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("err = %v, a retired entry must not redial", err)
 	}
@@ -285,8 +285,8 @@ func TestConcurrentCallsSweepAndCloseSession(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for range 30 {
-				_, _ = p.Call(context.Background(), "s1", "up", stdioDef(), "echo", echoArgs(t, "x"))
-				_, _ = p.Tools(context.Background(), "s1", "up", stdioDef())
+				_, _ = p.Call(context.Background(), "a1", "up", stdioDef(), "echo", echoArgs(t, "x"))
+				_, _ = p.Tools(context.Background(), "a1", "up", stdioDef())
 			}
 		}()
 	}
@@ -301,11 +301,11 @@ func TestConcurrentCallsSweepAndCloseSession(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for range 30 {
-			p.CloseSession("s1")
+			p.CloseSession("a1")
 		}
 	}()
 	wg.Wait()
-	p.CloseSession("s1")
+	p.CloseSession("a1")
 	if n := p.entryCount(); n != 0 {
 		t.Fatalf("entries = %d", n)
 	}
@@ -341,7 +341,7 @@ func realRoundTrip(t *testing.T, d Def, tools ...string) {
 	// make that server's Close wait.
 	defer p.Close()
 	ctx1, cancel1 := context.WithCancel(context.Background())
-	list, err := p.Tools(ctx1, "s1", "up", d)
+	list, err := p.Tools(ctx1, "a1", "up", d)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -354,12 +354,12 @@ func realRoundTrip(t *testing.T, d Def, tools ...string) {
 			t.Fatalf("tool %q missing: %v", n, names)
 		}
 	}
-	res, err := p.Call(ctx1, "s1", "up", d, "echo", echoArgs(t, "one"))
+	res, err := p.Call(ctx1, "a1", "up", d, "echo", echoArgs(t, "one"))
 	if err != nil || textOf(res) != "echo:one" {
 		t.Fatalf("first call: %q, %v", textOf(res), err)
 	}
 	cancel1()
-	res, err = p.Call(context.Background(), "s1", "up", d, "echo", echoArgs(t, "two"))
+	res, err = p.Call(context.Background(), "a1", "up", d, "echo", echoArgs(t, "two"))
 	if err != nil || textOf(res) != "echo:two" {
 		t.Fatalf("call after the first request context ended: %q, %v", textOf(res), err)
 	}
@@ -404,7 +404,7 @@ func TestHeadersOnlyGoToTheDefinitionsOrigin(t *testing.T) {
 	p := newTestPool(t, Options{})
 	defer p.Close()
 	d := Def{Type: "sse", URL: src.URL, Headers: map[string]string{"Authorization": "Bearer t"}}
-	if _, err := p.Tools(context.Background(), "s1", "up", d); !errors.Is(err, ErrUnavailable) {
+	if _, err := p.Tools(context.Background(), "a1", "up", d); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("err = %v", err)
 	}
 	if !sawHeader.Load() {
@@ -422,14 +422,14 @@ func TestCanceledCallerKeepsTheConnection(t *testing.T) {
 	ctx := context.Background()
 	held := make(chan error, 1)
 	go func() {
-		_, err := p.Call(ctx, "s1", "up", stdioDef(), "hold", nil)
+		_, err := p.Call(ctx, "a1", "up", stdioDef(), "hold", nil)
 		held <- err
 	}()
 	<-holdStarted
 	cctx, cancel := context.WithCancel(ctx)
 	blocked := make(chan error, 1)
 	go func() {
-		_, err := p.Call(cctx, "s1", "up", stdioDef(), "block", nil)
+		_, err := p.Call(cctx, "a1", "up", stdioDef(), "block", nil)
 		blocked <- err
 	}()
 	<-blockStarted
@@ -439,7 +439,7 @@ func TestCanceledCallerKeepsTheConnection(t *testing.T) {
 		t.Fatalf("err = %v, want the context error", err)
 	}
 	// A canceled Tools call is no transport failure either.
-	if _, err := p.Tools(cctx, "s1", "up", stdioDef()); !errors.Is(err, context.Canceled) {
+	if _, err := p.Tools(cctx, "a1", "up", stdioDef()); !errors.Is(err, context.Canceled) {
 		t.Fatalf("tools err = %v", err)
 	}
 	// The concurrent call on the same connection is unaffected.
@@ -448,7 +448,7 @@ func TestCanceledCallerKeepsTheConnection(t *testing.T) {
 		t.Fatalf("in-flight call broke: %v", err)
 	}
 	// No backoff, no redial: the clock never moved.
-	if res, err := p.Call(ctx, "s1", "up", stdioDef(), "echo", echoArgs(t, "x")); err != nil || textOf(res) != "echo:x" {
+	if res, err := p.Call(ctx, "a1", "up", stdioDef(), "echo", echoArgs(t, "x")); err != nil || textOf(res) != "echo:x" {
 		t.Fatalf("next call: %v", err)
 	}
 	if dials.Load() != 1 {
@@ -471,7 +471,7 @@ func TestOptionsPathResolvesBareCommands(t *testing.T) {
 		t.Fatal("a missing command was found")
 	}
 	// Not found surfaces as the value-free ErrUnavailable.
-	_, err = p.Tools(context.Background(), "s1", "up", Def{Command: "definitely-not-installed-anywhere"})
+	_, err = p.Tools(context.Background(), "a1", "up", Def{Command: "definitely-not-installed-anywhere"})
 	if !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("err = %v", err)
 	}
@@ -485,26 +485,26 @@ func TestOptionsPathResolvesBareCommands(t *testing.T) {
 func TestSweepDoesNotRemoveARecreatedEntry(t *testing.T) {
 	var calls, dials atomic.Int32
 	p := newTestPool(t, Options{Dial: fakeDial(echoServer(&calls), &dials)})
-	if _, err := p.Call(context.Background(), "s1", "up", stdioDef(), "echo", echoArgs(t, "x")); err != nil {
+	if _, err := p.Call(context.Background(), "a1", "up", stdioDef(), "echo", echoArgs(t, "x")); err != nil {
 		t.Fatal(err)
 	}
 	// Between Sweep's snapshot and its removal, the session is closed and a late
 	// call recreates the same key.
 	p.testHookSweepRemove = func() {
 		p.testHookSweepRemove = nil
-		p.CloseSession("s1")
-		if _, err := p.Call(context.Background(), "s1", "up", stdioDef(), "echo", echoArgs(t, "y")); err != nil {
+		p.CloseSession("a1")
+		if _, err := p.Call(context.Background(), "a1", "up", stdioDef(), "echo", echoArgs(t, "y")); err != nil {
 			t.Error(err)
 		}
 	}
 	p.Sweep(func(string) bool { return false })
-	if n := p.entryCount(); n != 1 || !p.connected("s1", "up") {
-		t.Fatalf("entries = %d, connected = %v: the new entry was orphaned", n, p.connected("s1", "up"))
+	if n := p.entryCount(); n != 1 || !p.connected("a1", "up") {
+		t.Fatalf("entries = %d, connected = %v: the new entry was orphaned", n, p.connected("a1", "up"))
 	}
 	if p.procCount() != 1 {
 		t.Fatalf("procs = %d", p.procCount())
 	}
-	p.CloseSession("s1")
+	p.CloseSession("a1")
 	if p.procCount() != 0 {
 		t.Fatalf("procs = %d after close", p.procCount())
 	}
@@ -522,8 +522,8 @@ func TestCloseAccounting(t *testing.T) {
 	}
 	d1 := Def{Command: "c", Env: map[string]string{"T": "1"}}
 	d2 := Def{Command: "c", Env: map[string]string{"T": "2"}}
-	call("s1", d1)
-	call("s1", d2) // definition change
+	call("a1", d1)
+	call("a1", d2) // definition change
 	if closes.Load() != 1 || p.procCount() != 1 {
 		t.Fatalf("after change: closes = %d, procs = %d", closes.Load(), p.procCount())
 	}
@@ -532,9 +532,9 @@ func TestCloseAccounting(t *testing.T) {
 	if closes.Load() != 2 || p.procCount() != 0 {
 		t.Fatalf("after sweep: closes = %d, procs = %d", closes.Load(), p.procCount())
 	}
-	call("s1", d2)
-	call("s2", d2)
-	p.CloseSession("s1")
+	call("a1", d2)
+	call("a2", d2)
+	p.CloseSession("a1")
 	if closes.Load() != 3 || p.procCount() != 1 {
 		t.Fatalf("after CloseSession: closes = %d, procs = %d", closes.Load(), p.procCount())
 	}
@@ -551,7 +551,7 @@ func TestRealStdioChildEnvironmentIsMinimal(t *testing.T) {
 	t.Setenv("LANG", "lang-x")
 	p := newTestPool(t, Options{Path: "/usr/bin:/bin:" + filepath.Dir(os.Args[0])})
 	d := helperDef("sek")
-	res, err := p.Call(context.Background(), "s1", "up", d, "env", nil)
+	res, err := p.Call(context.Background(), "a1", "up", d, "env", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -577,7 +577,7 @@ func TestCloseSessionKillsTheWholeProcessGroup(t *testing.T) {
 	p := newTestPool(t, Options{})
 	d := helperDef("x")
 	d.Env["UPSTREAM_IGNORE_EOF"] = "1"
-	res, err := p.Call(context.Background(), "s1", "up", d, "spawn", nil)
+	res, err := p.Call(context.Background(), "a1", "up", d, "spawn", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -586,12 +586,12 @@ func TestCloseSessionKillsTheWholeProcessGroup(t *testing.T) {
 		t.Fatalf("spawn result %q: %v", textOf(res), err)
 	}
 	t.Cleanup(func() { _ = syscall.Kill(grandchild, syscall.SIGKILL) })
-	child := p.pid("s1", "up")
+	child := p.pid("a1", "up")
 	if child == 0 || !processAlive(child) || !processAlive(grandchild) {
 		t.Fatalf("child %d / grandchild %d not running", child, grandchild)
 	}
 	start := time.Now()
-	p.CloseSession("s1")
+	p.CloseSession("a1")
 	if took := time.Since(start); took > 3*time.Second {
 		t.Fatalf("CloseSession took %v", took)
 	}
@@ -630,7 +630,7 @@ func TestSessionRevokedBetweenGetAndEnsureDoesNotDial(t *testing.T) {
 		Dial:   fakeDial(echoServer(&calls), &dials),
 		Active: func(string) bool { return !revoked.Load() },
 	})
-	e, err := p.get("s1", "up", stdioDef())
+	e, err := p.get("a1", "up", stdioDef())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -640,5 +640,164 @@ func TestSessionRevokedBetweenGetAndEnsureDoesNotDial(t *testing.T) {
 	}
 	if dials.Load() != 0 {
 		t.Fatalf("dials = %d, a revoked session must not start a process", dials.Load())
+	}
+}
+
+func cwdOf(t *testing.T, p *Pool, session string) string {
+	t.Helper()
+	res, err := p.Call(context.Background(), session, "up", helperDef("s"), "cwd", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return textOf(res)
+}
+
+func TestSessionsGetSeparateWorkingDirectories(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process groups are linux-only")
+	}
+	stateDir := filepath.Join(t.TempDir(), "upstream")
+	p := newTestPool(t, Options{StateDir: stateDir})
+	cwdA, cwdB := cwdOf(t, p, "a1"), cwdOf(t, p, "a2")
+	if cwdA == cwdB {
+		t.Fatalf("sessions share the working directory %q", cwdA)
+	}
+	for id, got := range map[string]string{"a1": cwdA, "a2": cwdB} {
+		want := filepath.Join(stateDir, id)
+		if g, _ := filepath.EvalSymlinks(got); g != want {
+			t.Errorf("session %s cwd = %q, want %q", id, got, want)
+		}
+		st, err := os.Stat(want)
+		if err != nil || st.Mode().Perm() != 0o700 {
+			t.Errorf("session dir %s: %v, %v; want mode 0700", want, st, err)
+		}
+	}
+	if st, err := os.Stat(stateDir); err != nil || st.Mode().Perm() != 0o700 {
+		t.Errorf("state dir: %v, %v; want mode 0700", st, err)
+	}
+	// State written by one session's upstream is not visible to the other's.
+	if err := os.WriteFile(filepath.Join(stateDir, "a1", "memory.json"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "a2", "memory.json")); err == nil {
+		t.Fatal("file leaked into the other session's directory")
+	}
+	p.CloseSession("a1")
+	if _, err := os.Stat(filepath.Join(stateDir, "a1")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("CloseSession left the session directory: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "a2")); err != nil {
+		t.Fatalf("CloseSession removed another session's directory: %v", err)
+	}
+}
+
+func TestSweepRemovesTheDirectoryOfAnInactiveSession(t *testing.T) {
+	var calls, dials atomic.Int32
+	stateDir := filepath.Join(t.TempDir(), "upstream")
+	p := newTestPool(t, Options{StateDir: stateDir, Dial: fakeDial(echoServer(&calls), &dials)})
+	for _, id := range []string{"a1", "a2"} {
+		if _, err := p.Call(context.Background(), id, "up", stdioDef(), "echo", echoArgs(t, "x")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p.Sweep(func(id string) bool { return id == "a2" })
+	if _, err := os.Stat(filepath.Join(stateDir, "a1")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("inactive session directory kept: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "a2")); err != nil {
+		t.Fatalf("active session directory removed: %v", err)
+	}
+}
+
+func TestInvalidSessionIDsNeverReachTheFilesystem(t *testing.T) {
+	for _, id := range []string{"../victim", "a/b", "..", ".", "", "A1", "a1/../../victim", "zz", strings.Repeat("a", 65)} {
+		t.Run(id, func(t *testing.T) {
+			root := t.TempDir()
+			stateDir := filepath.Join(root, "state", "upstream")
+			victim := filepath.Join(root, "state", "victim")
+			if err := os.MkdirAll(victim, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			var calls, dials atomic.Int32
+			p := newTestPool(t, Options{StateDir: stateDir, Dial: fakeDial(echoServer(&calls), &dials)})
+			if _, err := p.Tools(context.Background(), id, "up", stdioDef()); !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("err = %v, want ErrUnavailable", err)
+			}
+			if dials.Load() != 0 {
+				t.Fatal("dialed with an invalid session id")
+			}
+			p.Sweep(func(string) bool { return false })
+			p.CloseSession(id)
+			if _, err := os.Stat(victim); err != nil {
+				t.Fatalf("directory outside StateDir touched: %v", err)
+			}
+			if _, err := os.Stat(stateDir); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("state dir created for an invalid id: %v", err)
+			}
+			if got := listNames(t, filepath.Join(root, "state")); len(got) != 1 || got[0] != "victim" {
+				t.Fatalf("entries next to the state dir: %v", got)
+			}
+		})
+	}
+}
+
+func listNames(t *testing.T, dir string) []string {
+	t.Helper()
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, e := range ents {
+		out = append(out, e.Name())
+	}
+	return out
+}
+
+func TestExistingStateDirIsTightenedTo0700(t *testing.T) {
+	var calls, dials atomic.Int32
+	stateDir := filepath.Join(t.TempDir(), "upstream")
+	if err := os.Mkdir(stateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(stateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(stateDir, "a1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := newTestPool(t, Options{StateDir: stateDir, Dial: fakeDial(echoServer(&calls), &dials)})
+	if _, err := p.Tools(context.Background(), "a1", "up", stdioDef()); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{stateDir, filepath.Join(stateDir, "a1")} {
+		if st, err := os.Stat(d); err != nil || st.Mode().Perm() != 0o700 {
+			t.Errorf("%s: %v, %v; want mode 0700", d, st, err)
+		}
+	}
+}
+
+func TestRelativePathEntriesAreSkipped(t *testing.T) {
+	cwd := t.TempDir()
+	abs := t.TempDir()
+	script := []byte("#!/bin/sh\nexit 0\n")
+	for _, f := range []string{filepath.Join(cwd, "tool"), filepath.Join(abs, "other")} {
+		if err := os.WriteFile(f, script, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Chdir(cwd)
+	for _, rel := range []string{".", "", "./", "../" + filepath.Base(cwd)} {
+		p := newTestPool(t, Options{Path: rel + ":" + abs})
+		if got, err := p.lookPath("tool"); err == nil {
+			t.Errorf("relative PATH entry %q used: %q", rel, got)
+		}
+		_, err := p.Tools(context.Background(), "a1", "up", Def{Command: "tool"})
+		if !errors.Is(err, ErrUnavailable) {
+			t.Errorf("entry %q: err = %v, want ErrUnavailable", rel, err)
+		}
+		if got, err := p.lookPath("other"); err != nil || got != filepath.Join(abs, "other") {
+			t.Errorf("absolute entry after %q: %q, %v", rel, got, err)
+		}
 	}
 }

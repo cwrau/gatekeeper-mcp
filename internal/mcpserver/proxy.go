@@ -59,7 +59,7 @@ func (px *proxy) lookup(sessionID, name string) (upstream.Def, bool) {
 		}
 		def, perr := upstream.ParseDef(u.Definition)
 		if perr != nil {
-			slog.Warn("stored upstream definition is invalid", "session", sessionID, "upstream", name)
+			slog.Warn("stored upstream definition is invalid", "session_id", sessionID, "upstream", name)
 			return upstream.Def{}, false
 		}
 		return def, true
@@ -94,7 +94,7 @@ func (px *proxy) server(sess session.Session, ref upstreamRef, reqCtx context.Co
 	s := mcp.NewServer(&mcp.Implementation{Name: "gatekeeper-mcp/" + ref.name, Version: Version}, nil)
 	upTools, err := px.pool.Tools(reqCtx, sess.ID, ref.name, ref.def)
 	if err != nil {
-		slog.Warn("upstream tools unavailable", "session", sess.ID, "upstream", ref.name, "error", err)
+		slog.Warn("upstream tools unavailable", "session_id", sess.ID, "upstream", ref.name, "error", err)
 		return s
 	}
 	cfg := px.deps.Policy()

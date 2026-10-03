@@ -64,7 +64,8 @@ func textOf(res *mcp.CallToolResult) string {
 
 // TestHelperStdioServer is not a test: pool tests re-exec the test binary with
 // UPSTREAM_HELPER=1 to get a real stdio MCP server process. Tools: "echo",
-// "env" (its environment, one NAME=value per line) and "spawn" (starts a
+// "env" (its environment, one NAME=value per line), "cwd" (its working
+// directory) and "spawn" (starts a
 // grandchild `sleep 60` and returns its pid). With UPSTREAM_IGNORE_EOF=1 the
 // process does not exit when its stdin closes, only a signal stops it.
 func TestHelperStdioServer(t *testing.T) {
@@ -76,6 +77,13 @@ func TestHelperStdioServer(t *testing.T) {
 	type none struct{}
 	mcp.AddTool(s, &mcp.Tool{Name: "env", Description: "environment"}, func(context.Context, *mcp.CallToolRequest, none) (*mcp.CallToolResult, any, error) {
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: strings.Join(os.Environ(), "\n")}}}, nil, nil
+	})
+	mcp.AddTool(s, &mcp.Tool{Name: "cwd", Description: "working directory"}, func(context.Context, *mcp.CallToolRequest, none) (*mcp.CallToolResult, any, error) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return nil, nil, err
+		}
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: wd}}}, nil, nil
 	})
 	mcp.AddTool(s, &mcp.Tool{Name: "spawn", Description: "start a grandchild"}, func(context.Context, *mcp.CallToolRequest, none) (*mcp.CallToolResult, any, error) {
 		c := exec.Command("sleep", "60")
