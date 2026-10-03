@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -64,17 +66,10 @@ func (r MCPRule) matches(a Action) bool {
 		return false
 	}
 	for name, pats := range r.Args {
-		// Fold-aware lookup: find the key in a.Args that matches name under EqualFold
-		var v string
-		var found bool
-		for k, val := range a.Args {
-			if strings.EqualFold(k, name) {
-				v = val
-				found = true
-				break
-			}
-		}
-		if !found {
+		// Exact-case lookup: a case-sensitive upstream does not see "MODE" as
+		// "mode", so a case variant must never satisfy a rule's argument.
+		v, ok := a.Args[name]
+		if !ok {
 			return false
 		}
 		if !slices.ContainsFunc(pats, func(p string) bool { return globMatch(p, v) }) {
@@ -84,8 +79,30 @@ func (r MCPRule) matches(a Action) bool {
 	return true
 }
 
+// hasCaseVariantArg reports whether any key of args is equal under
+// strings.EqualFold to an argument name used by one of rules without being
+// byte-equal to it.
+func hasCaseVariantArg(rules []MCPRule, args map[string]string) bool {
+	for k := range args {
+		for _, r := range rules {
+			for name := range r.Args {
+				if k != name && strings.EqualFold(k, name) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func (c *Config) evaluateMCP(a Action) Decision {
 	srv := c.MCP[a.Server]
+	// Upstreams may compare argument names case-sensitively or not; a key that
+	// only differs in case from a policy argument name is ambiguous, so it is
+	// denied before any rule can match or fall through.
+	if hasCaseVariantArg(srv.Rules, a.Args) {
+		return Decision{Tier: Deny, Reason: "argument key differs in case from a policy argument name"}
+	}
 	for i, r := range srv.Rules {
 		if r.matches(a) {
 			if r.Tier == nil {
@@ -117,28 +134,60 @@ func (c *Config) MCPHidden(server, tool string) bool {
 	return srv.Default != nil && *srv.Default == Deny
 }
 
+// Errors returned by ScalarArgs. They carry fixed texts and never echo any
+// part of the input.
+var (
+	errArgsTooLarge      = errors.New("arguments too large")
+	errArgsInvalidUTF8   = errors.New("arguments contain invalid UTF-8")
+	errArgsNotObject     = errors.New("arguments must be a JSON object")
+	errArgsSyntax        = errors.New("arguments are not valid JSON")
+	errArgsTrailingData  = errors.New("arguments contain data after the JSON object")
+	errArgsTooManyKeys   = errors.New("arguments have more than 256 keys")
+	errArgsDuplicateKey  = errors.New("arguments contain duplicate keys (compared case-insensitively)")
+	errArgsKeyChar       = errors.New("an argument key contains a control character or U+FFFD")
+	errArgsValueChar     = errors.New("an argument value contains a control character other than tab, LF or CR, or U+FFFD")
+	errArgsNumberTooLong = errors.New("an argument number literal is longer than 64 bytes")
+	errArgsExponent      = errors.New("an argument number exponent exceeds 400")
+	errArgsNumber        = errors.New("an argument number is invalid")
+)
+
+// isJSONSpace reports whether b is JSON insignificant whitespace.
+func isJSONSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
 // ScalarArgs returns the top-level scalar members of a JSON object as strings:
-// strings unquoted, numbers canonicalized (1e3 and 1000.0 both become 1000),
-// booleans as "true" or "false". Objects, arrays and null are omitted.
+// strings unquoted, numbers canonicalized exactly (1e3 and 1000.0 both become
+// 1000), booleans as "true" or "false". Objects, arrays and null are omitted.
 // Empty input is an empty object; null or any other non-object is an error.
-// Errors if input contains invalid UTF-8, duplicate keys, or keys that differ
-// only in case.
+//
+// It errors on: input over 1 MiB, invalid UTF-8, anything after the object,
+// more than 256 top-level keys, duplicate top-level keys (compared with
+// strings.EqualFold, so keys differing only in case or by Unicode simple
+// folding such as "s" and U+017F are duplicates), number literals longer than
+// 64 bytes or with an exponent above 400 in magnitude.
+//
+// Keys reject every C0 control character (U+0000 to U+001F, including tab,
+// LF and CR), U+007F and U+FFFD. String values allow tab (U+0009), LF (U+000A)
+// and CR (U+000D) and reject every other C0 control character, U+007F and
+// U+FFFD. U+FFFD is rejected because the decoder substitutes it for invalid
+// escapes such as lone surrogates, which other parsers handle differently.
 func ScalarArgs(raw []byte) (map[string]string, error) {
-	// Trim only JSON whitespace (space, tab, CR, LF), not Unicode whitespace
-	for len(raw) > 0 && (raw[0] == ' ' || raw[0] == '\t' || raw[0] == '\r' || raw[0] == '\n') {
+	// Trim only JSON whitespace, not Unicode whitespace or a BOM.
+	for len(raw) > 0 && isJSONSpace(raw[0]) {
 		raw = raw[1:]
 	}
-	for len(raw) > 0 && (raw[len(raw)-1] == ' ' || raw[len(raw)-1] == '\t' || raw[len(raw)-1] == '\r' || raw[len(raw)-1] == '\n') {
+	for len(raw) > 0 && isJSONSpace(raw[len(raw)-1]) {
 		raw = raw[:len(raw)-1]
 	}
 	if len(raw) == 0 {
 		return map[string]string{}, nil
 	}
 	if len(raw) > 1024*1024 {
-		return nil, errors.New("arguments too large")
+		return nil, errArgsTooLarge
 	}
 	if !utf8.Valid(raw) {
-		return nil, errors.New("arguments contain invalid UTF-8")
+		return nil, errArgsInvalidUTF8
 	}
 
 	dec := json.NewDecoder(bytes.NewReader(raw))
@@ -146,181 +195,161 @@ func ScalarArgs(raw []byte) (map[string]string, error) {
 
 	tok, err := dec.Token()
 	if err != nil {
-		return nil, errors.New("arguments must be a JSON object")
+		return nil, errArgsSyntax
 	}
-	d, ok := tok.(json.Delim)
-	if !ok || d != '{' {
-		return nil, errors.New("arguments must be a JSON object")
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return nil, errArgsNotObject
 	}
 
 	out := make(map[string]string)
 	var seenKeys []string
-	keyCount := 0
 
+	// More reports false at '}' and on a syntax error; the closing Token
+	// below tells the two apart.
 	for dec.More() {
 		tok, err := dec.Token()
 		if err != nil {
-			return nil, errors.New("arguments contain an invalid key")
+			return nil, errArgsSyntax
 		}
-
-		d, ok := tok.(json.Delim)
-		if ok && d == '}' {
-			break
-		}
-
 		k, ok := tok.(string)
 		if !ok {
-			return nil, errors.New("arguments must have string keys")
+			return nil, errArgsSyntax
 		}
-
-		// Check key for control characters and U+FFFD
-		if err := validateKeyOrString(k); err != nil {
+		if err := validateKey(k); err != nil {
 			return nil, err
 		}
-
-		keyCount++
-		if keyCount > 256 {
-			return nil, errors.New("arguments has more than 256 keys")
+		if len(seenKeys) == 256 {
+			return nil, errArgsTooManyKeys
 		}
-
-		// Check for case-fold duplicates: compare against all seen keys
 		for _, prev := range seenKeys {
 			if strings.EqualFold(prev, k) {
-				return nil, errors.New("arguments contain duplicate keys")
+				return nil, errArgsDuplicateKey
 			}
 		}
 		seenKeys = append(seenKeys, k)
 
-		// Read the value
 		valTok, err := dec.Token()
 		if err != nil {
-			return nil, errors.New("arguments contain an invalid value")
+			return nil, errArgsSyntax
 		}
-
-		// Handle the value based on type
 		switch v := valTok.(type) {
 		case string:
-			if err := validateKeyOrString(v); err != nil {
+			if err := validateValue(v); err != nil {
 				return nil, err
 			}
 			out[k] = v
 		case json.Number:
-			canonical, err := canonicalNumberFrom(v.String())
+			canonical, err := canonicalNumber(v.String())
 			if err != nil {
 				return nil, err
 			}
 			out[k] = canonical
 		case bool:
-			if v {
-				out[k] = "true"
-			} else {
-				out[k] = "false"
-			}
+			out[k] = strconv.FormatBool(v)
 		case nil:
-			// Omit null values
-		default:
-			// Handle arrays and objects by skipping them
-			if d, ok := valTok.(json.Delim); ok {
-				if d == '[' || d == '{' {
-					if err := skipValue(dec, d); err != nil {
-						return nil, err
-					}
-				}
+			// null is omitted.
+		case json.Delim:
+			if v != '[' && v != '{' {
+				return nil, errArgsSyntax
 			}
+			if err := skipValue(dec); err != nil {
+				return nil, err
+			}
+		default:
+			return nil, errArgsSyntax
 		}
 	}
 
-	// Read the closing '}'
 	tok, err = dec.Token()
 	if err != nil {
-		return nil, errors.New("arguments must be a JSON object")
+		return nil, errArgsSyntax
 	}
-	d, ok = tok.(json.Delim)
-	if !ok || d != '}' {
-		return nil, errors.New("arguments must be a JSON object")
-	}
-
-	// Ensure no trailing tokens
-	if _, err := dec.Token(); err == nil {
-		return nil, errors.New("arguments must be a JSON object")
-	} else if err.Error() != "EOF" {
-		return nil, errors.New("arguments must be a JSON object")
+	if d, ok := tok.(json.Delim); !ok || d != '}' {
+		return nil, errArgsSyntax
 	}
 
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, errArgsTrailingData
+	}
 	return out, nil
 }
 
-func validateKeyOrString(s string) error {
+// validateKey rejects every C0 control character, U+007F and U+FFFD.
+func validateKey(s string) error {
 	for _, r := range s {
-		if (r >= '\u0000' && r <= '\u001F') || r == '\u007F' || r == '�' {
-			return errors.New("arguments contain invalid characters")
+		if r <= 0x1F || r == 0x7F || r == utf8.RuneError {
+			return errArgsKeyChar
 		}
 	}
 	return nil
 }
 
-func skipValue(dec *json.Decoder, start json.Delim) error {
+// validateValue rejects C0 control characters other than tab, LF and CR,
+// U+007F and U+FFFD.
+func validateValue(s string) error {
+	for _, r := range s {
+		if r == '\t' || r == '\n' || r == '\r' {
+			continue
+		}
+		if r <= 0x1F || r == 0x7F || r == utf8.RuneError {
+			return errArgsValueChar
+		}
+	}
+	return nil
+}
+
+// skipValue consumes the rest of an array or object whose opening delimiter
+// the caller already read. The decoder guarantees balanced delimiters, so one
+// depth counter over both kinds suffices.
+func skipValue(dec *json.Decoder) error {
 	depth := 1
 	for depth > 0 {
 		tok, err := dec.Token()
 		if err != nil {
-			return errors.New("invalid nested structure")
+			return errArgsSyntax
 		}
-		d, ok := tok.(json.Delim)
-		if !ok {
-			continue
-		}
-		if (start == '[' && d == '[') || (start == '{' && d == '{') {
+		switch tok {
+		case json.Delim('['), json.Delim('{'):
 			depth++
-		} else if (start == '[' && d == ']') || (start == '{' && d == '}') {
+		case json.Delim(']'), json.Delim('}'):
 			depth--
 		}
 	}
 	return nil
 }
 
-func canonicalNumberFrom(lit string) (string, error) {
+// canonicalNumber renders a JSON number literal exactly: integers without
+// exponent or fraction, other values as the shortest exact decimal. Literals
+// are at most 64 bytes with an exponent of at most 400 in magnitude, so a
+// fraction has at most 64+400 decimal places and FloatString(500) is exact.
+func canonicalNumber(lit string) (string, error) {
 	if len(lit) > 64 {
-		return "", errors.New("number literal too long")
+		return "", errArgsNumberTooLong
 	}
-
-	// Check exponent magnitude
 	if idx := strings.IndexAny(lit, "eE"); idx >= 0 {
-		expStr := lit[idx+1:]
-		if len(expStr) > 0 {
-			if expStr[0] == '+' || expStr[0] == '-' {
-				expStr = expStr[1:]
+		exp := strings.TrimLeft(lit[idx+1:], "+-")
+		n := 0
+		for _, ch := range exp {
+			if ch < '0' || ch > '9' {
+				return "", errArgsNumber
 			}
-			expVal := 0
-			for _, ch := range expStr {
-				if ch < '0' || ch > '9' {
-					break
-				}
-				expVal = expVal*10 + int(ch-'0')
-				if expVal > 400 {
-					return "", errors.New("exponent too large")
-				}
+			n = n*10 + int(ch-'0')
+			if n > 400 {
+				return "", errArgsExponent
 			}
 		}
 	}
 
-	r := new(big.Rat)
-	if _, ok := r.SetString(lit); !ok {
-		return "", errors.New("invalid number")
+	r, ok := new(big.Rat).SetString(lit)
+	if !ok {
+		return "", errArgsNumber
 	}
-
 	if r.IsInt() {
 		return r.Num().String(), nil
 	}
-
-	// For fractions, use exact decimal expansion then trim trailing zeros
 	s := r.FloatString(500)
-	// Trim trailing zeros after the decimal point
-	if idx := strings.Index(s, "."); idx >= 0 {
-		s = strings.TrimRight(s, "0")
-		s = strings.TrimRight(s, ".")
-	}
-	return s, nil
+	s = strings.TrimRight(s, "0")
+	return strings.TrimSuffix(s, "."), nil
 }
 
 // validGlob allows printable ASCII except the characters path.Match would
