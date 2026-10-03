@@ -1,6 +1,8 @@
 package session
 
 import (
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,11 +12,12 @@ import (
 
 func newStore(t *testing.T) (*Store, string) {
 	t.Helper()
-	p := filepath.Join(t.TempDir(), "state", "sessions.json")
+	p := filepath.Join(t.TempDir(), "state", "gatekeeper.db")
 	s, err := Open(p)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = s.Close() })
 	return s, p
 }
 
@@ -38,19 +41,6 @@ func TestRegisterLookup(t *testing.T) {
 	}
 }
 
-func TestTokenNotStoredInPlaintext(t *testing.T) {
-	s, p := newStore(t)
-	_, tok, _ := s.Register("a", "", pm, 0)
-	data, _ := os.ReadFile(p)
-	if strings.Contains(string(data), tok) {
-		t.Fatal("plaintext token on disk")
-	}
-	fi, _ := os.Stat(p)
-	if fi.Mode().Perm() != 0o600 {
-		t.Fatalf("perm = %v", fi.Mode().Perm())
-	}
-}
-
 func TestRevokeAndPersistence(t *testing.T) {
 	s, p := newStore(t)
 	sess, tok, _ := s.Register("a", "", pm, 0)
@@ -58,6 +48,7 @@ func TestRevokeAndPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = s2.Close() })
 	if _, ok := s2.Lookup(tok); !ok {
 		t.Fatal("not persisted")
 	}
@@ -115,45 +106,9 @@ func TestRevokePersisted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = s2.Close() })
 	if _, ok := s2.Lookup(tok); ok {
 		t.Fatal("revoked token found after reopen")
-	}
-}
-
-func TestTokenNotStoredInPlaintextEnhanced(t *testing.T) {
-	s, p := newStore(t)
-	sess, tok, err := s.Register("a", "", pm, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(data), tok) {
-		t.Fatal("plaintext token on disk")
-	}
-	if !strings.Contains(string(data), HashToken(tok)) {
-		t.Fatal("token hash not found in file")
-	}
-	fi, err := os.Stat(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if fi.Mode().Perm() != 0o600 {
-		t.Fatalf("perm = %v", fi.Mode().Perm())
-	}
-
-	ok, err := s.Revoke(sess.ID)
-	if !ok || err != nil {
-		t.Fatal("revoke failed:", err)
-	}
-	fi, err = os.Stat(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if fi.Mode().Perm() != 0o600 {
-		t.Fatalf("perm after revoke = %v", fi.Mode().Perm())
 	}
 }
 
@@ -162,94 +117,6 @@ func TestNegativeExpiresInRejected(t *testing.T) {
 	_, _, err := s.Register("a", "", pm, -1*time.Minute)
 	if err == nil {
 		t.Fatal("negative expiresIn accepted")
-	}
-}
-
-func TestCorruptJSONFailsOpen(t *testing.T) {
-	p := filepath.Join(t.TempDir(), "state", "sessions.json")
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(p, []byte("{invalid json"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	_, err := Open(p)
-	if err == nil {
-		t.Fatal("corrupt JSON did not fail Open")
-	}
-}
-
-func TestRegisterRollbackOnPersistFailure(t *testing.T) {
-	if os.Getuid() == 0 {
-		t.Skip("skipping: running as root")
-	}
-	p := filepath.Join(t.TempDir(), "state", "sessions.json")
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	s, err := Open(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir := filepath.Dir(p)
-	if err := os.Chmod(dir, 0o500); err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		if err := os.Chmod(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}()
-
-	_, _, err = s.Register("a", "", pm, 0)
-	if err == nil {
-		t.Fatal("register should have failed with read-only dir")
-	}
-
-	if err := os.Chmod(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	list := s.List()
-	if len(list) > 0 {
-		t.Fatal("register did not roll back on persist failure")
-	}
-}
-
-func TestRevokeErrorKeepsSessionValid(t *testing.T) {
-	if os.Getuid() == 0 {
-		t.Skip("skipping: running as root")
-	}
-	p := filepath.Join(t.TempDir(), "state", "sessions.json")
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	s, err := Open(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sess, tok, _ := s.Register("a", "", pm, 0)
-
-	dir := filepath.Dir(p)
-	if err := os.Chmod(dir, 0o500); err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		if err := os.Chmod(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}()
-
-	ok, err := s.Revoke(sess.ID)
-	if ok || err == nil {
-		t.Fatal("revoke should return (false, err) on persist failure")
-	}
-
-	if err := os.Chmod(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	if _, ok := s.Lookup(tok); !ok {
-		t.Fatal("session should still be valid in memory after revoke failure")
 	}
 }
 
@@ -280,5 +147,222 @@ func TestActive(t *testing.T) {
 	}
 	if s.Active(forever.ID) {
 		t.Fatal("revoked session active")
+	}
+}
+
+func TestCorruptDBFailsOpen(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "state", "gatekeeper.db")
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte("this is definitely not a sqlite database file, just text"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(p); err == nil {
+		t.Fatal("corrupt db did not fail Open")
+	}
+}
+
+func TestWritesFailOnClosedStoreAndLeaveNoSession(t *testing.T) {
+	s, p := newStore(t)
+	sess, tok, err := s.Register("a", "", pm, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Register("b", "", pm, 0); err == nil {
+		t.Fatal("register on a closed store must fail")
+	}
+	if ok, err := s.Revoke(sess.ID); ok || err == nil {
+		t.Fatalf("revoke on a closed store = %v, %v; want (false, err)", ok, err)
+	}
+	s2, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s2.Close() })
+	if _, ok := s2.Lookup(tok); !ok {
+		t.Fatal("session must survive a failed revoke")
+	}
+	if got := s2.List(); len(got) != 1 {
+		t.Fatalf("failed register left rows behind: %+v", got)
+	}
+}
+
+func TestDBIsPrivateAndHoldsNoPlaintextToken(t *testing.T) {
+	s, p := newStore(t)
+	_, tok, err := s.Register("a", "", pm, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(p)
+	if strings.Contains(string(data), tok) {
+		t.Fatal("plaintext token in the db file")
+	}
+	fi, _ := os.Stat(p)
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("db perm = %v", fi.Mode().Perm())
+	}
+	di, _ := os.Stat(filepath.Dir(p))
+	if di.Mode().Perm() != 0o700 {
+		t.Fatalf("dir perm = %v", di.Mode().Perm())
+	}
+}
+
+func TestSessionsSurviveReopen(t *testing.T) {
+	s, p := newStore(t)
+	sess, tok, _ := s.Register("a", "work", pm, time.Hour)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s2, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s2.Close() })
+	got, ok := s2.Lookup(tok)
+	if !ok || got.ID != sess.ID || got.Profile != "work" || len(got.PathMap) != 1 || got.PathMap[0] != pm[0] || got.ExpiresAt == nil {
+		t.Fatalf("reopened lookup = %+v %v", got, ok)
+	}
+}
+
+func TestPathMapKeepsOrder(t *testing.T) {
+	s, _ := newStore(t)
+	many := []PathPair{{"/c", "/h/c"}, {"/a", "/h/a"}, {"/b", "/h/b"}}
+	sess, _, err := s.Register("a", "", many, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := s.List()[0]
+	if got.ID != sess.ID || len(got.PathMap) != 3 || got.PathMap[0].Container != "/c" || got.PathMap[2].Container != "/b" {
+		t.Fatalf("path map = %+v", got.PathMap)
+	}
+}
+
+func TestUpstreamsSetListReplaceAndCascade(t *testing.T) {
+	s, _ := newStore(t)
+	sess, _, _ := s.Register("a", "", pm, 0)
+	first := map[string]StoredUpstream{
+		"b-up": {Name: "b-up", Definition: json.RawMessage(`{"url":"https://x"}`), Hash: "h1"},
+		"a-up": {Name: "a-up", Definition: json.RawMessage(`{"command":"c"}`), Hash: "h2"},
+	}
+	if err := s.SetUpstreams(sess.ID, first); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Upstreams(sess.ID)
+	if err != nil || len(got) != 2 || got[0].Name != "a-up" || got[1].Name != "b-up" || got[0].Hash != "h2" {
+		t.Fatalf("upstreams = %+v, %v", got, err)
+	}
+	// A second call replaces the whole set.
+	if err := s.SetUpstreams(sess.ID, map[string]StoredUpstream{"c-up": {Name: "c-up", Definition: json.RawMessage(`{"command":"d"}`), Hash: "h3"}}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = s.Upstreams(sess.ID)
+	if len(got) != 1 || got[0].Name != "c-up" {
+		t.Fatalf("after replace = %+v", got)
+	}
+	if ok, err := s.Revoke(sess.ID); err != nil || !ok {
+		t.Fatalf("revoke = %v %v", ok, err)
+	}
+	if _, err := s.Upstreams(sess.ID); !errors.Is(err, ErrNoSession) {
+		t.Fatalf("upstreams after revoke: %v", err)
+	}
+	var n int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM upstreams`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("orphan upstream rows: %d %v", n, err)
+	}
+}
+
+func TestSetUpstreamsUnknownSession(t *testing.T) {
+	s, _ := newStore(t)
+	err := s.SetUpstreams("nope", map[string]StoredUpstream{"x": {Name: "x", Definition: json.RawMessage(`{}`), Hash: "h"}})
+	if !errors.Is(err, ErrNoSession) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestPurgeExpired(t *testing.T) {
+	s, _ := newStore(t)
+	now := time.Now()
+	s.now = func() time.Time { return now }
+	short, _, _ := s.Register("short", "", pm, time.Minute)
+	long, _, _ := s.Register("long", "", pm, 0)
+	_ = s.SetUpstreams(short.ID, map[string]StoredUpstream{"u": {Name: "u", Definition: json.RawMessage(`{"command":"c"}`), Hash: "h"}})
+	s.now = func() time.Time { return now.Add(2 * time.Minute) }
+	ids, err := s.PurgeExpired()
+	if err != nil || len(ids) != 1 || ids[0] != short.ID {
+		t.Fatalf("purged = %v, %v", ids, err)
+	}
+	if !s.Active(long.ID) || s.Active(short.ID) {
+		t.Fatal("wrong sessions remain")
+	}
+	if _, err := s.Upstreams(short.ID); !errors.Is(err, ErrNoSession) {
+		t.Fatalf("expired session still has upstreams: %v", err)
+	}
+}
+
+func TestImportLegacyOnce(t *testing.T) {
+	dir := t.TempDir()
+	legacy := filepath.Join(dir, "sessions.json")
+	body := `[{"id":"abc","label":"old","token_hash":"` + HashToken("tok") + `","path_map":[{"container":"/w","host":"/h/w"}],"profile":"p"}]`
+	if err := os.WriteFile(legacy, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(filepath.Join(dir, "gatekeeper.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	n, err := s.ImportLegacy(legacy)
+	if err != nil || n != 1 {
+		t.Fatalf("import = %d, %v", n, err)
+	}
+	got, ok := s.Lookup("tok")
+	if !ok || got.ID != "abc" || got.Label != "old" || got.Profile != "p" || got.PathMap[0].Host != "/h/w" {
+		t.Fatalf("imported lookup = %+v %v", got, ok)
+	}
+	if _, err := os.Stat(legacy); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("legacy file must be renamed")
+	}
+	if _, err := os.Stat(legacy + ".imported"); err != nil {
+		t.Fatalf("renamed file missing: %v", err)
+	}
+	// Second call: nothing to do, no error.
+	if n, err := s.ImportLegacy(legacy); err != nil || n != 0 {
+		t.Fatalf("second import = %d, %v", n, err)
+	}
+}
+
+func TestImportLegacyIgnoredWhenDBHasSessions(t *testing.T) {
+	dir := t.TempDir()
+	legacy := filepath.Join(dir, "sessions.json")
+	_ = os.WriteFile(legacy, []byte(`[]`), 0o600)
+	s, _ := Open(filepath.Join(dir, "gatekeeper.db"))
+	t.Cleanup(func() { _ = s.Close() })
+	_, _, _ = s.Register("a", "", pm, 0)
+	if n, err := s.ImportLegacy(legacy); err != nil || n != 0 {
+		t.Fatalf("import = %d, %v", n, err)
+	}
+	if _, err := os.Stat(legacy); err != nil {
+		t.Fatalf("file must stay when the db already has sessions: %v", err)
+	}
+}
+
+func TestImportLegacyRejectsMalformedFile(t *testing.T) {
+	dir := t.TempDir()
+	legacy := filepath.Join(dir, "sessions.json")
+	_ = os.WriteFile(legacy, []byte(`{not json`), 0o600)
+	s, _ := Open(filepath.Join(dir, "gatekeeper.db"))
+	t.Cleanup(func() { _ = s.Close() })
+	if _, err := s.ImportLegacy(legacy); err == nil {
+		t.Fatal("malformed legacy file must be an error")
+	}
+	if _, err := os.Stat(legacy); err != nil {
+		t.Fatal("malformed file must not be renamed")
 	}
 }

@@ -326,6 +326,7 @@ func newTamperApp(t *testing.T) (*app, *recNotifier, session.Session, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = store.Close() })
 	sess, token, err := store.Register("lab", "", []session.PathPair{{Container: "/w", Host: dir}}, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -358,22 +359,19 @@ func TestOnTamperRevokesCancelsAndAlerts(t *testing.T) {
 }
 
 func TestOnTamperRevokeFailureSaysSo(t *testing.T) {
-	if os.Getuid() == 0 {
-		t.Skip("root ignores directory permissions")
-	}
 	logs := captureLog(t)
 	a, n, sess, token := newTamperApp(t)
-	dir := sess.PathMap[0].Host // holds sessions.json
-	if err := os.Chmod(dir, 0o500); err != nil {
+	dbPath := filepath.Join(sess.PathMap[0].Host, "sessions.json")
+	if err := a.sessions.Close(); err != nil { // every later write now fails
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		if err := os.Chmod(dir, 0o700); err != nil {
-			t.Error(err)
-		}
-	})
 	a.onTamper(sess, "r")
-	if _, ok := a.sessions.Lookup(token); !ok {
+	reopened, err := session.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	if _, ok := reopened.Lookup(token); !ok {
 		t.Fatal("expected the session to survive a failed revoke")
 	}
 	got := n.wait(t, 1)

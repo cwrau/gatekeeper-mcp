@@ -451,6 +451,7 @@ func TestStartupSweepsStaleShadowDirs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = store.Close() })
 	if _, _, err := store.Register("stored", "", []session.PathPair{{Container: "/workspace", Host: w.proj}}, 0); err != nil {
 		t.Fatal(err)
 	}

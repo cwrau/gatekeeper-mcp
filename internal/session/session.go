@@ -1,18 +1,21 @@
+// Package session stores registered sandbox sessions and their upstream MCP
+// definitions in one SQLite db. Tokens are stored only as SHA-256 hashes.
 package session
 
 import (
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/subtle"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
-	"sort"
-	"sync"
 	"time"
+
+	_ "modernc.org/sqlite"
 )
 
 type PathPair struct {
@@ -29,36 +32,93 @@ type Session struct {
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`
 }
 
-type Store struct {
-	mu       sync.Mutex
-	path     string
-	now      func() time.Time
-	sessions map[string]Session
+// ErrNoSession is returned for an operation on a session id that is not stored.
+var ErrNoSession = errors.New("no such session")
+
+// StoredUpstream is one upstream definition as stored. Definition holds the
+// canonical JSON of the definition, secrets included; Hash identifies it.
+type StoredUpstream struct {
+	Name       string
+	Definition json.RawMessage
+	Hash       string
 }
+
+type Store struct {
+	db  *sql.DB
+	now func() time.Time
+}
+
+const schema = `
+CREATE TABLE IF NOT EXISTS sessions (
+  id TEXT PRIMARY KEY,
+  label TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  profile TEXT NOT NULL DEFAULT '',
+  expires_at INTEGER,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS session_paths (
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  ord INTEGER NOT NULL,
+  container TEXT NOT NULL,
+  host TEXT NOT NULL,
+  PRIMARY KEY (session_id, ord)
+);
+CREATE TABLE IF NOT EXISTS upstreams (
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  definition BLOB NOT NULL,
+  definition_hash TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (session_id, name)
+);
+CREATE TABLE IF NOT EXISTS meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', '1');
+`
 
 func HashToken(token string) string {
 	sum := sha256.Sum256([]byte(token))
 	return hex.EncodeToString(sum[:])
 }
 
+// Open opens (creating it 0600 inside a 0700 directory) the SQLite db at path.
 func Open(path string) (*Store, error) {
-	s := &Store{path: path, now: time.Now, sessions: map[string]Session{}}
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return s, nil
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
 	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	var list []Session
-	if err := json.Unmarshal(data, &list); err != nil {
-		return nil, fmt.Errorf("parse %s: %w", path, err)
+	if err := f.Close(); err != nil {
+		return nil, err
 	}
-	for _, x := range list {
-		s.sessions[x.ID] = x
+	if err := os.Chmod(path, 0o600); err != nil {
+		return nil, err
 	}
-	return s, nil
+	dsn := (&url.URL{
+		Scheme:   "file",
+		Path:     path,
+		RawQuery: "_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)",
+	}).String()
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	// One connection serializes every statement; the store is small and the
+	// write rate is tiny.
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(schema); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("init %s: %w", path, err)
+	}
+	return &Store{db: db, now: time.Now}, nil
 }
+
+func (s *Store) Close() error { return s.db.Close() }
 
 func randHex(n int) string {
 	b := make([]byte, n)
@@ -85,104 +145,240 @@ func (s *Store) Register(label, profile string, pm []PathPair, expiresIn time.Du
 	}
 	token := randHex(32)
 	sess := Session{ID: randHex(8), Label: label, TokenHash: HashToken(token), PathMap: pm, Profile: profile}
+	var expires any
 	if expiresIn > 0 {
 		t := s.now().Add(expiresIn)
 		sess.ExpiresAt = &t
+		expires = t.UnixNano()
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.sessions[sess.ID] = sess
-	if err := s.persistLocked(); err != nil {
-		delete(s.sessions, sess.ID)
+	if err := s.insert(sess, expires); err != nil {
 		return Session{}, "", err
 	}
 	return sess, token, nil
+}
+
+func (s *Store) insert(sess Session, expires any) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(
+		`INSERT INTO sessions (id, label, token_hash, profile, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+		sess.ID, sess.Label, sess.TokenHash, sess.Profile, expires, s.now().UnixNano(),
+	); err != nil {
+		return err
+	}
+	for i, p := range sess.PathMap {
+		if _, err := tx.Exec(
+			`INSERT INTO session_paths (session_id, ord, container, host) VALUES (?, ?, ?, ?)`,
+			sess.ID, i, p.Container, p.Host,
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) load(where string, arg any) (Session, bool) {
+	var sess Session
+	var expires sql.NullInt64
+	err := s.db.QueryRow(
+		`SELECT id, label, token_hash, profile, expires_at FROM sessions WHERE `+where+` = ?`, arg,
+	).Scan(&sess.ID, &sess.Label, &sess.TokenHash, &sess.Profile, &expires)
+	if err != nil {
+		return Session{}, false
+	}
+	if expires.Valid {
+		t := time.Unix(0, expires.Int64)
+		sess.ExpiresAt = &t
+	}
+	rows, err := s.db.Query(`SELECT container, host FROM session_paths WHERE session_id = ? ORDER BY ord`, sess.ID)
+	if err != nil {
+		return Session{}, false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var p PathPair
+		if err := rows.Scan(&p.Container, &p.Host); err != nil {
+			return Session{}, false
+		}
+		sess.PathMap = append(sess.PathMap, p)
+	}
+	if rows.Err() != nil {
+		return Session{}, false
+	}
+	return sess, true
+}
+
+func (s *Store) expired(sess Session) bool {
+	return sess.ExpiresAt != nil && !s.now().Before(*sess.ExpiresAt)
 }
 
 func (s *Store) Lookup(token string) (Session, bool) {
 	if token == "" {
 		return Session{}, false
 	}
-	h := HashToken(token)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var found Session
-	ok := false
-	for _, sess := range s.sessions {
-		if subtle.ConstantTimeCompare([]byte(sess.TokenHash), []byte(h)) == 1 {
-			found, ok = sess, true
-		}
-	}
-	if !ok {
+	sess, ok := s.load("token_hash", HashToken(token))
+	if !ok || s.expired(sess) {
 		return Session{}, false
 	}
-	if found.ExpiresAt != nil && !s.now().Before(*found.ExpiresAt) {
-		return Session{}, false
-	}
-	return found, true
+	return sess, true
 }
 
 // Active reports whether id is a registered, unexpired session.
 func (s *Store) Active(id string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	sess, ok := s.sessions[id]
-	return ok && (sess.ExpiresAt == nil || s.now().Before(*sess.ExpiresAt))
+	sess, ok := s.load("id", id)
+	return ok && !s.expired(sess)
 }
 
 func (s *Store) Revoke(id string) (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.sessions[id]; !ok {
-		return false, nil
-	}
-	sess := s.sessions[id]
-	delete(s.sessions, id)
-	if err := s.persistLocked(); err != nil {
-		s.sessions[id] = sess
+	res, err := s.db.Exec(`DELETE FROM sessions WHERE id = ?`, id)
+	if err != nil {
 		return false, err
 	}
-	return true, nil
+	n, err := res.RowsAffected()
+	return n > 0, err
 }
 
 func (s *Store) List() []Session {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make([]Session, 0, len(s.sessions))
-	for _, x := range s.sessions {
-		out = append(out, x)
+	rows, err := s.db.Query(`SELECT id FROM sessions ORDER BY id`)
+	if err != nil {
+		return nil
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	var ids []string
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) == nil {
+			ids = append(ids, id)
+		}
+	}
+	_ = rows.Close()
+	out := make([]Session, 0, len(ids))
+	for _, id := range ids {
+		if sess, ok := s.load("id", id); ok {
+			out = append(out, sess)
+		}
+	}
 	return out
 }
 
-func (s *Store) persistLocked() error {
-	list := make([]Session, 0, len(s.sessions))
-	for _, x := range s.sessions {
-		list = append(list, x)
+// PurgeExpired deletes every expired session (its paths and upstreams go with
+// it) and returns their ids.
+func (s *Store) PurgeExpired() ([]string, error) {
+	rows, err := s.db.Query(`SELECT id FROM sessions WHERE expires_at IS NOT NULL AND expires_at <= ?`, s.now().UnixNano())
+	if err != nil {
+		return nil, err
 	}
-	sort.Slice(list, func(i, j int) bool { return list[i].ID < list[j].ID })
-	data, err := json.MarshalIndent(list, "", "  ")
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	for _, id := range ids {
+		if _, err := s.db.Exec(`DELETE FROM sessions WHERE id = ?`, id); err != nil {
+			return nil, err
+		}
+	}
+	return ids, nil
+}
+
+// SetUpstreams replaces the whole upstream set of a session in one transaction.
+func (s *Store) SetUpstreams(sessionID string, defs map[string]StoredUpstream) error {
+	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
-	dir := filepath.Dir(s.path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	defer func() { _ = tx.Rollback() }()
+	var one int
+	if err := tx.QueryRow(`SELECT 1 FROM sessions WHERE id = ?`, sessionID).Scan(&one); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNoSession
+		}
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, ".sessions-*")
+	if _, err := tx.Exec(`DELETE FROM upstreams WHERE session_id = ?`, sessionID); err != nil {
+		return err
+	}
+	now := s.now().UnixNano()
+	for name, u := range defs {
+		if _, err := tx.Exec(
+			`INSERT INTO upstreams (session_id, name, definition, definition_hash, updated_at) VALUES (?, ?, ?, ?, ?)`,
+			sessionID, name, []byte(u.Definition), u.Hash, now,
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// Upstreams returns the stored upstreams of a session sorted by name.
+func (s *Store) Upstreams(sessionID string) ([]StoredUpstream, error) {
+	var one int
+	if err := s.db.QueryRow(`SELECT 1 FROM sessions WHERE id = ?`, sessionID).Scan(&one); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNoSession
+		}
+		return nil, err
+	}
+	rows, err := s.db.Query(`SELECT name, definition, definition_hash FROM upstreams WHERE session_id = ? ORDER BY name`, sessionID)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer os.Remove(tmp.Name())
-	if err := tmp.Chmod(0o600); err != nil {
-		return err
+	defer rows.Close()
+	var out []StoredUpstream
+	for rows.Next() {
+		var u StoredUpstream
+		var def []byte
+		if err := rows.Scan(&u.Name, &def, &u.Hash); err != nil {
+			return nil, err
+		}
+		u.Definition = json.RawMessage(def)
+		out = append(out, u)
 	}
-	if _, err := tmp.Write(data); err != nil {
-		return err
+	return out, rows.Err()
+}
+
+// ImportLegacy imports a sessions.json written by the pre-SQLite store into an
+// empty db, once, and renames the file to <path>.imported. It never deletes
+// the file. An absent file, or a db that already has sessions, is a no-op.
+func (s *Store) ImportLegacy(jsonPath string) (int, error) {
+	var n int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&n); err != nil {
+		return 0, err
 	}
-	if err := tmp.Close(); err != nil {
-		return err
+	if n > 0 {
+		return 0, nil
 	}
-	return os.Rename(tmp.Name(), s.path)
+	data, err := os.ReadFile(jsonPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	var list []Session
+	if err := json.Unmarshal(data, &list); err != nil {
+		return 0, fmt.Errorf("parse %s: %w", jsonPath, err)
+	}
+	for _, sess := range list {
+		var expires any
+		if sess.ExpiresAt != nil {
+			expires = sess.ExpiresAt.UnixNano()
+		}
+		if err := s.insert(sess, expires); err != nil {
+			return 0, fmt.Errorf("import session %s: %w", sess.ID, err)
+		}
+	}
+	if err := os.Rename(jsonPath, jsonPath+".imported"); err != nil {
+		return 0, err
+	}
+	return len(list), nil
 }

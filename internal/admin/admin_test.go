@@ -18,11 +18,12 @@ import (
 
 func openStore(t *testing.T) (*session.Store, string) {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "s.json")
+	path := filepath.Join(t.TempDir(), "sessions.db")
 	store, err := session.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = store.Close() })
 	return store, path
 }
 
@@ -361,21 +362,6 @@ func TestEmptyListsAreArrays(t *testing.T) {
 	}
 }
 
-func readOnlyDir(t *testing.T, dir string) {
-	t.Helper()
-	if os.Getuid() == 0 {
-		t.Skip("directory permissions do not bind root")
-	}
-	if err := os.Chmod(dir, 0o500); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := os.Chmod(dir, 0o700); err != nil {
-			t.Error(err)
-		}
-	})
-}
-
 func TestRevokePersistFailureIs500AndSessionStaysValid(t *testing.T) {
 	h, store, _, storePath := newHandlerAt(t)
 	var resp RegisterResponse
@@ -383,14 +369,20 @@ func TestRevokePersistFailureIs500AndSessionStaysValid(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || rec.Code != 200 {
 		t.Fatalf("%d %s %v", rec.Code, rec.Body, err)
 	}
-	storeDir := filepath.Dir(storePath)
-	readOnlyDir(t, storeDir)
+	if err := store.Close(); err != nil { // every later write now fails
+		t.Fatal(err)
+	}
 
 	del := do(h, "DELETE", "/sessions/"+resp.ID, "", "")
 	if del.Code != 500 || errText(t, del) != "internal error" {
 		t.Fatalf("status %d body %s", del.Code, del.Body)
 	}
-	if _, ok := store.Lookup(resp.Token); !ok {
+	reopened, err := session.Open(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	if _, ok := reopened.Lookup(resp.Token); !ok {
 		t.Fatal("session lost after a failed revoke")
 	}
 
@@ -398,7 +390,7 @@ func TestRevokePersistFailureIs500AndSessionStaysValid(t *testing.T) {
 	if reg.Code != 500 || errText(t, reg) != "internal error" {
 		t.Fatalf("register on failing store: status %d body %s", reg.Code, reg.Body)
 	}
-	if n := len(store.List()); n != 1 {
+	if n := len(reopened.List()); n != 1 {
 		t.Fatalf("%d sessions after failed register, want 1", n)
 	}
 }

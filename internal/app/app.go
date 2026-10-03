@@ -135,6 +135,11 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	if a.sessions, err = session.Open(cfg.SessionsPath); err != nil {
 		return err
 	}
+	defer func() {
+		if cerr := a.sessions.Close(); cerr != nil {
+			err = errors.Join(err, fmt.Errorf("close session store: %w", cerr))
+		}
+	}()
 	al, err := audit.Open(cfg.AuditPath)
 	if err != nil {
 		return err
