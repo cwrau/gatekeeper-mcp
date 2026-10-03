@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -920,4 +921,85 @@ func TestPanickingOnRevokeStillRevokes(t *testing.T) {
 	// The recover must be the hook wrapper's own, not the generic harden one:
 	// calling it directly must not panic.
 	api.notifyRevoked("x")
+}
+
+type setCall struct {
+	id   string
+	kept map[string]string
+}
+
+func upstreamsSetHandler(t *testing.T, hook func(string, map[string]string)) (http.Handler, *session.Store) {
+	t.Helper()
+	store, _ := openStore(t)
+	api := &API{Sessions: store, Approvals: approval.NewManager(time.Minute, "https://g", nil), OnUpstreamsSet: hook}
+	return api.Handler(), store
+}
+
+func TestUpstreamsSetCallsTheHookWithTheNewSet(t *testing.T) {
+	var calls []setCall
+	h, store := upstreamsSetHandler(t, func(id string, kept map[string]string) { calls = append(calls, setCall{id, kept}) })
+	sess := registerSession(t, store)
+	if rec := putJSON(t, h, "/sessions/"+sess.ID+"/upstreams", `{"a":{"command":"c"},"b":{"command":"d"}}`); rec.Code != 200 {
+		t.Fatalf("PUT = %d", rec.Code)
+	}
+	if rec := putJSON(t, h, "/sessions/"+sess.ID+"/upstreams", `{"b":{"command":"d"}}`); rec.Code != 200 {
+		t.Fatalf("PUT = %d", rec.Code)
+	}
+	if rec := putJSON(t, h, "/sessions/"+sess.ID+"/upstreams", `{}`); rec.Code != 200 {
+		t.Fatalf("PUT = %d", rec.Code)
+	}
+	if len(calls) != 3 {
+		t.Fatalf("hook calls = %d, want 3: %+v", len(calls), calls)
+	}
+	stored, _ := store.Upstreams(sess.ID)
+	if len(stored) != 0 {
+		t.Fatalf("stored = %+v", stored)
+	}
+	want := upstream.Def{Command: "d"}.Hash()
+	if len(want) != 64 {
+		t.Fatalf("hash length = %d, want 64", len(want))
+	}
+	if c := calls[1]; c.id != sess.ID || len(c.kept) != 1 || c.kept["b"] != want {
+		t.Fatalf("second call = %+v, want only b with %s", c, want)
+	}
+	if c := calls[0]; len(c.kept) != 2 || c.kept["a"] != (upstream.Def{Command: "c"}).Hash() {
+		t.Fatalf("first call = %+v", c)
+	}
+	if c := calls[2]; c.id != sess.ID || c.kept == nil || len(c.kept) != 0 {
+		t.Fatalf("clearing call = %+v, want an empty non-nil set", c)
+	}
+}
+
+func TestUpstreamsSetHookNotCalledOnFailure(t *testing.T) {
+	var calls atomic.Int32
+	h, store := upstreamsSetHandler(t, func(string, map[string]string) { calls.Add(1) })
+	sess := registerSession(t, store)
+	for name, rec := range map[string]*httptest.ResponseRecorder{
+		"invalid definition": putJSON(t, h, "/sessions/"+sess.ID+"/upstreams", `{"a":{"command":"c","url":"https://x"}}`),
+		"bad name":           putJSON(t, h, "/sessions/"+sess.ID+"/upstreams", `{"Bad":{"command":"c"}}`),
+		"null":               putJSON(t, h, "/sessions/"+sess.ID+"/upstreams", `null`),
+		"unknown session":    putJSON(t, h, "/sessions/nope/upstreams", `{}`),
+		"wrong content type": do(h, "PUT", "/sessions/"+sess.ID+"/upstreams", "text/plain", `{}`),
+	} {
+		if rec.Code == 200 {
+			t.Errorf("%s: status 200", name)
+		}
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("hook called %d times for failed requests", calls.Load())
+	}
+}
+
+func TestPanickingUpstreamsSetHookStillAnswers200(t *testing.T) {
+	h, store := upstreamsSetHandler(t, func(string, map[string]string) { panic("boom") })
+	sess := registerSession(t, store)
+	rec := putJSON(t, h, "/sessions/"+sess.ID+"/upstreams", `{"a":{"command":"c"}}`)
+	if rec.Code != 200 {
+		t.Fatalf("PUT = %d, want 200 (%s)", rec.Code, rec.Body)
+	}
+	if stored, _ := store.Upstreams(sess.ID); len(stored) != 1 {
+		t.Fatalf("set not stored: %+v", stored)
+	}
+	// The recover must be the wrapper's own: calling it directly must not panic.
+	(&API{OnUpstreamsSet: func(string, map[string]string) { panic("boom") }}).notifyUpstreamsSet("x", nil)
 }

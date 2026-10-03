@@ -360,6 +360,45 @@ func TestUpstreamStdioProcessGroupIsKilledOnRevoke(t *testing.T) {
 	eventually(t, "the stdio upstream (helper and grandchild) survived the revoke", func() bool { return len(markerPIDs(marker)) == 0 })
 }
 
+func TestUpstreamSetStopsARemovedStdioUpstream(t *testing.T) {
+	requireProcessTools(t)
+	w := newWorld(t)
+	w.writeConfig(t, withMCPPolicy())
+	s := w.start(t)
+	reg := w.register(t, s, "lab")
+	marker := newMarker(t)
+	t.Cleanup(func() { _ = exec.Command("pkill", "-f", marker).Run() })
+
+	startStdioUpstream(t, w, s, reg, marker)
+	if _, err := s.admin.SetUpstreams(reg.ID, map[string]json.RawMessage{}); err != nil {
+		t.Fatal(err)
+	}
+	// The stop runs in the background after the response; the session lives on.
+	eventually(t, "the removed stdio upstream (helper and grandchild) is still running", func() bool { return len(markerPIDs(marker)) == 0 })
+}
+
+func TestUpstreamSetStopsAChangedStdioUpstream(t *testing.T) {
+	requireProcessTools(t)
+	w := newWorld(t)
+	w.writeConfig(t, withMCPPolicy())
+	s := w.start(t)
+	reg := w.register(t, s, "lab")
+	oldMarker, newMark := newMarker(t), newMarker(t)
+	t.Cleanup(func() { _ = exec.Command("pkill", "-f", oldMarker).Run() })
+	t.Cleanup(func() { _ = exec.Command("pkill", "-f", newMark).Run() })
+
+	startStdioUpstream(t, w, s, reg, oldMarker)
+	if _, err := s.admin.SetUpstreams(reg.ID, stdioDef(t, newMark, false)); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the old definition's process is still running", func() bool { return len(markerPIDs(oldMarker)) == 0 })
+	cs := connectAt(t, s, "/mcp/fake", reg.Token)
+	if got := echoCall(t, cs, "x"); got != "echo:ok" {
+		t.Fatalf("call after the change = %q", got)
+	}
+	eventually(t, "the new definition's process is not running", func() bool { return len(markerPIDs(newMark)) >= 1 })
+}
+
 func TestUpstreamStdioProcessGroupIsKilledOnShutdown(t *testing.T) {
 	requireProcessTools(t)
 	w := newWorld(t)

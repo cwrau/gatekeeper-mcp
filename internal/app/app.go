@@ -335,9 +335,10 @@ func (a *app) poolOptions(cfg *policy.Config) upstream.Options {
 	}
 }
 
-// adminAPI is the admin API as served: revoking a session closes its upstreams.
+// adminAPI is the admin API as served: revoking a session closes its upstreams,
+// and replacing its upstream set stops the ones the new set no longer has.
 func (a *app) adminAPI(roots, trees []string) *admin.API {
-	return &admin.API{Sessions: a.sessions, Approvals: a.mgr, ForbiddenRoots: roots, ForbiddenTrees: trees, OnRevoke: a.onRevoke}
+	return &admin.API{Sessions: a.sessions, Approvals: a.mgr, ForbiddenRoots: roots, ForbiddenTrees: trees, OnRevoke: a.onRevoke, OnUpstreamsSet: a.onUpstreamsSet}
 }
 
 // forbiddenRoots are the paths no session may map or contain: the
@@ -582,6 +583,13 @@ func (a *app) sweepUpstreams() {
 func (a *app) onRevoke(id string) {
 	// Dropped after shutdown began: the pool is closed right after anyway.
 	a.goBackground(func() { a.pool.CloseSession(id) })
+}
+
+// onUpstreamsSet stops the session's upstreams that the replaced set removed or
+// changed, so an old stdio process (with its old secrets) does not outlive the
+// set that defined it. Background for the same reason as onRevoke.
+func (a *app) onUpstreamsSet(id string, kept map[string]string) {
+	a.goBackground(func() { a.pool.RetireExcept(id, kept) })
 }
 
 // goBackground runs f tracked by stopBackground and reports whether it was

@@ -801,3 +801,77 @@ func TestRelativePathEntriesAreSkipped(t *testing.T) {
 		}
 	}
 }
+
+func TestRetireExceptClosesOnlyWhatTheSetNoLongerHas(t *testing.T) {
+	var calls, dials, closes atomic.Int32
+	p := newTestPool(t, Options{Dial: recordingDial(echoServer(&calls), &dials, &closes)})
+	ctx := context.Background()
+	defs := map[string]Def{"keep": {Command: "k"}, "changed": {Command: "c1"}, "gone": {Command: "g"}}
+	for name, d := range defs {
+		if _, err := p.Call(ctx, "a1", name, d, "echo", echoArgs(t, "x")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	other := stdioDef()
+	if _, err := p.Call(ctx, "a2", "keep", other, "echo", echoArgs(t, "x")); err != nil {
+		t.Fatal(err)
+	}
+	if dials.Load() != 4 || p.procCount() != 4 {
+		t.Fatalf("setup: dials = %d, procs = %d", dials.Load(), p.procCount())
+	}
+	newChanged := Def{Command: "c2"}
+	p.RetireExcept("a1", map[string]string{"keep": defs["keep"].Hash(), "changed": newChanged.Hash()})
+	if !p.connected("a1", "keep") {
+		t.Fatal("an upstream still in the set was closed")
+	}
+	if p.find("a1", "changed") != nil || p.find("a1", "gone") != nil {
+		t.Fatal("a changed or removed upstream is still in the pool")
+	}
+	if !p.connected("a2", "keep") {
+		t.Fatal("another session's upstream was touched")
+	}
+	if closes.Load() != 2 || p.procCount() != 2 {
+		t.Fatalf("closes = %d, procs = %d, want 2 and 2", closes.Load(), p.procCount())
+	}
+	if _, err := p.Call(ctx, "a1", "keep", defs["keep"], "echo", echoArgs(t, "y")); err != nil {
+		t.Fatal(err)
+	}
+	if dials.Load() != 4 {
+		t.Fatalf("dials = %d: the kept upstream was redialed", dials.Load())
+	}
+	p.RetireExcept("a1", map[string]string{})
+	if p.SessionCount("a1") != 0 || p.connected("a1", "keep") {
+		t.Fatal("an empty set must close every entry of the session")
+	}
+	if !p.connected("a2", "keep") || p.procCount() != 1 || closes.Load() != 3 {
+		t.Fatalf("a2 connected = %v, procs = %d, closes = %d", p.connected("a2", "keep"), p.procCount(), closes.Load())
+	}
+	p.RetireExcept("a1", nil) // nothing left, and a nil set is the empty set
+	p.RetireExcept("ff", nil) // unknown session
+}
+
+func TestRetireExceptStopsTheProcessAndKeepsTheSessionDirectory(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process groups are linux-only")
+	}
+	stateDir := filepath.Join(t.TempDir(), "upstream")
+	p := newTestPool(t, Options{StateDir: stateDir, IdleTimeout: time.Hour})
+	d := helperDef("S")
+	if _, err := p.Call(context.Background(), "a1", "up", d, "echo", echoArgs(t, "x")); err != nil {
+		t.Fatal(err)
+	}
+	pid := p.pid("a1", "up")
+	if pid == 0 {
+		t.Fatal("no pid recorded")
+	}
+	p.RetireExcept("a1", map[string]string{})
+	if !waitDead(pid) {
+		t.Fatalf("process %d still alive after RetireExcept", pid)
+	}
+	if p.procCount() != 0 {
+		t.Fatalf("procs = %d, want 0", p.procCount())
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "a1")); err != nil {
+		t.Fatalf("the session directory must stay while the session lives: %v", err)
+	}
+}

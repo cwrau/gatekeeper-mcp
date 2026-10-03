@@ -540,6 +540,25 @@ func (p *Pool) CloseSession(sessionID string) {
 	p.removeSessionDir(sessionID)
 }
 
+// RetireExcept closes and forgets the session's entries whose (name, definition
+// hash) is not in kept, so an upstream that was removed or changed stops, and
+// its process with its old secrets goes away, when the session's set is
+// replaced. Entries in kept stay connected. Closing follows CloseSession: the
+// entries leave the map first and are closed concurrently with no pool lock held.
+// The session's working directory stays, the session continues.
+func (p *Pool) RetireExcept(sessionID string, kept map[string]string) {
+	p.mu.Lock()
+	var drop []*entry
+	for k, e := range p.entries {
+		if k.session == sessionID && kept[k.name] != k.hash {
+			drop = append(drop, e)
+			delete(p.entries, k)
+		}
+	}
+	p.mu.Unlock()
+	retireAll(drop)
+}
+
 // Sweep forgets entries of sessions that are no longer active and stops idle
 // stdio upstreams (they redial on the next call). Entries with calls in flight
 // are left alone.

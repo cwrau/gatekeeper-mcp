@@ -86,6 +86,10 @@ type API struct {
 	ForbiddenRoots []string
 	// OnRevoke, if set, is called with the id after a session was revoked.
 	OnRevoke func(sessionID string)
+	// OnUpstreamsSet, if set, is called after a session's upstream set was
+	// replaced, with the new set as upstream name to definition hash (the
+	// full 64 hex characters). The caller stops what the set no longer has.
+	OnUpstreamsSet func(sessionID string, kept map[string]string)
 	// ForbiddenTrees are directories gatekeeper owns outright (the working
 	// directory of stdio upstreams). Unlike a ForbiddenRoot, nothing inside them
 	// may be mapped either: a writable subdirectory would let a sandbox plant
@@ -382,6 +386,16 @@ func (a *API) setUpstreams(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		fail(w, http.StatusInternalServerError, "internal error")
 	default:
+		// Deferred so it also runs after the 500 below: the set is stored by now,
+		// and what it no longer has must stop either way. After the response, like
+		// the revoke hook, so a failing hook cannot turn the call into a retried 500.
+		defer func() {
+			kept := make(map[string]string, len(defs))
+			for name, u := range defs {
+				kept[name] = u.Hash
+			}
+			a.notifyUpstreamsSet(r.PathValue("id"), kept)
+		}()
 		list, lerr := a.Sessions.Upstreams(r.PathValue("id"))
 		if lerr != nil {
 			fail(w, http.StatusInternalServerError, "internal error")
@@ -413,6 +427,18 @@ func (a *API) notifyRevoked(id string) {
 		}
 	}()
 	a.OnRevoke(id)
+}
+
+func (a *API) notifyUpstreamsSet(id string, kept map[string]string) {
+	if a.OnUpstreamsSet == nil {
+		return
+	}
+	defer func() {
+		if p := recover(); p != nil {
+			slog.Error("OnUpstreamsSet hook panicked", "panic_type", fmt.Sprintf("%T", p))
+		}
+	}()
+	a.OnUpstreamsSet(id, kept)
 }
 
 func (a *API) pending(w http.ResponseWriter, _ *http.Request) {

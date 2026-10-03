@@ -733,3 +733,41 @@ func TestRevokedSessionCannotRespawnUpstreams(t *testing.T) {
 		t.Fatalf("entries = %d, dials = %d, want none", n, dials.Load())
 	}
 }
+
+func putUpstreams(t *testing.T, url, id, body string) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPut, url+"/sessions/"+id+"/upstreams", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("upstream set status = %d", resp.StatusCode)
+	}
+}
+
+func TestUpstreamSetThroughAdminStopsRemovedAndChangedUpstreams(t *testing.T) {
+	a, _, sess, _ := newTamperApp(t)
+	srv := httptest.NewServer(a.adminAPI(nil, nil).Handler())
+	t.Cleanup(srv.Close)
+	ctx := context.Background()
+	for name, cmd := range map[string]string{"old": "c", "removed": "r"} {
+		if _, err := a.pool.Tools(ctx, sess.ID, name, upstream.Def{Command: cmd}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitSessionEntries(t, a, sess.ID, 2)
+	// "old" changes its command and "removed" disappears: both processes stop.
+	putUpstreams(t, srv.URL, sess.ID, `{"old":{"command":"c2"}}`)
+	waitSessionEntries(t, a, sess.ID, 0)
+	if _, err := a.pool.Tools(ctx, sess.ID, "old", upstream.Def{Command: "c2"}); err != nil {
+		t.Fatal(err)
+	}
+	putUpstreams(t, srv.URL, sess.ID, `{}`)
+	waitSessionEntries(t, a, sess.ID, 0)
+}
