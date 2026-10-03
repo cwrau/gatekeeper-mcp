@@ -150,12 +150,6 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	} else if n > 0 {
 		slog.Info("imported legacy sessions", "count", n, "renamed_to", cfg.SessionsPath+".imported")
 	}
-	a.pool = upstream.NewPool(upstream.Options{
-		IdleTimeout:  *cfg.Upstreams.IdleTimeout,
-		MaxProcesses: int(cfg.Upstreams.MaxProcesses),
-		Path:         cfg.Upstreams.Path,
-		StateDir:     filepath.Join(filepath.Dir(cfg.StateDB), "upstream"),
-	})
 	al, err := audit.Open(cfg.AuditPath)
 	if err != nil {
 		return err
@@ -169,6 +163,9 @@ func RunWith(ctx context.Context, o Options) (err error) {
 		Policy: a.policy, Approval: a.mgr, Notifier: a.notifier, Audit: al, Active: a.sessions.Active,
 		ToolCallsPerMinute: int(cfg.Limits.ToolCallsPerMinute), Tier2PerMinute: int(cfg.Limits.Tier2RequestsPerMinute),
 	}
+	// Created after the audit log opened, so every return from here on closes
+	// it (an earlier return has no pool to leak).
+	a.pool = upstream.NewPool(a.poolOptions(cfg))
 	// Runs on every return. The pool closes after the background closers it
 	// was handed to (stopBackground waits for them) and before the audit log
 	// and the session db, which nothing it triggers may find closed. The
@@ -237,10 +234,7 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	track := &inflight{}
 	mcpSrv := mcpServer(track.wrap(mcpserver.Handler(deps, a.sessions, mcpserver.WithUpstreams(a.pool))), base)
 	apprSrv := approvalServer(track.wrap(a.mgr.PageHandler(approval.NewRateLimiter(int(cfg.Approval.RateLimit), pageWindow), cfg.Approval.ClientIPHeader)), base)
-	adminSrv := adminServer(&admin.API{
-		Sessions: a.sessions, Approvals: a.mgr, OnRevoke: a.onRevoke,
-		ForbiddenRoots: forbiddenRoots(listen.AdminSocket, cfg.SessionsPath, cfg.StateDB, cfg.AuditPath, cfgPath),
-	}, base)
+	adminSrv := adminServer(a.adminAPI(forbiddenRoots(listen.AdminSocket, cfg.SessionsPath, cfg.StateDB, cfg.AuditPath, cfgPath, upstreamDir(cfg))), base)
 
 	servers := []*http.Server{mcpSrv, apprSrv, adminSrv}
 	errc := make(chan error, len(servers))
@@ -320,12 +314,37 @@ func (t *inflight) closeAndWait(d time.Duration) bool {
 	}
 }
 
-// forbiddenRoots are the paths no session may map or contain: the
+// upstreamDir is the working directory shared by all stdio upstreams. A sandbox
+// that could write there would plant files (.npmrc, node_modules/.bin, ...)
+// that the host-side upstream processes pick up, so it is a forbidden root of
+// its own even though it lies below the state db's directory.
+func upstreamDir(cfg *policy.Config) string {
+	return filepath.Join(filepath.Dir(cfg.StateDB), "upstream")
+}
+
+// poolOptions builds the upstream pool's options. Active ties the pool to the
+// session store, so a call racing a revoke cannot recreate an entry.
+func (a *app) poolOptions(cfg *policy.Config) upstream.Options {
+	return upstream.Options{
+		IdleTimeout:  *cfg.Upstreams.IdleTimeout,
+		MaxProcesses: int(cfg.Upstreams.MaxProcesses),
+		Path:         cfg.Upstreams.Path,
+		StateDir:     upstreamDir(cfg),
+		Active:       a.sessions.Active,
+	}
+}
+
+// adminAPI is the admin API as served: revoking a session closes its upstreams.
+func (a *app) adminAPI(forbidden []string) *admin.API {
+	return &admin.API{Sessions: a.sessions, Approvals: a.mgr, ForbiddenRoots: forbidden, OnRevoke: a.onRevoke}
+}
+
+// forbiddenRoots are the paths no session may map, contain or lie inside: the
 // gatekeeper's own socket, state and config directories and the host user's
 // git, ssh and forge credentials. It is a guard rail, not a complete list:
 // the integrator must keep every other credential store out of the sandbox.
-func forbiddenRoots(socket, sessions, stateDB, auditPath, configPath string) []string {
-	roots := []string{filepath.Dir(socket), filepath.Dir(sessions), filepath.Dir(stateDB), filepath.Dir(auditPath), filepath.Dir(configPath)}
+func forbiddenRoots(socket, sessions, stateDB, auditPath, configPath, upstreamDir string) []string {
+	roots := []string{filepath.Dir(socket), filepath.Dir(sessions), filepath.Dir(stateDB), filepath.Dir(auditPath), filepath.Dir(configPath), upstreamDir}
 	if home, err := os.UserHomeDir(); err == nil && filepath.IsAbs(home) {
 		roots = append(roots, filepath.Join(home, ".gitconfig"), filepath.Join(home, ".ssh"))
 	}
@@ -547,6 +566,8 @@ func (a *app) sweepUpstreams() {
 	if err != nil {
 		slog.Warn("purging expired sessions failed", "error", err)
 	}
+	// Sweep(Active) already forgets these sessions' entries, but leaves entries
+	// with calls in flight alone; CloseSession ends those at once too.
 	for _, id := range ids {
 		a.pool.CloseSession(id)
 	}
@@ -558,16 +579,17 @@ func (a *app) sweepUpstreams() {
 // background: the admin response must not wait for it (net/http flushes only
 // when the handler returns). Shutdown waits for it.
 func (a *app) onRevoke(id string) {
+	// Dropped after shutdown began: the pool is closed right after anyway.
 	a.goBackground(func() { a.pool.CloseSession(id) })
 }
 
-// goBackground runs f tracked by stopBackground; after shutdown began it is
-// dropped, which is safe because the pool is closed right after.
-func (a *app) goBackground(f func()) {
+// goBackground runs f tracked by stopBackground and reports whether it was
+// started (false once shutdown began).
+func (a *app) goBackground(f func()) bool {
 	a.bgMu.Lock()
 	if a.bgClosed {
 		a.bgMu.Unlock()
-		return
+		return false
 	}
 	a.bg.Add(1)
 	a.bgMu.Unlock()
@@ -575,6 +597,7 @@ func (a *app) goBackground(f func()) {
 		defer a.bg.Done()
 		f()
 	}()
+	return true
 }
 
 // onTamper revokes the session whose repository changed while in use, cancels
@@ -612,17 +635,7 @@ func (a *app) alert(n approval.Notification) {
 		slog.Warn("alert notification dropped: too many in flight", "id", n.ID)
 		return
 	}
-	a.bgMu.Lock()
-	if a.bgClosed {
-		a.bgMu.Unlock()
-		<-a.alertSem
-		slog.Warn("alert notification dropped: shutting down", "id", n.ID)
-		return
-	}
-	a.bg.Add(1)
-	a.bgMu.Unlock()
-	go func() {
-		defer a.bg.Done()
+	started := a.goBackground(func() {
 		defer func() { <-a.alertSem }()
 		defer func() {
 			if p := recover(); p != nil {
@@ -634,7 +647,11 @@ func (a *app) alert(n approval.Notification) {
 		if err := a.notifier.Notify(ctx, n); err != nil {
 			slog.Warn("alert notification failed", "id", n.ID, "error", err)
 		}
-	}()
+	})
+	if !started {
+		<-a.alertSem
+		slog.Warn("alert notification dropped: shutting down", "id", n.ID)
+	}
 }
 
 func (a *app) stopBackground() {

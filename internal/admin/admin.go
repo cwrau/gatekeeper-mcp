@@ -199,7 +199,11 @@ func (a *API) validateRegister(req RegisterRequest) (time.Duration, []session.Pa
 	return d, resolved, ""
 }
 
-// hostForbidden is true for the filesystem root and for any directory that equals or contains a forbidden root.
+// hostForbidden is true for the filesystem root and for any directory that
+// equals, contains or lies inside a forbidden root. Inside matters as much as
+// containing: a writable mapping of a subdirectory of gatekeeper's state (for
+// example the working directory of stdio upstreams) lets the sandbox plant
+// files that host processes pick up.
 func (a *API) hostForbidden(host string) bool {
 	if host == "/" {
 		return true
@@ -209,7 +213,7 @@ func (a *API) hostForbidden(host string) bool {
 		if r, err := filepath.EvalSymlinks(root); err == nil {
 			root = r
 		}
-		if root == host || strings.HasPrefix(root, host+"/") {
+		if root == host || strings.HasPrefix(root, host+"/") || strings.HasPrefix(host, root+"/") {
 			return true
 		}
 	}

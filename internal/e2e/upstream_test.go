@@ -1,14 +1,25 @@
 package e2e
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"reflect"
+	"regexp"
 	"runtime"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,55 +31,129 @@ import (
 
 const upstreamToken = "E2E-UPSTREAM-SECRET"
 
-type echoIn struct {
-	Text string `json:"text"`
+// recorder is an upstream MCP server that remembers the raw arguments of every
+// call, so a test can see exactly which bytes arrived.
+type recorder struct {
+	mu    sync.Mutex
+	calls map[string][][]byte
+}
+
+func (r *recorder) received(tool string) [][]byte {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.calls[tool])
+}
+
+func newRecorder(tools ...string) (*recorder, *mcp.Server) {
+	r := &recorder{calls: map[string][][]byte{}}
+	s := mcp.NewServer(&mcp.Implementation{Name: "fake", Version: "0"}, nil)
+	for _, name := range tools {
+		s.AddTool(&mcp.Tool{Name: name, Description: name, InputSchema: map[string]any{"type": "object"}},
+			func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				r.mu.Lock()
+				r.calls[name] = append(r.calls[name], slices.Clone(req.Params.Arguments))
+				r.mu.Unlock()
+				return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: name + ":ok"}}}, nil
+			})
+	}
+	return r, s
 }
 
 func echoServer() *mcp.Server {
-	s := mcp.NewServer(&mcp.Implementation{Name: "fake", Version: "0"}, nil)
-	mcp.AddTool(s, &mcp.Tool{Name: "echo", Description: "echo text"}, func(_ context.Context, _ *mcp.CallToolRequest, a echoIn) (*mcp.CallToolResult, any, error) {
-		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "echo:" + a.Text}}}, nil, nil
-	})
+	_, s := newRecorder("echo")
 	return s
 }
 
-// runStdioHelper is the child process of the stdio upstream test. MCP uses
+// runStdioHelper is the child process of the stdio upstream tests. MCP uses
 // stdout only, so notices a race-enabled test binary may print on stderr do
-// not disturb the stream.
+// not disturb the stream. In grandchild mode it also starts a long-lived
+// grandchild (carrying the same arguments, so the same marker) and ignores
+// stdin EOF afterwards: only killing the whole process group stops either.
 func runStdioHelper() {
+	if os.Getenv("E2E_UPSTREAM_GRANDCHILD") == "1" {
+		gc := exec.Command(os.Args[0], os.Args[1:]...)
+		gc.Env = append(os.Environ(), "E2E_UPSTREAM_SLEEP=1")
+		if err := gc.Start(); err != nil {
+			os.Exit(2)
+		}
+		_ = echoServer().Run(context.Background(), &mcp.StdioTransport{})
+		time.Sleep(10 * time.Minute) // ignores EOF; a leak ends by itself
+		os.Exit(0)
+	}
 	if err := echoServer().Run(context.Background(), &mcp.StdioTransport{}); err != nil {
 		os.Exit(1)
 	}
 	os.Exit(0)
 }
 
-// withMCPPolicy adds an mcp: section: the echo tool of upstream "fake" runs at
-// tier 0, everything else of it at tier 2.
-func withMCPPolicy() cfgOverride {
+// runSleeper is the grandchild: it only has to stay alive.
+func runSleeper() {
+	time.Sleep(10 * time.Minute)
+	os.Exit(0)
+}
+
+// withMCPRules adds an mcp: section for upstream "fake" with the given rules.
+func withMCPRules(rules ...map[string]any) cfgOverride {
 	return func(m map[string]any) {
-		m["mcp"] = map[string]any{
-			"fake": map[string]any{
-				"rules": []any{map[string]any{"tool": "echo", "tier": 0}},
-			},
+		rs := make([]any, len(rules))
+		for i, r := range rules {
+			rs[i] = r
 		}
+		m["mcp"] = map[string]any{"fake": map[string]any{"rules": rs}}
 	}
 }
 
+// withMCPPolicy: the echo tool of upstream "fake" runs at tier 0, everything
+// else of it at tier 2 (the default for an unmatched tool).
+func withMCPPolicy() cfgOverride {
+	return withMCPRules(map[string]any{"tool": "echo", "tier": 0})
+}
+
 // startHTTPUpstream serves an MCP server over streamable HTTP that requires the
-// bearer token, so a successful call proves the stored header was used.
-func startHTTPUpstream(t *testing.T) *httptest.Server {
+// bearer token, so a successful call proves the stored header was used. It
+// counts open client connections: a gatekeeper that shut down without closing
+// its pool leaves them open.
+func startHTTPUpstream(t *testing.T) (*httptest.Server, *atomic.Int32) {
 	t.Helper()
-	s := echoServer()
+	return startHTTPUpstreamFor(t, echoServer())
+}
+
+func startHTTPUpstreamFor(t *testing.T, s *mcp.Server) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
 	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, &mcp.StreamableHTTPOptions{Stateless: true})
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+upstreamToken {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
 		h.ServeHTTP(w, r)
 	}))
-	t.Cleanup(ts.Close)
-	return ts
+	var open atomic.Int32
+	ts.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+		switch st {
+		case http.StateNew:
+			open.Add(1)
+		case http.StateClosed, http.StateHijacked:
+			open.Add(-1)
+		}
+	}
+	ts.Start()
+	// Bounds the cleanup: Close would otherwise wait for connections a leaking
+	// gatekeeper keeps open (the tests assert on that explicitly).
+	t.Cleanup(func() { ts.CloseClientConnections(); ts.Close() })
+	return ts, &open
+}
+
+// eventually polls cond (bounded) and fails with msg when it never holds.
+func eventually(t *testing.T, msg string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(waitFor)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatal(msg)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 func connectAt(t *testing.T, s *server, path, token string) *mcp.ClientSession {
@@ -123,9 +208,10 @@ func httpUpstreamDefs(url string) map[string]json.RawMessage {
 }
 
 func TestUpstreamProxyEndToEnd(t *testing.T) {
-	up := startHTTPUpstream(t)
+	up, _ := startHTTPUpstream(t)
 	w := newWorld(t)
 	w.remember(upstreamToken)
+	w.remember(up.URL)
 	w.writeConfig(t, withMCPPolicy())
 	s := w.start(t)
 	reg := w.register(t, s, "lab")
@@ -136,7 +222,7 @@ func TestUpstreamProxyEndToEnd(t *testing.T) {
 	}
 
 	cs := connectAt(t, s, "/mcp/fake", reg.Token)
-	if got := echoCall(t, cs, "hi"); got != "echo:hi" {
+	if got := echoCall(t, cs, "hi"); got != "echo:ok" {
 		t.Fatalf("call = %q", got)
 	}
 	// The git tools stay on /mcp and never leak into the upstream endpoint.
@@ -157,16 +243,18 @@ func TestUpstreamProxyEndToEnd(t *testing.T) {
 	}
 	s2 := w.start(t)
 	cs2 := connectAt(t, s2, "/mcp/fake", reg.Token)
-	if got := echoCall(t, cs2, "again"); got != "echo:again" {
+	if got := echoCall(t, cs2, "again"); got != "echo:ok" {
 		t.Fatalf("call after restart = %q", got)
 	}
 
-	// Revoke: the old token is refused on the upstream endpoint.
+	// Revoke: the old token is refused on the upstream endpoint and on /mcp.
 	if err := s2.admin.Revoke(reg.ID); err != nil {
 		t.Fatal(err)
 	}
-	if code := statusAt(t, s2, "/mcp/fake", reg.Token); code != http.StatusUnauthorized {
-		t.Fatalf("revoked token status = %d, want 401", code)
+	for _, path := range []string{"/mcp/fake", "/mcp"} {
+		if code := statusAt(t, s2, path, reg.Token); code != http.StatusUnauthorized {
+			t.Fatalf("revoked token status at %s = %d, want 401", path, code)
+		}
 	}
 	// The upstream bearer token must not be in any log line (checked again by
 	// the world's cleanup).
@@ -177,7 +265,7 @@ func TestUpstreamProxyEndToEnd(t *testing.T) {
 // is covered at unit level); the token lookup itself refuses an expired session
 // at once, which is what this test pins end to end.
 func TestUpstreamEndpointRefusesAnExpiredSession(t *testing.T) {
-	up := startHTTPUpstream(t)
+	up, _ := startHTTPUpstream(t)
 	w := newWorld(t)
 	w.remember(upstreamToken)
 	w.writeConfig(t, withMCPPolicy())
@@ -195,68 +283,330 @@ func TestUpstreamEndpointRefusesAnExpiredSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	cs := connectAt(t, s, "/mcp/fake", reg.Token)
-	if got := echoCall(t, cs, "hi"); got != "echo:hi" {
+	if got := echoCall(t, cs, "hi"); got != "echo:ok" {
 		t.Fatalf("call = %q", got)
 	}
-	deadline := time.Now().Add(10 * time.Second)
-	for statusAt(t, s, "/mcp/fake", reg.Token) != http.StatusUnauthorized {
-		if time.Now().After(deadline) {
-			t.Fatal("the expired session's token is still accepted")
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
+	eventually(t, "the expired session's token is still accepted", func() bool {
+		return statusAt(t, s, "/mcp/fake", reg.Token) == http.StatusUnauthorized
+	})
 	w.assertNoSecretsLogged()
 }
 
-func helperPIDs(t *testing.T) []string {
+// newMarker is a per-test nonce for the command line of the stdio helpers, so
+// pgrep finds only this test's processes (not a sibling run's, not a shell).
+func newMarker(t *testing.T) string {
 	t.Helper()
-	out, err := exec.Command("pgrep", "-f", "e2e-upstream-helper-marker").Output()
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatal(err)
+	}
+	name := regexp.MustCompile(`[^A-Za-z0-9]`).ReplaceAllString(t.Name(), "")
+	return "e2emarker" + name + hex.EncodeToString(b)
+}
+
+// markerPIDs lists the processes whose command line contains marker.
+func markerPIDs(marker string) []string {
+	out, err := exec.Command("pgrep", "-f", marker).Output()
 	if err != nil {
 		return nil // pgrep exits 1 when nothing matches
 	}
 	return strings.Fields(string(out))
 }
 
-func TestUpstreamStdioProcessIsKilledOnRevoke(t *testing.T) {
+func requireProcessTools(t *testing.T) {
+	t.Helper()
 	if runtime.GOOS != "linux" {
 		t.Skip("process group handling is Linux-only")
 	}
 	if _, err := exec.LookPath("pgrep"); err != nil {
 		t.Skip("pgrep not available")
 	}
+}
+
+// stdioDef is the test binary itself as the stdio upstream; grandchild makes it
+// start a grandchild and ignore stdin EOF.
+func stdioDef(t *testing.T, marker string, grandchild bool) map[string]json.RawMessage {
+	t.Helper()
+	env := map[string]string{"E2E_UPSTREAM_HELPER": "1"}
+	if grandchild {
+		env["E2E_UPSTREAM_GRANDCHILD"] = "1"
+	}
+	raw, err := json.Marshal(map[string]any{
+		"command": os.Args[0],
+		"args":    []string{"-test.run=^$", marker},
+		"env":     env,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return map[string]json.RawMessage{"fake": raw}
+}
+
+// startStdioUpstream registers the helper upstream, makes one call and waits
+// until the helper and its grandchild both run.
+func startStdioUpstream(t *testing.T, w *world, s *server, reg admin.RegisterResponse, marker string) {
+	t.Helper()
+	if _, err := s.admin.SetUpstreams(reg.ID, stdioDef(t, marker, true)); err != nil {
+		t.Fatal(err)
+	}
+	cs := connectAt(t, s, "/mcp/fake", reg.Token)
+	if got := echoCall(t, cs, "x"); got != "echo:ok" {
+		t.Fatalf("call = %q", got)
+	}
+	eventually(t, "the helper and its grandchild are not both running", func() bool { return len(markerPIDs(marker)) >= 2 })
+}
+
+func TestUpstreamStdioProcessGroupIsKilledOnRevoke(t *testing.T) {
+	requireProcessTools(t)
 	w := newWorld(t)
 	w.writeConfig(t, withMCPPolicy())
 	s := w.start(t)
 	reg := w.register(t, s, "lab")
+	marker := newMarker(t)
+	t.Cleanup(func() { _ = exec.Command("pkill", "-f", marker).Run() }) // a failing test must not leak
 
-	def := map[string]any{
-		"command": os.Args[0],
-		"args":    []string{"-test.run=^$", "e2e-upstream-helper-marker"},
-		"env":     map[string]string{"E2E_UPSTREAM_HELPER": "1"},
-	}
-	raw, err := json.Marshal(def)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.admin.SetUpstreams(reg.ID, map[string]json.RawMessage{"fake": raw}); err != nil {
-		t.Fatal(err)
-	}
-	cs := connectAt(t, s, "/mcp/fake", reg.Token)
-	if got := echoCall(t, cs, "x"); got != "echo:x" {
-		t.Fatalf("call = %q", got)
-	}
-	if len(helperPIDs(t)) == 0 {
-		t.Fatal("the stdio upstream process is not running")
-	}
+	startStdioUpstream(t, w, s, reg, marker)
 	if err := s.admin.Revoke(reg.ID); err != nil {
 		t.Fatal(err)
 	}
-	// The kill runs in the background after the revoke response.
-	deadline := time.Now().Add(5 * time.Second)
-	for len(helperPIDs(t)) > 0 {
-		if time.Now().After(deadline) {
-			t.Fatalf("the stdio upstream process survived the revoke: %v", helperPIDs(t))
-		}
-		time.Sleep(50 * time.Millisecond)
+	// The kill runs in the background after the revoke response. The helper
+	// ignores stdin EOF and the grandchild is no child of the pool's: only the
+	// process group kill ends them.
+	eventually(t, "the stdio upstream (helper and grandchild) survived the revoke", func() bool { return len(markerPIDs(marker)) == 0 })
+}
+
+func TestUpstreamStdioProcessGroupIsKilledOnShutdown(t *testing.T) {
+	requireProcessTools(t)
+	w := newWorld(t)
+	w.writeConfig(t, withMCPPolicy())
+	s := w.start(t)
+	reg := w.register(t, s, "lab")
+	marker := newMarker(t)
+	t.Cleanup(func() { _ = exec.Command("pkill", "-f", marker).Run() })
+
+	startStdioUpstream(t, w, s, reg, marker)
+	// No revoke: closing the pool at shutdown must end the processes.
+	if err := s.stop(); err != nil {
+		t.Fatal(err)
 	}
+	eventually(t, "the stdio upstream survived the shutdown", func() bool { return len(markerPIDs(marker)) == 0 })
+}
+
+func TestAdminRefusesTheUpstreamWorkingDirectoryAsAHostPath(t *testing.T) {
+	requireProcessTools(t)
+	w := newWorld(t)
+	w.writeConfig(t, withMCPPolicy())
+	s := w.start(t)
+	reg := w.register(t, s, "lab")
+	marker := newMarker(t)
+	t.Cleanup(func() { _ = exec.Command("pkill", "-f", marker).Run() })
+	startStdioUpstream(t, w, s, reg, marker) // creates the directory
+
+	dir := filepath.Join(filepath.Dir(w.dbPath), "upstream")
+	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
+		t.Fatalf("upstream dir %s: %v", dir, err)
+	}
+	inside := filepath.Join(dir, "plant")
+	mustMkdir(t, inside, 0o700)
+	for name, host := range map[string]string{"the directory": dir, "a path inside it": inside} {
+		_, err := s.admin.Register(admin.RegisterRequest{Label: "x", PathMap: []session.PathPair{{Container: "/w", Host: host}}})
+		var ae *admin.Error
+		if !errors.As(err, &ae) || ae.Status != http.StatusBadRequest || !strings.Contains(ae.Message, "gatekeeper state") {
+			t.Fatalf("register %s: %v", name, err)
+		}
+	}
+}
+
+func compactJSON(t *testing.T, b []byte) string {
+	t.Helper()
+	var out bytes.Buffer
+	if err := json.Compact(&out, b); err != nil {
+		t.Fatalf("compact %q: %v", b, err)
+	}
+	return out.String()
+}
+
+func TestUpstreamTier2CallIsApprovedOnTheRealPage(t *testing.T) {
+	rec, srv := newRecorder("echo", "write")
+	up, _ := startHTTPUpstreamFor(t, srv)
+	w := newWorld(t)
+	w.remember(upstreamToken)
+	w.remember(up.URL)
+	w.writeConfig(t, withMCPPolicy())
+	s := w.start(t)
+	reg := w.register(t, s, "lab")
+	if _, err := s.admin.SetUpstreams(reg.ID, httpUpstreamDefs(up.URL)); err != nil {
+		t.Fatal(err)
+	}
+	cs := connectAt(t, s, "/mcp/fake", reg.Token)
+
+	args := map[string]any{"path": "/etc/x", "content": "h\u00e9llo \"q\" <b>", "n": 1}
+	ch := callAsync(cs, "write", args)
+	n := w.notif.wait(t, "approval", 1)[0]
+	pv := s.pendingOne(t)
+	if pv.ID != n.ID || pv.Tool != "mcp:fake/write" || pv.SessionID != reg.ID {
+		t.Fatalf("pending = %+v", pv)
+	}
+	// The approval shows the full arguments (not only their names).
+	shown := pv.Facts["arguments"]
+	var got map[string]any
+	if err := json.Unmarshal([]byte(shown), &got); err != nil || !reflect.DeepEqual(got, map[string]any{"path": "/etc/x", "content": "h\u00e9llo \"q\" <b>", "n": float64(1)}) {
+		t.Fatalf("pending arguments = %q (%v)", shown, err)
+	}
+	code, page := httpDo(t, http.MethodGet, s.pageURL(t, n.URL), "", "")
+	if code != http.StatusOK || !strings.Contains(page, "/etc/x") {
+		t.Fatalf("approval page (%d) lacks the arguments", code)
+	}
+	if calls := rec.received("write"); len(calls) != 0 {
+		t.Fatalf("the upstream was called before the approval: %q", calls)
+	}
+	select {
+	case r := <-ch:
+		t.Fatalf("the call returned before the approval: %+v", r)
+	default:
+	}
+	s.decidePage(t, n.URL, "approve")
+	res := await(t, ch)
+	if res.err != nil || res.res.IsError || textOf(res.res) != "write:ok" {
+		t.Fatalf("result = %+v", res)
+	}
+	calls := rec.received("write")
+	if len(calls) != 1 || compactJSON(t, calls[0]) != compactJSON(t, []byte(shown)) {
+		t.Fatalf("upstream received %q, approval showed %s", calls, shown)
+	}
+	if got := w.decisions(t, "mcp:fake/write"); !slices.Equal(got, []string{"decision/pending-approval", "decision/approved", "result/executed"}) {
+		t.Fatalf("audit = %q", got)
+	}
+	w.assertNoSecretsLogged()
+}
+
+func TestUpstreamsAreIsolatedBetweenSessions(t *testing.T) {
+	up, _ := startHTTPUpstream(t)
+	w := newWorld(t)
+	w.writeConfig(t, withMCPPolicy())
+	s := w.start(t)
+	a := w.register(t, s, "a")
+	b := w.register(t, s, "b")
+	if _, err := s.admin.SetUpstreams(a.ID, httpUpstreamDefs(up.URL)); err != nil {
+		t.Fatal(err)
+	}
+	if code := statusAt(t, s, "/mcp/fake", b.Token); code != http.StatusNotFound {
+		t.Fatalf("session B on A's upstream = %d, want 404", code)
+	}
+	if code := statusAt(t, s, "/mcp/fake", a.Token); code != http.StatusOK {
+		t.Fatalf("session A on its own upstream = %d, want 200", code)
+	}
+	if l, err := s.admin.Upstreams(b.ID); err != nil || len(l) != 0 {
+		t.Fatalf("session B upstreams = %+v, %v", l, err)
+	}
+}
+
+func TestUpstreamToolDeniedByPolicyIsHiddenAndRefused(t *testing.T) {
+	rec, srv := newRecorder("echo", "danger")
+	up, _ := startHTTPUpstreamFor(t, srv)
+	w := newWorld(t)
+	w.writeConfig(t, withMCPRules(map[string]any{"tool": "danger", "tier": "deny"}, map[string]any{"tool": "echo", "tier": 0}))
+	s := w.start(t)
+	reg := w.register(t, s, "lab")
+	if _, err := s.admin.SetUpstreams(reg.ID, httpUpstreamDefs(up.URL)); err != nil {
+		t.Fatal(err)
+	}
+	cs := connectAt(t, s, "/mcp/fake", reg.Token)
+	var names []string
+	for tl, err := range cs.Tools(context.Background(), nil) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		names = append(names, tl.Name)
+	}
+	if !slices.Equal(names, []string{"echo"}) {
+		t.Fatalf("listed tools = %q, want only echo", names)
+	}
+	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "danger", Arguments: map[string]any{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.IsError {
+		t.Fatalf("a denied tool ran: %q", textOf(res))
+	}
+	if calls := rec.received("danger"); len(calls) != 0 {
+		t.Fatalf("the upstream saw a denied call: %q", calls)
+	}
+	found := false
+	for _, r := range w.records(t) {
+		if r.Tool == "mcp:fake/danger" && r.Decision == "denied" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no audited deny for mcp:fake/danger: %+v", w.records(t))
+	}
+}
+
+func TestUpstreamSecretsStayOutOfAuditResponsesAndErrors(t *testing.T) {
+	const sentinel = "ARG-SENTINEL-VALUE-4711"
+	up, _ := startHTTPUpstream(t)
+	w := newWorld(t)
+	for _, secret := range []string{upstreamToken, up.URL, sentinel} {
+		w.remember(secret)
+	}
+	w.writeConfig(t, withMCPPolicy())
+	s := w.start(t)
+	reg := w.register(t, s, "lab")
+	secrets := []string{upstreamToken, up.URL, strings.TrimPrefix(up.URL, "http://")}
+	clean := func(what string, b []byte) {
+		t.Helper()
+		for _, sec := range secrets {
+			if bytes.Contains(b, []byte(sec)) {
+				t.Errorf("%s contains %q: %s", what, sec, b)
+			}
+		}
+	}
+
+	views, err := s.admin.SetUpstreams(reg.ID, httpUpstreamDefs(up.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(views)
+	clean("SetUpstreams response", raw)
+	list, err := s.admin.Upstreams(reg.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ = json.Marshal(list)
+	clean("list response", raw)
+
+	// A failing registration (a url on a stdio-looking definition) must not echo
+	// the values it was given.
+	bad := map[string]json.RawMessage{"fake": json.RawMessage(`{"type":"http","command":"x","url":"` + up.URL + `","headers":{"Authorization":"Bearer ` + upstreamToken + `"}}`)}
+	_, err = s.admin.SetUpstreams(reg.ID, bad)
+	var ae *admin.Error
+	if !errors.As(err, &ae) {
+		t.Fatalf("a bad definition was accepted or failed oddly: %v", err)
+	}
+	clean("registration error", []byte(err.Error()))
+	_, err = s.admin.SetUpstreams("no-such-session", httpUpstreamDefs(up.URL))
+	if err == nil {
+		t.Fatal("unknown session accepted")
+	}
+	clean("unknown session error", []byte(err.Error()))
+
+	// A tier 0 call: the audit record has the argument names and a hash, never a value.
+	cs := connectAt(t, s, "/mcp/fake", reg.Token)
+	if got := echoCall(t, cs, sentinel); got != "echo:ok" {
+		t.Fatalf("call = %q", got)
+	}
+	r := w.lastRecord(t, "mcp:fake/echo")
+	if r.Facts["arg_names"] != "text" || !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(r.Facts["args_sha256"]) {
+		t.Fatalf("audit facts = %+v", r.Facts)
+	}
+	auditBytes, err := os.ReadFile(w.auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clean("audit file", auditBytes)
+	if bytes.Contains(auditBytes, []byte(sentinel)) {
+		t.Errorf("the audit file contains an argument value: %s", auditBytes)
+	}
+	w.assertNoSecretsLogged()
 }

@@ -48,7 +48,12 @@ type Options struct {
 	Path string
 	// StateDir is the working directory of stdio upstreams (created 0700).
 	StateDir string
-	Now      func() time.Time
+	// Active reports whether a session may still use upstreams; nil means every
+	// session does. get and ensure refuse an inactive session, so a call that
+	// passed its own check just before a revoke cannot recreate an entry (and
+	// start a process) after CloseSession ran. Sweep keeps its own argument.
+	Active func(sessionID string) bool
+	Now    func() time.Time
 	// Dial builds the transport for d. nil means the production dial. The
 	// returned *exec.Cmd (may be nil) lets the pool kill the process group.
 	Dial func(d Def, env []string, dir string) (mcp.Transport, *exec.Cmd, error)
@@ -101,6 +106,9 @@ type entry struct {
 
 func (p *Pool) get(session, name string, d Def) (*entry, error) {
 	k := key{session, name, d.Hash()}
+	if !p.active(session) {
+		return nil, ErrUnavailable
+	}
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -121,6 +129,10 @@ func (p *Pool) get(session, name string, d Def) (*entry, error) {
 	p.mu.Unlock()
 	retireAll(stale)
 	return e, nil
+}
+
+func (p *Pool) active(session string) bool {
+	return p.o.Active == nil || p.o.Active(session)
 }
 
 func (p *Pool) reserveProc() bool {
@@ -249,6 +261,10 @@ func (e *entry) ensure(ctx context.Context) (cs *mcp.ClientSession, done func(),
 	now := e.p.o.Now()
 	if e.cs == nil {
 		if now.Before(e.nextTry) {
+			return nil, nil, ErrUnavailable
+		}
+		// Re-checked right before dialing: a revoke may have run since get.
+		if !e.p.active(e.k.session) {
 			return nil, nil, ErrUnavailable
 		}
 		stdio := e.def.Kind() == KindStdio

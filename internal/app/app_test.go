@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net"
@@ -14,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -154,10 +156,8 @@ func TestRunServesAdminAndShutsDown(t *testing.T) {
 		t.Fatalf("admin socket = %q", addrs.AdminSocket)
 	}
 	client := admin.NewUnixClient(sock)
-	host := filepath.Join(dir, "proj")
-	if err := os.Mkdir(host, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	// Outside dir: a path inside gatekeeper's own directories is refused.
+	host := t.TempDir()
 	if _, err := client.Register(admin.RegisterRequest{Label: "a", PathMap: []session.PathPair{{Container: "/w", Host: host}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -343,10 +343,20 @@ func newTamperApp(t *testing.T) (*app, *recNotifier, session.Session, string) {
 	a := &app{sessions: store, notifier: n, alertSem: make(chan struct{}, maxAlerts)}
 	a.mgr = approval.NewManager(time.Minute, "https://g", nil)
 	a.bgCtx, a.bgCancel = context.WithCancel(context.Background())
-	a.pool = upstream.NewPool(upstream.Options{StateDir: t.TempDir(), Dial: fakeUpstreamDial})
+	a.pool = newTestPool(t, a, fakeUpstreamDial)
 	t.Cleanup(a.pool.Close)
 	t.Cleanup(a.stopBackground)
 	return a, n, sess, token
+}
+
+// newTestPool builds the pool from the app's real options (poolOptions: the
+// Active wiring included) and only swaps the state dir and the dial.
+func newTestPool(t *testing.T, a *app, dial func(upstream.Def, []string, string) (mcp.Transport, *exec.Cmd, error)) *upstream.Pool {
+	t.Helper()
+	idle := time.Minute
+	o := a.poolOptions(&policy.Config{Upstreams: policy.UpstreamSettings{IdleTimeout: &idle}})
+	o.StateDir, o.Dial = t.TempDir(), dial
+	return upstream.NewPool(o)
 }
 
 // fakeUpstreamDial serves a one-tool MCP server over an in-memory transport.
@@ -387,7 +397,7 @@ func TestOnTamperClosesTheSessionsUpstreams(t *testing.T) {
 
 func TestSweepUpstreamsPurgesExpiredSessionsAndClosesTheirUpstreams(t *testing.T) {
 	a, _, live, _ := newTamperApp(t)
-	short, _, err := a.sessions.Register("short", "", live.PathMap, time.Millisecond)
+	short, _, err := a.sessions.Register("short", "", live.PathMap, 500*time.Millisecond)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -396,7 +406,11 @@ func TestSweepUpstreamsPurgesExpiredSessionsAndClosesTheirUpstreams(t *testing.T
 			t.Fatal(err)
 		}
 	}
-	time.Sleep(20 * time.Millisecond)
+	for deadline := time.Now().Add(5 * time.Second); a.sessions.Active(short.ID); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the short session never expired")
+		}
+	}
 	a.sweepUpstreams()
 	if a.sessions.Active(short.ID) || a.pool.SessionCount(short.ID) != 0 {
 		t.Fatal("the expired session or its upstream is still there")
@@ -411,8 +425,7 @@ func TestRevokeThroughAdminClosesTheSessionsUpstreams(t *testing.T) {
 	if _, err := a.pool.Tools(context.Background(), sess.ID, "up", upstream.Def{Command: "unused"}); err != nil {
 		t.Fatal(err)
 	}
-	api := &admin.API{Sessions: a.sessions, Approvals: a.mgr, OnRevoke: a.onRevoke}
-	srv := httptest.NewServer(api.Handler())
+	srv := httptest.NewServer(a.adminAPI(nil).Handler())
 	t.Cleanup(srv.Close)
 	req, err := http.NewRequest(http.MethodDelete, srv.URL+"/sessions/"+sess.ID, nil)
 	if err != nil {
@@ -667,8 +680,8 @@ func TestAdminServerSettings(t *testing.T) {
 func TestForbiddenRootsCoverStateConfigAndCredentials(t *testing.T) {
 	t.Setenv("HOME", "/home/u")
 	t.Setenv("XDG_CONFIG_HOME", "/home/u/xdg")
-	got := forbiddenRoots("/run/gk/admin.sock", "/state/s/sessions.json", "/state/d/gatekeeper.db", "/state/a/audit.jsonl", "/etc/gk/config.yaml")
-	want := []string{"/run/gk", "/state/s", "/state/d", "/state/a", "/etc/gk", "/home/u/.gitconfig", "/home/u/.ssh", "/home/u/xdg/git", "/home/u/xdg/gh", "/home/u/xdg/glab-cli"}
+	got := forbiddenRoots("/run/gk/admin.sock", "/state/s/sessions.json", "/state/d/gatekeeper.db", "/state/a/audit.jsonl", "/etc/gk/config.yaml", "/state/d/upstream")
+	want := []string{"/run/gk", "/state/s", "/state/d", "/state/a", "/etc/gk", "/state/d/upstream", "/home/u/.gitconfig", "/home/u/.ssh", "/home/u/xdg/git", "/home/u/xdg/gh", "/home/u/xdg/glab-cli"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("forbiddenRoots = %q, want %q", got, want)
 	}
@@ -694,5 +707,29 @@ func TestInflightWaitsAndRefusesAfterClose(t *testing.T) {
 	close(release)
 	if !tr.closeAndWait(5 * time.Second) {
 		t.Fatal("closeAndWait did not see the handler finish")
+	}
+}
+
+func TestRevokedSessionCannotRespawnUpstreams(t *testing.T) {
+	a, _, sess, _ := newTamperApp(t)
+	var dials atomic.Int32
+	a.pool.Close()
+	a.pool = newTestPool(t, a, func(d upstream.Def, env []string, dir string) (mcp.Transport, *exec.Cmd, error) {
+		dials.Add(1)
+		return fakeUpstreamDial(d, env, dir)
+	})
+	t.Cleanup(a.pool.Close)
+	if ok, err := a.sessions.Revoke(sess.ID); err != nil || !ok {
+		t.Fatalf("revoke = %v, %v", ok, err)
+	}
+	// A call that passed its own checks just before the revoke reaches the pool now.
+	if _, err := a.pool.Tools(context.Background(), sess.ID, "up", upstream.Def{Command: "unused"}); !errors.Is(err, upstream.ErrUnavailable) {
+		t.Fatalf("Tools err = %v", err)
+	}
+	if _, err := a.pool.Call(context.Background(), sess.ID, "up", upstream.Def{Command: "unused"}, "echo", json.RawMessage(`{}`)); !errors.Is(err, upstream.ErrUnavailable) {
+		t.Fatalf("Call err = %v", err)
+	}
+	if n := a.pool.SessionCount(sess.ID); n != 0 || dials.Load() != 0 {
+		t.Fatalf("entries = %d, dials = %d, want none", n, dials.Load())
 	}
 }

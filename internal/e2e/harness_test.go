@@ -40,6 +40,10 @@ import (
 
 // TestMain lets git push to and fetch from the local bare repos.
 func TestMain(m *testing.M) {
+	// The helper children of the stdio upstream tests run no test setup at all.
+	if os.Getenv("E2E_UPSTREAM_SLEEP") == "1" {
+		runSleeper() // the grandchild: lives until killed; never returns
+	}
 	if os.Getenv("E2E_UPSTREAM_HELPER") == "1" {
 		runStdioHelper() // serves one stdio MCP server and exits; never returns
 	}

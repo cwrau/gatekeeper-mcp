@@ -579,6 +579,9 @@ func TestRegisterHostPathHardening(t *testing.T) {
 		"socket dir":           sockDir,
 		"parent of socket dir": filepath.Dir(sockDir),
 		"symlink to the store": toStore,
+		"inside the store dir": mkdirIn(t, storeDir, "upstream"),
+		"deep inside socket":   mkdirIn(t, mkdirIn(t, sockDir, "a"), "b"),
+		"symlink into store":   symlinkTo(t, filepath.Join(base, "intostore"), mkdirIn(t, storeDir, "linked")),
 	} {
 		rec := register(host)
 		if rec.Code != 400 || !strings.Contains(errText(t, rec), "contain gatekeeper state") {
@@ -587,6 +590,47 @@ func TestRegisterHostPathHardening(t *testing.T) {
 	}
 	if n := len(store.List()); n != 2 {
 		t.Fatalf("%d sessions after rejections, want 2", n)
+	}
+}
+
+func mkdirIn(t *testing.T, parent, name string) string {
+	t.Helper()
+	d := filepath.Join(parent, name)
+	if err := os.Mkdir(d, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+func symlinkTo(t *testing.T, link, target string) string {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	return link
+}
+
+// A sibling of a forbidden root (same parent, different name) is not part of
+// its subtree and stays mappable.
+func TestRegisterHostPathSiblingOfForbiddenRootIsAccepted(t *testing.T) {
+	_, store, _, storePath := newHandlerAt(t)
+	storeDir := filepath.Join(filepath.Dir(storePath), "sessions")
+	if err := os.Mkdir(storeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sibling := filepath.Join(filepath.Dir(storePath), "sessions-other")
+	if err := os.Mkdir(sibling, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h := (&API{Sessions: store, Approvals: approval.NewManager(time.Second, "https://g", nil), ForbiddenRoots: []string{storeDir}}).Handler()
+	req := validReq(t)
+	req.PathMap[0].Host = sibling
+	if rec := do(h, "POST", "/sessions", "application/json", mustJSON(t, req)); rec.Code != 200 {
+		t.Fatalf("sibling rejected: %d %s", rec.Code, rec.Body)
+	}
+	req.PathMap[0].Host = storeDir
+	if rec := do(h, "POST", "/sessions", "application/json", mustJSON(t, req)); rec.Code != 400 {
+		t.Fatalf("root itself accepted: %d", rec.Code)
 	}
 }
 

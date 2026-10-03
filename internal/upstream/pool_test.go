@@ -602,3 +602,43 @@ func TestCloseSessionKillsTheWholeProcessGroup(t *testing.T) {
 		t.Errorf("grandchild %d survived CloseSession", grandchild)
 	}
 }
+
+func TestInactiveSessionCreatesNoEntryAndNeverDials(t *testing.T) {
+	var calls, dials atomic.Int32
+	p := newTestPool(t, Options{
+		Dial:   fakeDial(echoServer(&calls), &dials),
+		Active: func(id string) bool { return id != "revoked" },
+	})
+	if _, err := p.get("revoked", "up", stdioDef()); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("get err = %v", err)
+	}
+	if _, err := p.Tools(context.Background(), "revoked", "up", stdioDef()); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Tools err = %v", err)
+	}
+	if _, err := p.Call(context.Background(), "revoked", "up", stdioDef(), "echo", echoArgs(t, "x")); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Call err = %v", err)
+	}
+	if n := p.entryCount(); n != 0 || dials.Load() != 0 {
+		t.Fatalf("entries = %d, dials = %d, want none", n, dials.Load())
+	}
+}
+
+func TestSessionRevokedBetweenGetAndEnsureDoesNotDial(t *testing.T) {
+	var calls, dials atomic.Int32
+	var revoked atomic.Bool
+	p := newTestPool(t, Options{
+		Dial:   fakeDial(echoServer(&calls), &dials),
+		Active: func(string) bool { return !revoked.Load() },
+	})
+	e, err := p.get("s1", "up", stdioDef())
+	if err != nil {
+		t.Fatal(err)
+	}
+	revoked.Store(true) // the revoke lands after the caller's own check and get
+	if _, _, err := e.ensure(context.Background()); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("ensure err = %v", err)
+	}
+	if dials.Load() != 0 {
+		t.Fatalf("dials = %d, a revoked session must not start a process", dials.Load())
+	}
+}
