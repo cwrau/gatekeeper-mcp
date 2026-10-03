@@ -234,7 +234,7 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	track := &inflight{}
 	mcpSrv := mcpServer(track.wrap(mcpserver.Handler(deps, a.sessions, mcpserver.WithUpstreams(a.pool))), base)
 	apprSrv := approvalServer(track.wrap(a.mgr.PageHandler(approval.NewRateLimiter(int(cfg.Approval.RateLimit), pageWindow), cfg.Approval.ClientIPHeader)), base)
-	adminSrv := adminServer(a.adminAPI(forbiddenRoots(listen.AdminSocket, cfg.SessionsPath, cfg.StateDB, cfg.AuditPath, cfgPath, upstreamDir(cfg))), base)
+	adminSrv := adminServer(a.adminAPI(forbiddenRoots(listen.AdminSocket, cfg.SessionsPath, cfg.StateDB, cfg.AuditPath, cfgPath), []string{upstreamDir(cfg)}), base)
 
 	servers := []*http.Server{mcpSrv, apprSrv, adminSrv}
 	errc := make(chan error, len(servers))
@@ -316,8 +316,9 @@ func (t *inflight) closeAndWait(d time.Duration) bool {
 
 // upstreamDir is the working directory shared by all stdio upstreams. A sandbox
 // that could write there would plant files (.npmrc, node_modules/.bin, ...)
-// that the host-side upstream processes pick up, so it is a forbidden root of
-// its own even though it lies below the state db's directory.
+// that the host-side upstream processes pick up, so it is a forbidden tree
+// (nothing inside it may be mapped), unlike the directories of gatekeeper's
+// files, which are only forbidden as a whole.
 func upstreamDir(cfg *policy.Config) string {
 	return filepath.Join(filepath.Dir(cfg.StateDB), "upstream")
 }
@@ -335,16 +336,16 @@ func (a *app) poolOptions(cfg *policy.Config) upstream.Options {
 }
 
 // adminAPI is the admin API as served: revoking a session closes its upstreams.
-func (a *app) adminAPI(forbidden []string) *admin.API {
-	return &admin.API{Sessions: a.sessions, Approvals: a.mgr, ForbiddenRoots: forbidden, OnRevoke: a.onRevoke}
+func (a *app) adminAPI(roots, trees []string) *admin.API {
+	return &admin.API{Sessions: a.sessions, Approvals: a.mgr, ForbiddenRoots: roots, ForbiddenTrees: trees, OnRevoke: a.onRevoke}
 }
 
-// forbiddenRoots are the paths no session may map, contain or lie inside: the
+// forbiddenRoots are the paths no session may map or contain: the
 // gatekeeper's own socket, state and config directories and the host user's
 // git, ssh and forge credentials. It is a guard rail, not a complete list:
 // the integrator must keep every other credential store out of the sandbox.
-func forbiddenRoots(socket, sessions, stateDB, auditPath, configPath, upstreamDir string) []string {
-	roots := []string{filepath.Dir(socket), filepath.Dir(sessions), filepath.Dir(stateDB), filepath.Dir(auditPath), filepath.Dir(configPath), upstreamDir}
+func forbiddenRoots(socket, sessions, stateDB, auditPath, configPath string) []string {
+	roots := []string{filepath.Dir(socket), filepath.Dir(sessions), filepath.Dir(stateDB), filepath.Dir(auditPath), filepath.Dir(configPath)}
 	if home, err := os.UserHomeDir(); err == nil && filepath.IsAbs(home) {
 		roots = append(roots, filepath.Join(home, ".gitconfig"), filepath.Join(home, ".ssh"))
 	}

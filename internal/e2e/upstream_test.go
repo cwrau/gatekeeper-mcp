@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,7 +18,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -110,38 +108,25 @@ func withMCPPolicy() cfgOverride {
 }
 
 // startHTTPUpstream serves an MCP server over streamable HTTP that requires the
-// bearer token, so a successful call proves the stored header was used. It
-// counts open client connections: a gatekeeper that shut down without closing
-// its pool leaves them open.
-func startHTTPUpstream(t *testing.T) (*httptest.Server, *atomic.Int32) {
+// bearer token, so a successful call proves the stored header was used.
+func startHTTPUpstream(t *testing.T) *httptest.Server {
 	t.Helper()
 	return startHTTPUpstreamFor(t, echoServer())
 }
 
-func startHTTPUpstreamFor(t *testing.T, s *mcp.Server) (*httptest.Server, *atomic.Int32) {
+func startHTTPUpstreamFor(t *testing.T, s *mcp.Server) *httptest.Server {
 	t.Helper()
 	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, &mcp.StreamableHTTPOptions{Stateless: true})
-	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+upstreamToken {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
 		h.ServeHTTP(w, r)
 	}))
-	var open atomic.Int32
-	ts.Config.ConnState = func(_ net.Conn, st http.ConnState) {
-		switch st {
-		case http.StateNew:
-			open.Add(1)
-		case http.StateClosed, http.StateHijacked:
-			open.Add(-1)
-		}
-	}
-	ts.Start()
-	// Bounds the cleanup: Close would otherwise wait for connections a leaking
-	// gatekeeper keeps open (the tests assert on that explicitly).
+	// Close alone waits for connections the gatekeeper's pool keeps open.
 	t.Cleanup(func() { ts.CloseClientConnections(); ts.Close() })
-	return ts, &open
+	return ts
 }
 
 // eventually polls cond (bounded) and fails with msg when it never holds.
@@ -208,7 +193,7 @@ func httpUpstreamDefs(url string) map[string]json.RawMessage {
 }
 
 func TestUpstreamProxyEndToEnd(t *testing.T) {
-	up, _ := startHTTPUpstream(t)
+	up := startHTTPUpstream(t)
 	w := newWorld(t)
 	w.remember(upstreamToken)
 	w.remember(up.URL)
@@ -265,7 +250,7 @@ func TestUpstreamProxyEndToEnd(t *testing.T) {
 // is covered at unit level); the token lookup itself refuses an expired session
 // at once, which is what this test pins end to end.
 func TestUpstreamEndpointRefusesAnExpiredSession(t *testing.T) {
-	up, _ := startHTTPUpstream(t)
+	up := startHTTPUpstream(t)
 	w := newWorld(t)
 	w.remember(upstreamToken)
 	w.writeConfig(t, withMCPPolicy())
@@ -428,7 +413,7 @@ func compactJSON(t *testing.T, b []byte) string {
 
 func TestUpstreamTier2CallIsApprovedOnTheRealPage(t *testing.T) {
 	rec, srv := newRecorder("echo", "write")
-	up, _ := startHTTPUpstreamFor(t, srv)
+	up := startHTTPUpstreamFor(t, srv)
 	w := newWorld(t)
 	w.remember(upstreamToken)
 	w.remember(up.URL)
@@ -481,7 +466,7 @@ func TestUpstreamTier2CallIsApprovedOnTheRealPage(t *testing.T) {
 }
 
 func TestUpstreamsAreIsolatedBetweenSessions(t *testing.T) {
-	up, _ := startHTTPUpstream(t)
+	up := startHTTPUpstream(t)
 	w := newWorld(t)
 	w.writeConfig(t, withMCPPolicy())
 	s := w.start(t)
@@ -503,7 +488,7 @@ func TestUpstreamsAreIsolatedBetweenSessions(t *testing.T) {
 
 func TestUpstreamToolDeniedByPolicyIsHiddenAndRefused(t *testing.T) {
 	rec, srv := newRecorder("echo", "danger")
-	up, _ := startHTTPUpstreamFor(t, srv)
+	up := startHTTPUpstreamFor(t, srv)
 	w := newWorld(t)
 	w.writeConfig(t, withMCPRules(map[string]any{"tool": "danger", "tier": "deny"}, map[string]any{"tool": "echo", "tier": 0}))
 	s := w.start(t)
@@ -545,7 +530,7 @@ func TestUpstreamToolDeniedByPolicyIsHiddenAndRefused(t *testing.T) {
 
 func TestUpstreamSecretsStayOutOfAuditResponsesAndErrors(t *testing.T) {
 	const sentinel = "ARG-SENTINEL-VALUE-4711"
-	up, _ := startHTTPUpstream(t)
+	up := startHTTPUpstream(t)
 	w := newWorld(t)
 	for _, secret := range []string{upstreamToken, up.URL, sentinel} {
 		w.remember(secret)

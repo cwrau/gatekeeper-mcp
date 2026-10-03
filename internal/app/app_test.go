@@ -425,7 +425,7 @@ func TestRevokeThroughAdminClosesTheSessionsUpstreams(t *testing.T) {
 	if _, err := a.pool.Tools(context.Background(), sess.ID, "up", upstream.Def{Command: "unused"}); err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(a.adminAPI(nil).Handler())
+	srv := httptest.NewServer(a.adminAPI(nil, nil).Handler())
 	t.Cleanup(srv.Close)
 	req, err := http.NewRequest(http.MethodDelete, srv.URL+"/sessions/"+sess.ID, nil)
 	if err != nil {
@@ -680,8 +680,8 @@ func TestAdminServerSettings(t *testing.T) {
 func TestForbiddenRootsCoverStateConfigAndCredentials(t *testing.T) {
 	t.Setenv("HOME", "/home/u")
 	t.Setenv("XDG_CONFIG_HOME", "/home/u/xdg")
-	got := forbiddenRoots("/run/gk/admin.sock", "/state/s/sessions.json", "/state/d/gatekeeper.db", "/state/a/audit.jsonl", "/etc/gk/config.yaml", "/state/d/upstream")
-	want := []string{"/run/gk", "/state/s", "/state/d", "/state/a", "/etc/gk", "/state/d/upstream", "/home/u/.gitconfig", "/home/u/.ssh", "/home/u/xdg/git", "/home/u/xdg/gh", "/home/u/xdg/glab-cli"}
+	got := forbiddenRoots("/run/gk/admin.sock", "/state/s/sessions.json", "/state/d/gatekeeper.db", "/state/a/audit.jsonl", "/etc/gk/config.yaml")
+	want := []string{"/run/gk", "/state/s", "/state/d", "/state/a", "/etc/gk", "/home/u/.gitconfig", "/home/u/.ssh", "/home/u/xdg/git", "/home/u/xdg/gh", "/home/u/xdg/glab-cli"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("forbiddenRoots = %q, want %q", got, want)
 	}

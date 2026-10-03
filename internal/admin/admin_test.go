@@ -579,9 +579,6 @@ func TestRegisterHostPathHardening(t *testing.T) {
 		"socket dir":           sockDir,
 		"parent of socket dir": filepath.Dir(sockDir),
 		"symlink to the store": toStore,
-		"inside the store dir": mkdirIn(t, storeDir, "upstream"),
-		"deep inside socket":   mkdirIn(t, mkdirIn(t, sockDir, "a"), "b"),
-		"symlink into store":   symlinkTo(t, filepath.Join(base, "intostore"), mkdirIn(t, storeDir, "linked")),
 	} {
 		rec := register(host)
 		if rec.Code != 400 || !strings.Contains(errText(t, rec), "contain gatekeeper state") {
@@ -590,6 +587,61 @@ func TestRegisterHostPathHardening(t *testing.T) {
 	}
 	if n := len(store.List()); n != 2 {
 		t.Fatalf("%d sessions after rejections, want 2", n)
+	}
+}
+
+// ForbiddenRoots keep their old semantics: only a path equal to or containing
+// a root is refused. A config, audit or db file directly in a home-like
+// directory must not make every project below it unmappable.
+func TestRegisterHostPathBelowAFileDirectoryIsAccepted(t *testing.T) {
+	_, store, _, _ := newHandlerAt(t)
+	home := t.TempDir()
+	project := mkdirIn(t, mkdirIn(t, home, "projects"), "x")
+	h := (&API{Sessions: store, Approvals: approval.NewManager(time.Second, "https://g", nil), ForbiddenRoots: []string{home}}).Handler()
+	register := func(host string) int {
+		req := validReq(t)
+		req.PathMap[0].Host = host
+		return do(h, "POST", "/sessions", "application/json", mustJSON(t, req)).Code
+	}
+	if code := register(project); code != 200 {
+		t.Fatalf("project below the config directory = %d, want 200", code)
+	}
+	if code := register(home); code != 400 {
+		t.Fatalf("the config directory itself = %d, want 400", code)
+	}
+	if code := register(filepath.Dir(home)); code != 400 {
+		t.Fatalf("a parent of the config directory = %d, want 400", code)
+	}
+}
+
+// A forbidden tree is refused when equal, containing or inside; a sibling is fine.
+func TestRegisterHostPathForbiddenTree(t *testing.T) {
+	_, store, _, _ := newHandlerAt(t)
+	dbDir := t.TempDir()
+	tree := mkdirIn(t, dbDir, "upstream")
+	inside := mkdirIn(t, mkdirIn(t, tree, "some"), "subdir")
+	sibling := mkdirIn(t, dbDir, "other")
+	link := symlinkTo(t, filepath.Join(t.TempDir(), "link"), inside)
+	h := (&API{Sessions: store, Approvals: approval.NewManager(time.Second, "https://g", nil), ForbiddenTrees: []string{tree}}).Handler()
+	register := func(host string) int {
+		req := validReq(t)
+		req.PathMap[0].Host = host
+		return do(h, "POST", "/sessions", "application/json", mustJSON(t, req)).Code
+	}
+	for name, host := range map[string]string{
+		"the tree": tree, "inside it": inside, "containing it": dbDir, "symlink into it": link,
+	} {
+		if code := register(host); code != 400 {
+			t.Errorf("%s: status %d, want 400", name, code)
+		}
+	}
+	if code := register(sibling); code != 200 {
+		t.Errorf("sibling: status %d, want 200", code)
+	}
+	// A tree that does not exist yet is still enforced.
+	h = (&API{Sessions: store, Approvals: approval.NewManager(time.Second, "https://g", nil), ForbiddenTrees: []string{filepath.Join(sibling, "later")}}).Handler()
+	if code := register(sibling); code != 400 {
+		t.Errorf("parent of a not yet existing tree: status %d, want 400", code)
 	}
 }
 
@@ -608,30 +660,6 @@ func symlinkTo(t *testing.T, link, target string) string {
 		t.Fatal(err)
 	}
 	return link
-}
-
-// A sibling of a forbidden root (same parent, different name) is not part of
-// its subtree and stays mappable.
-func TestRegisterHostPathSiblingOfForbiddenRootIsAccepted(t *testing.T) {
-	_, store, _, storePath := newHandlerAt(t)
-	storeDir := filepath.Join(filepath.Dir(storePath), "sessions")
-	if err := os.Mkdir(storeDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	sibling := filepath.Join(filepath.Dir(storePath), "sessions-other")
-	if err := os.Mkdir(sibling, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	h := (&API{Sessions: store, Approvals: approval.NewManager(time.Second, "https://g", nil), ForbiddenRoots: []string{storeDir}}).Handler()
-	req := validReq(t)
-	req.PathMap[0].Host = sibling
-	if rec := do(h, "POST", "/sessions", "application/json", mustJSON(t, req)); rec.Code != 200 {
-		t.Fatalf("sibling rejected: %d %s", rec.Code, rec.Body)
-	}
-	req.PathMap[0].Host = storeDir
-	if rec := do(h, "POST", "/sessions", "application/json", mustJSON(t, req)); rec.Code != 400 {
-		t.Fatalf("root itself accepted: %d", rec.Code)
-	}
 }
 
 func TestRevokeCancelsTheSessionsPendingApprovals(t *testing.T) {

@@ -86,6 +86,11 @@ type API struct {
 	ForbiddenRoots []string
 	// OnRevoke, if set, is called with the id after a session was revoked.
 	OnRevoke func(sessionID string)
+	// ForbiddenTrees are directories gatekeeper owns outright (the working
+	// directory of stdio upstreams). Unlike a ForbiddenRoot, nothing inside them
+	// may be mapped either: a writable subdirectory would let a sandbox plant
+	// files (.npmrc, node_modules/.bin, ...) that host processes pick up.
+	ForbiddenTrees []string
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -199,11 +204,9 @@ func (a *API) validateRegister(req RegisterRequest) (time.Duration, []session.Pa
 	return d, resolved, ""
 }
 
-// hostForbidden is true for the filesystem root and for any directory that
-// equals, contains or lies inside a forbidden root. Inside matters as much as
-// containing: a writable mapping of a subdirectory of gatekeeper's state (for
-// example the working directory of stdio upstreams) lets the sandbox plant
-// files that host processes pick up.
+// hostForbidden is true for the filesystem root, for any directory that equals
+// or contains a forbidden root, and for any directory that equals, contains or
+// lies inside a forbidden tree.
 func (a *API) hostForbidden(host string) bool {
 	if host == "/" {
 		return true
@@ -213,11 +216,29 @@ func (a *API) hostForbidden(host string) bool {
 		if r, err := filepath.EvalSymlinks(root); err == nil {
 			root = r
 		}
-		if root == host || strings.HasPrefix(root, host+"/") || strings.HasPrefix(host, root+"/") {
+		if root == host || strings.HasPrefix(root, host+"/") {
+			return true
+		}
+	}
+	for _, tree := range a.ForbiddenTrees {
+		tree = resolveLoose(filepath.Clean(tree))
+		if tree == host || strings.HasPrefix(tree, host+"/") || strings.HasPrefix(host, tree+"/") {
 			return true
 		}
 	}
 	return false
+}
+
+// resolveLoose resolves symlinks of p; for a path that does not exist (yet) it
+// resolves the nearest existing ancestor and appends the rest.
+func resolveLoose(p string) string {
+	if r, err := filepath.EvalSymlinks(p); err == nil {
+		return r
+	}
+	if parent := filepath.Dir(p); parent != p {
+		return filepath.Join(resolveLoose(parent), filepath.Base(p))
+	}
+	return p
 }
 
 func isJSON(r *http.Request) bool {
