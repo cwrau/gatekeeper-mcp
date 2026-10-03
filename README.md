@@ -28,7 +28,7 @@ These tools are served at `/mcp`. Registered upstream MCP servers are served at 
 
 An integrator, for example a sandbox manager plugin, must:
 
-1. Register each sandbox session: `gatekeeper session register -label NAME -map /workspace=/home/me/proj [-map ...] [-expires 24h]`. The JSON on stdout holds the session `id` and its `token`. The token is shown exactly once, and the server stores only its SHA-256. Host paths are resolved through symlinks at registration time. They must be existing directories, must not be `/`, and must neither be nor contain the directories that hold the admin socket, the state database, the audit log or the config file, nor the host user's `~/.gitconfig`, `~/.ssh` or the `git`, `gh` and `glab-cli` config directories. They also must not equal, contain or lie inside the stdio upstream working directory `<state dir>/upstream`. That check is a guard rail, not a complete list (see step 4). A linked worktree needs both the worktree and the main repository mapped, because its common git dir lives in the main repository.
+1. Register each sandbox session: `gatekeeper session register -label NAME -map /workspace=/home/me/proj [-map ...] [-expires 24h]`. The JSON on stdout holds the session `id` and its `token`. The token is shown exactly once, and the server stores only its SHA-256. Host paths are resolved through symlinks at registration time. They must be existing directories, must not be `/`, and must neither be nor contain the directories that hold the admin socket, the state database (`state_db`), the legacy `sessions_path`, the audit log or the config file, nor the host user's `~/.gitconfig`, `~/.ssh` or the `git`, `gh` and `glab-cli` config directories. They also must not equal, contain or lie inside the stdio upstream working directory `<state dir>/upstream` (`<state dir>` is the directory of `state_db`). That check is a guard rail, not a complete list (see step 4). A linked worktree needs both the worktree and the main repository mapped, because its common git dir lives in the main repository.
 2. Register upstream MCP servers (optional): `gatekeeper upstream set SESSION < definitions.json`. The input is a JSON object of name to standard MCP server entry, or an `mcpServers` document. It replaces the session's whole set and is idempotent, so call it on every launch and resume. The server stores the definitions in its state database. Each upstream is then served at `<listen.mcp>/mcp/<name>` with the same bearer token. Tool names and schemas are the upstream's own.
 3. Inject the token into the sandbox and configure the MCP client to send `Authorization: Bearer <token>` to `listen.mcp` and to each `listen.mcp/mcp/<name>`. Every request is authenticated. A request that carries an `Origin` header is refused (403).
 4. Mount every mapped repository live and read-write, so the sandbox's `.git` is the same set of files as the host checkout. Never expose any of these to the sandbox read-write (and the credentials not at all): the gatekeeper config file and its directory, `~/.gitconfig`, `~/.config/git`, `~/.ssh`, `~/.config/gh`, `~/.config/glab-cli`, any other credential store (gpg, password managers, cloud CLIs), `$HOME` itself, the admin socket's directory and the state directories, or any ancestor of them. That includes the state database (`state_db`), its directory with the `-wal` and `-shm` files, and `<state dir>/upstream`: the database holds upstream secrets in plain form. A sandbox that can write the host's git, ssh or forge config, or the gatekeeper's policy, gets host code execution or credentials.
@@ -60,7 +60,7 @@ gatekeeper upstream set [-socket S] [-f FILE] SESSION
 gatekeeper upstream list [-socket S] SESSION
 ```
 
-`upstream set` reads a JSON object of name to definition from stdin or `FILE` (at most 64 KiB). A document of the form `{"mcpServers": {...}}` is accepted too, but only as the sole top-level key. The input replaces the session's whole set atomically, so repeating it changes nothing. `{}` clears the set. `null` and non-objects are refused. Invalid input never changes the stored set. A session has at most 64 upstreams, and names match `[a-z0-9][a-z0-9_-]{0,63}`. If a key appears twice in the JSON, the last one wins; the stored canonical form is what runs.
+`upstream set` reads a JSON object of name to definition from stdin or `FILE` (at most 64 KiB) and prints the resulting list in the same shape as `upstream list`. A document of the form `{"mcpServers": {...}}` is accepted too, but only as the sole top-level key. The input replaces the session's whole set atomically, so repeating it changes nothing. `{}` clears the set. `null` and non-objects are refused. Invalid input never changes the stored set. A session has at most 64 upstreams, and names match `[a-z0-9][a-z0-9_-]{0,63}`. If a key appears twice in the JSON, the last one wins; the stored canonical form is what runs.
 
 A definition is either a stdio server or a remote one:
 
@@ -79,9 +79,15 @@ A definition is either a stdio server or a remote one:
 }
 ```
 
-stdio takes `command`, `args` and `env` (`type` is optional). `http` and `sse` take `type`, `url` and `headers`; a header value must not contain control characters other than tab. Mixing the two shapes is refused. OAuth-authenticated remote servers cannot be registered, because only static headers are supported.
+stdio takes `command`, `args` and `env` (`type` is optional). `http` and `sse` take `type`, `url` and `headers`. Mixing the two shapes is refused. The only accepted types are `stdio`, `http` and `sse`; `streamable-http` is refused. Unknown fields are rejected too, for example `cwd`, `timeout` or `disabled`. OAuth-authenticated remote servers cannot be registered, because only static headers are supported.
 
-`upstream list` prints each upstream's name, type and a 12-character hex fingerprint of its definition. No command, URL, header or env value appears anywhere: not in the CLI output, not in the admin API, not in the logs.
+Limits per definition:
+
+- `command`: at most 4096 bytes. `args`: at most 256 entries of at most 8 KiB each.
+- `env`: at most 256 entries. Names match `[A-Za-z_][A-Za-z0-9_]*`, values are at most 8 KiB.
+- `url`: at most 4096 bytes and an absolute http(s) URL. `headers`: at most 64 entries, values at most 8 KiB and without control characters other than tab.
+
+`upstream list` prints each upstream's name, type and a 12-character hex fingerprint of its definition. No command, URL, header or env value appears in the CLI output, the admin API, the audit log or gatekeeper's log lines. The values do exist in the database in plain form (see Configuration) and, for a running stdio upstream, in its `/proc/<pid>/environ` and `cmdline`, which processes of the same user can read.
 
 Registering a stdio upstream is code execution as the host user. The admin socket is the only way to register one.
 
@@ -89,9 +95,11 @@ Registering a stdio upstream is code execution as the host user. The admin socke
 
 Each registered upstream is served at `<listen.mcp>/mcp/<name>` with the same bearer token as `/mcp`. `/mcp` keeps serving the git and forge tools. An invalid name, an unknown upstream, an upstream of another session and `/mcp/<name>/extra` all give the same plain 404, after the Origin (403), bearer (401), method (405) and body size (413) checks.
 
-Tool names and input schemas are the upstream's own. Tools whose names do not match `[A-Za-z0-9_.-]{1,128}` are skipped. Only tools are forwarded. Resources, prompts, sampling, elicitation and notifications other than `tools/list_changed` are not.
+Tool names and input schemas are the upstream's own. Tools whose names do not match `[A-Za-z0-9_.-]{1,128}`, or whose input schema is not an object, are skipped. Only tools are forwarded. Resources, prompts, sampling, elicitation and notifications are not. The endpoint is a stateless, POST-only server, so nothing is ever pushed to the agent. A `tools/list_changed` notification from the upstream only marks gatekeeper's cached tool list stale, and a changed list shows up on a later request. An unreachable upstream gives an empty tool list, not an error.
 
-Upstream errors reach the agent as fixed texts only: `upstream unavailable`, `upstream capacity reached` and `upstream rejected the call: code N`. A tool result is returned to the agent unmodified: gatekeeper does not filter prompt-injection content in results.
+Failures that originate in the upstream reach the agent as fixed texts: `upstream unavailable`, `upstream capacity reached` and `upstream rejected the call: code N`. Upstream-provided error text is not forwarded. The agent can also see `upstream call aborted: <context error>`, `result is larger than 4 MiB`, `result could not be encoded`, and the refusal texts of the gate and the policy, for example the `mcp:` rule reasons that name the server and the rule index.
+
+Tool results, tool descriptions and annotations are the upstream's own and are passed on unmodified: gatekeeper does not filter prompt-injection content in them.
 
 ### Policy
 
@@ -112,7 +120,7 @@ mcp:
 
 - The first matching rule wins. `tool` and the `args` patterns are globs: `*` matches any run of characters (including `/`) and `?` matches one character. A pattern is printable ASCII without `[`, `]` and `\`, and it cannot be empty.
 - `args` maps a top-level argument name to a list of patterns. A rule matches when the tool matches and every named argument is present and matches one of its patterns.
-- A string argument is compared by its decoded text, a boolean as `true` or `false`, and a number by its exact decimal value, so `1e3`, `1000.0` and `1000` are the same, and the string `"1000"` matches the same patterns as the number. Objects, arrays and null are not scalars: a rule that names such an argument does not match, and neither does a rule that names an argument the call lacks.
+- A string argument is compared by its decoded text, a boolean as `true` or `false`, and a number by its exact decimal value, so `1e3`, `1000.0` and `1000` are the same, and the string `"1000"` matches the same patterns as the number. Objects, arrays and null are not scalars: a rule that names such an argument does not match, and neither does a rule that names an argument the call lacks. A deny rule keyed on an object, array or null argument can therefore never match.
 - A call with a top-level key that differs from a policy argument name only in case or Unicode folding is denied outright, and no rule is tried.
 - A call that no rule matches runs at the server's `default`, tier 2 if unset. A registered upstream without an `mcp:` entry runs everything at tier 2. An `mcp:` entry for a name nobody registered is allowed.
 - Tiers are the plain scalars `deny`, `0`, `1` and `2`. A malformed rule or glob is a config load error. There are no per-profile overrides for `mcp:`.
@@ -121,9 +129,14 @@ mcp:
 
 ### Approval and audit
 
-The human sees the server name, the tool name and the complete arguments as indented JSON, sanitized like all approval text. Arguments whose indented form is over 16 KiB are refused, never truncated, and a result over 4 MiB is refused. What runs is exactly what was approved: the same bytes are shown, hashed for the audit and sent to the upstream.
+The human sees the server name, the tool name and the complete arguments as indented JSON, sanitized like all approval text. Arguments whose indented form is over 16 KiB are refused, never truncated. A result over 4 MiB is refused too, but only after the call has already run: at tier 2 the human approved a call whose result is then discarded. What runs is what was approved: the same content is shown (as indented JSON), hashed for the audit (as a sorted-key re-encoding) and sent to the upstream (the original bytes).
 
-The arguments must be one JSON object. A call is refused before any decision if its top-level arguments contain duplicate keys, keys that differ only in case or Unicode folding, invalid UTF-8, control characters (other than tab, newline and carriage return in string values), `null`, trailing data, more than 256 keys, or if the input is over 1 MiB. Gatekeeper and the upstream could otherwise read such arguments differently.
+The arguments must be one JSON object. A call is refused before any decision if it has any of these problems, because gatekeeper and the upstream could otherwise read the arguments differently:
+
+- `null`, a non-object or trailing data, invalid UTF-8, or more than 256 top-level keys.
+- Duplicate top-level keys, including keys that differ only in case or Unicode folding.
+- A top-level key with a control character (tab included), U+007F or U+FFFD. A string value with a control character other than tab, newline and carriage return, or with U+007F or U+FFFD.
+- A number literal over 64 bytes or with an exponent above 400.
 
 The tier 1 info notification shows only `mcp:<server>/<tool>` and the argument names. The tier 2 approval notification summary includes the argument text, truncated, like the git tools do. The full text is on the approval page and in `gatekeeper pending`.
 
@@ -131,11 +144,12 @@ Audit records of a proxied call have the tool `mcp:<server>/<tool>` and the fact
 
 ### Process model
 
-- A stdio upstream is started lazily, once per session, as the host user. Its working directory is `<state dir>/upstream/` (mode 0700), the directory of `state_db` plus `upstream`. Its environment is only `HOME`, `USER`, `LANG` and `PATH` plus the definition's `env`; nothing else is inherited. `upstreams.path` is both the `PATH` it gets and where a bare command name is searched, so use absolute directories. It defaults to gatekeeper's own `PATH`.
-- Connections are dropped, and on Linux the stdio process group is killed, on revoke, detected tampering, expiry, a changed definition and shutdown. An idle stdio upstream is stopped after `upstreams.idle_timeout`. It loses its state and starts again on the next call. A revoked or expired session can no longer create or use upstream connections.
-- At most `upstreams.max_processes` stdio processes run at once; more calls fail with `upstream capacity reached`. A failing upstream is retried with exponential backoff from 500 ms up to 30 s.
+- A stdio upstream is started lazily, once per session, as the host user. Its working directory is `<state dir>/upstream/` (mode 0700), where `<state dir>` is the directory of `state_db`. Its environment is only `HOME`, `USER`, `LANG` (`C.UTF-8` if gatekeeper has none) and `PATH` plus the definition's `env`; nothing else is inherited. `upstreams.path` is both the `PATH` it gets and where a bare command name is searched, so use absolute directories. It defaults to gatekeeper's own `PATH`.
+- Connections are dropped, and on Linux the stdio process group is killed, on revoke, detected tampering, expiry and shutdown. An idle stdio upstream is stopped after `upstreams.idle_timeout`. It loses its state and starts again on the next call. A revoked or expired session can no longer create or use upstream connections.
+- `upstream set` has no hook into the pool. A changed definition is replaced on the next request for that name. An upstream that was removed from the set (including by `{}`) keeps its stdio process, with its old `env` secrets, until the idle timeout, or until revoke, expiry or shutdown if `idle_timeout` is `0s`. The sandbox cannot reach it, because its endpoint answers 404, but the process lingers.
+- At most `upstreams.max_processes` stdio processes run at once; more calls fail with `upstream capacity reached`. Connecting times out after 30 s. A failing upstream is retried with exponential backoff from 500 ms up to 30 s.
 - http and sse upstreams connect from gatekeeper, so a URL that only the host can reach works from inside the sandbox. The stored headers go only to the definition URL's own scheme and host:port. An SSE `endpoint` event that names another origin is refused, and a default port written out explicitly counts as a different origin. Redirects are not followed. `HTTP_PROXY` and `HTTPS_PROXY` from gatekeeper's environment are honored, so such a proxy sees the headers of plain http upstreams.
-- Stdio servers that take file paths (a filesystem MCP, for example) see host paths, not container paths. Keep those inside the sandbox's mapped directories.
+- A stdio server runs with the host user's `HOME` and full access to the host. Gatekeeper does not confine it. A server that takes file paths (a filesystem MCP, for example) sees host paths, not container paths, and the agent can pass it any host path, unless the server itself or an `mcp:` `args` rule restricts that. Keep such servers inside the sandbox instead.
 
 ### Configuration
 
@@ -148,7 +162,7 @@ upstreams:                                                  # all optional
   path: /home/me/.local/bin:/usr/bin
 ```
 
-- `state_db` holds the sessions and the upstream definitions in one SQLite database. It defaults to `gatekeeper.db` next to `sessions_path`. Tokens are stored as their SHA-256 only. The upstream definitions, including their secrets, are stored in plain form. This is gatekeeper's first at-rest store of secrets: the database, its directory, the `-wal` and `-shm` files and `<state dir>/upstream` must never be visible to a sandbox. The database is created with mode 0600 in a 0700 directory. Revoking or expiring a session deletes its upstreams in the same transaction.
+- `state_db` holds the sessions and the upstream definitions in one SQLite database. It defaults to `gatekeeper.db` next to `sessions_path`. Tokens are stored as their SHA-256 only. The upstream definitions, including their secrets, are stored in plain form. This is gatekeeper's first at-rest store of secrets: the database, its directory, the `-wal` and `-shm` files and `<state dir>/upstream` must never be visible to a sandbox. The database file is created with mode 0600, in a 0700 directory if gatekeeper creates it; an existing directory keeps its mode. Revoking or expiring a session deletes its upstreams in the same transaction.
 - `sessions_path` is only the one-time import source. At startup, if the database has no sessions and the file exists, its sessions are imported in one transaction and the file is renamed to `<sessions_path>.imported`. It is never deleted. A malformed file aborts startup with an error.
 - `upstreams.idle_timeout` (default 30m; `0s` never stops idle upstreams), `upstreams.max_processes` (default 32, 1 to 1024) and `upstreams.path` (default: gatekeeper's own `PATH`; absolute, clean directories separated by `:`). Changing any of them needs a restart.
 
