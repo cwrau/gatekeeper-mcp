@@ -16,6 +16,7 @@ import (
 	"github.com/cwrau/gatekeeper-mcp/internal/gate"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
 	"github.com/cwrau/gatekeeper-mcp/internal/tools"
+	"github.com/cwrau/gatekeeper-mcp/internal/upstream"
 )
 
 const (
@@ -27,18 +28,32 @@ const (
 
 type ctxKey struct{}
 
+// Option configures Handler.
+type Option func(*options)
+
+type options struct{ pool *upstream.Pool }
+
+// WithUpstreams enables /mcp/<name> upstream endpoints backed by pool.
+func WithUpstreams(p *upstream.Pool) Option { return func(o *options) { o.pool = p } }
+
 // Handler serves the MCP endpoint. Checks run in this order for every method:
-// Origin (403), bearer auth (401), method (405), body size (413).
+// Origin (403), bearer auth (401), method (405), body size (413), routing (404).
 //
 // Handler works on a copy of d. If d.AllRoots is nil it is set to the host roots
 // of all sessions currently in the store, so the shadow-directory reachability
-// check sees every session's roots.
-func Handler(d *tools.Deps, sessions *session.Store) http.Handler {
+// check sees every session's roots. Without WithUpstreams every /mcp/<name> is
+// a 404.
+func Handler(d *tools.Deps, sessions *session.Store, opts ...Option) http.Handler {
+	var o options
+	for _, f := range opts {
+		f(&o)
+	}
 	deps := *d
 	if deps.AllRoots == nil {
 		deps.AllRoots = func() []string { return hostRoots(sessions) }
 	}
-	sdk := mcp.NewStreamableHTTPHandler(serverFor(&deps), &mcp.StreamableHTTPOptions{
+	px := &proxy{deps: &deps, sessions: sessions, pool: o.pool}
+	sdk := mcp.NewStreamableHTTPHandler(serverFor(&deps, px), &mcp.StreamableHTTPOptions{
 		// The SDK's localhost check rejects a loopback connection carrying a
 		// non-localhost Host header, which is what the sandbox sends when it
 		// reaches the host via host.docker.internal. Origin rejection and the
@@ -48,7 +63,7 @@ func Handler(d *tools.Deps, sessions *session.Store) http.Handler {
 		MaxRequestBodyBytes:          maxBodyBytes,
 		PropagateRequestCancellation: true,
 	})
-	return noOrigin(auth(sessions, postOnly(limitBody(sdk))))
+	return noOrigin(auth(sessions, postOnly(limitBody(px.route(sdk)))))
 }
 
 func hostRoots(sessions *session.Store) []string {
@@ -63,11 +78,15 @@ func hostRoots(sessions *session.Store) []string {
 
 // serverFor builds the per-request server from the session auth put in the
 // request context; without one it returns nil, so no tools are ever served.
-func serverFor(d *tools.Deps) func(*http.Request) *mcp.Server {
+// A request routed to an upstream gets that upstream's proxy server.
+func serverFor(d *tools.Deps, px *proxy) func(*http.Request) *mcp.Server {
 	return func(r *http.Request) *mcp.Server {
 		sess, ok := r.Context().Value(ctxKey{}).(session.Session)
 		if !ok {
 			return nil
+		}
+		if ref, ok := r.Context().Value(upstreamKey{}).(upstreamRef); ok {
+			return px.server(sess, ref, r.Context())
 		}
 		return newServer(d, bound{sess: sess, reqCtx: r.Context()})
 	}

@@ -904,11 +904,11 @@ func (l lockedWriter) Write(p []byte) (int, error) {
 func TestNoSessionInContextServesNothing(t *testing.T) {
 	e := setup(t)
 	req := httptest.NewRequest("POST", "/", strings.NewReader(listBody))
-	if s := serverFor(e.deps)(req); s != nil {
+	if s := serverFor(e.deps, &proxy{})(req); s != nil {
 		t.Fatal("server built without an authenticated session")
 	}
 	ctx := context.WithValue(req.Context(), ctxKey{}, e.sessA)
-	if s := serverFor(e.deps)(req.WithContext(ctx)); s == nil {
+	if s := serverFor(e.deps, &proxy{})(req.WithContext(ctx)); s == nil {
 		t.Fatal("no server for an authenticated session")
 	}
 }
@@ -1219,7 +1219,7 @@ func TestPostOnlyHoldsWithLegacySessionsFlag(t *testing.T) {
 	}
 	e := setup(t)
 	// Control: the bare SDK handler really accepts DELETE under the flag.
-	bare := httptest.NewServer(mcp.NewStreamableHTTPHandler(serverFor(e.deps), &mcp.StreamableHTTPOptions{Stateless: true, DisableLocalhostProtection: true}))
+	bare := httptest.NewServer(mcp.NewStreamableHTTPHandler(serverFor(e.deps, &proxy{}), &mcp.StreamableHTTPOptions{Stateless: true, DisableLocalhostProtection: true}))
 	t.Cleanup(bare.Close)
 	req, err := http.NewRequest("DELETE", bare.URL, nil)
 	if err != nil {
