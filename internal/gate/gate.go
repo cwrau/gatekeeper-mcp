@@ -72,6 +72,10 @@ type Request struct {
 	Desc    approval.Desc
 	Verify  func(ctx context.Context) (approval.Desc, error)
 	Run     func(ctx context.Context) (Output, error)
+
+	// AuditFacts, if non-nil, replaces Desc.Facts in every audit record of
+	// this request. Approvals and notifications still use Desc.
+	AuditFacts map[string]string
 }
 
 // Gate needs Policy, Approval and Audit; Notifier is optional (tier 1 info
@@ -143,10 +147,17 @@ func newRequestID() (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
+func (r Request) auditFacts() map[string]string {
+	if r.AuditFacts != nil {
+		return r.AuditFacts
+	}
+	return r.Desc.Facts
+}
+
 func record(r Request, id, tier, phase string) audit.Record {
 	return audit.Record{
 		RequestID: id, Phase: phase, SessionID: r.Session.ID, SessionLabel: r.Session.Label,
-		Tool: r.Tool, Facts: r.Desc.Facts, Tier: tier,
+		Tool: r.Tool, Facts: r.auditFacts(), Tier: tier,
 	}
 }
 
@@ -384,7 +395,7 @@ func (g *Gate) Do(ctx context.Context, r Request) (Output, error) {
 			h, err = g.reserveApproval(r, l)
 		}
 		if errors.Is(err, ErrRateLimited) {
-			return Output{}, g.refuseRate(r.Session, r.Tool, r.Desc.Facts, tier, limitTier2)
+			return Output{}, g.refuseRate(r.Session, r.Tool, r.auditFacts(), tier, limitTier2)
 		}
 		if err != nil {
 			rec.Decision, rec.Error = "denied", err.Error()
