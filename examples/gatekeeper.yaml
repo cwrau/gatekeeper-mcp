@@ -74,3 +74,17 @@ rules:
     tier: 1
   - tool: pr_merge
     tier: 2
+# Proxied MCP servers (registered per session via `gatekeeper upstream set`).
+# First matching rule wins; a call no rule matches runs at tier 2.
+# mcp:
+#   home-assistant:
+#     default: 2
+#     rules:
+#       - tool: ha_get_*
+#         tier: 0
+#       - tool: ha_call_service
+#         args:
+#           domain: [light, switch]
+#         tier: 1
+#       - tool: ha_restart
+#         tier: deny

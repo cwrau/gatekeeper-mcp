@@ -77,7 +77,8 @@ func (t *Tier) UnmarshalYAML(n *yaml.Node) error {
 }
 
 type Action struct {
-	Tool, Profile, Role          string
+	Tool, Profile, Role, Server  string
+	Args                         map[string]string
 	Protected, Force, ForkExists bool
 }
 
@@ -159,11 +160,12 @@ type Config struct {
 		ToolCallsPerMinute     Int `yaml:"tool_calls_per_minute"`
 		Tier2RequestsPerMinute Int `yaml:"tier2_requests_per_minute"`
 	} `yaml:"limits"`
-	RepoConfigAllow []string           `yaml:"repo_config_allow"`
-	Remotes         []Remote           `yaml:"remotes"`
-	Rules           []Rule             `yaml:"rules"`
-	Profiles        map[string]Profile `yaml:"profiles"`
-	Upstreams       UpstreamSettings   `yaml:"upstreams"`
+	RepoConfigAllow []string             `yaml:"repo_config_allow"`
+	Remotes         []Remote             `yaml:"remotes"`
+	Rules           []Rule               `yaml:"rules"`
+	Profiles        map[string]Profile   `yaml:"profiles"`
+	Upstreams       UpstreamSettings     `yaml:"upstreams"`
+	MCP             map[string]MCPServer `yaml:"mcp"`
 }
 
 var knownTools = map[string]bool{
@@ -456,7 +458,7 @@ func (c *Config) validate() error {
 			return fmt.Errorf("profile %s: %w", name, err)
 		}
 	}
-	return nil
+	return c.validateMCP()
 }
 
 func (m Match) matches(a Action) bool {
@@ -477,6 +479,9 @@ func (m Match) matches(a Action) bool {
 // Evaluate returns the tier of the first matching rule, profile rules before
 // global rules. No match, or a named profile that does not exist, is Deny.
 func (c *Config) Evaluate(a Action) Decision {
+	if a.Server != "" {
+		return c.evaluateMCP(a)
+	}
 	var lists [][]Rule
 	if a.Profile != "" {
 		p, ok := c.Profiles[a.Profile]
