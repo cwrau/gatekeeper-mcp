@@ -163,6 +163,13 @@ func (s *Store) insert(sess Session, expires any) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := s.insertTx(tx, sess, expires); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) insertTx(tx *sql.Tx, sess Session, expires any) error {
 	if _, err := tx.Exec(
 		`INSERT INTO sessions (id, label, token_hash, profile, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
 		sess.ID, sess.Label, sess.TokenHash, sess.Profile, expires, s.now().UnixNano(),
@@ -177,7 +184,7 @@ func (s *Store) insert(sess Session, expires any) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 func (s *Store) load(where string, arg any) (Session, bool) {
@@ -206,6 +213,12 @@ func (s *Store) load(where string, arg any) (Session, bool) {
 		sess.PathMap = append(sess.PathMap, p)
 	}
 	if rows.Err() != nil {
+		return Session{}, false
+	}
+	// The two queries are not atomic: a concurrent Revoke can delete the paths
+	// in between. A registered session always has at least one path pair, so an
+	// empty map means it is gone and must not be handed out.
+	if len(sess.PathMap) == 0 {
 		return Session{}, false
 	}
 	return sess, true
@@ -349,6 +362,9 @@ func (s *Store) Upstreams(sessionID string) ([]StoredUpstream, error) {
 // ImportLegacy imports a sessions.json written by the pre-SQLite store into an
 // empty db, once, and renames the file to <path>.imported. It never deletes
 // the file. An absent file, or a db that already has sessions, is a no-op.
+// All sessions are imported in one transaction, so a bad entry leaves the db
+// empty and the import retryable. If the rename fails after the commit, a retry
+// is a no-op because the db is no longer empty; the stale file is then ignored.
 func (s *Store) ImportLegacy(jsonPath string) (int, error) {
 	var n int
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&n); err != nil {
@@ -368,14 +384,22 @@ func (s *Store) ImportLegacy(jsonPath string) (int, error) {
 	if err := json.Unmarshal(data, &list); err != nil {
 		return 0, fmt.Errorf("parse %s: %w", jsonPath, err)
 	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
 	for _, sess := range list {
 		var expires any
 		if sess.ExpiresAt != nil {
 			expires = sess.ExpiresAt.UnixNano()
 		}
-		if err := s.insert(sess, expires); err != nil {
+		if err := s.insertTx(tx, sess, expires); err != nil {
 			return 0, fmt.Errorf("import session %s: %w", sess.ID, err)
 		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
 	}
 	if err := os.Rename(jsonPath, jsonPath+".imported"); err != nil {
 		return 0, err

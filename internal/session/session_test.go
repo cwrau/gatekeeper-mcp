@@ -366,3 +366,49 @@ func TestImportLegacyRejectsMalformedFile(t *testing.T) {
 		t.Fatal("malformed file must not be renamed")
 	}
 }
+
+func TestImportLegacyIsAtomic(t *testing.T) {
+	dir := t.TempDir()
+	legacy := filepath.Join(dir, "sessions.json")
+	entry := func(id, tok string) string {
+		return `{"id":"` + id + `","label":"l","token_hash":"` + HashToken(tok) + `","path_map":[{"container":"/w","host":"/h/w"}]}`
+	}
+	bad := `[` + entry("a", "t1") + `,` + entry("a", "t2") + `]`
+	if err := os.WriteFile(legacy, []byte(bad), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(filepath.Join(dir, "gatekeeper.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if _, err := s.ImportLegacy(legacy); err == nil {
+		t.Fatal("duplicate id must fail the import")
+	}
+	if got := s.List(); len(got) != 0 {
+		t.Fatalf("half-imported db: %+v", got)
+	}
+	if _, err := os.Stat(legacy); err != nil {
+		t.Fatalf("file must stay in place: %v", err)
+	}
+	good := `[` + entry("a", "t1") + `,` + entry("b", "t2") + `]`
+	if err := os.WriteFile(legacy, []byte(good), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.ImportLegacy(legacy); err != nil || n != 2 {
+		t.Fatalf("retry = %d, %v", n, err)
+	}
+}
+
+func TestSessionWithoutPathsIsNotFound(t *testing.T) {
+	s, _ := newStore(t)
+	if _, err := s.db.Exec(`INSERT INTO sessions (id, label, token_hash, created_at) VALUES ('x', 'l', ?, 0)`, HashToken("tok")); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.Lookup("tok"); ok {
+		t.Fatal("pathless session found by Lookup")
+	}
+	if s.Active("x") {
+		t.Fatal("pathless session active")
+	}
+}
