@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -123,7 +124,16 @@ func (px *proxy) server(sess session.Session, ref upstreamRef, reqCtx context.Co
 	return s
 }
 
+// validToolName bounds upstream-provided tool names: "/" would make the audit
+// name mcp:<server>/<tool> ambiguous, and look-alike or zero-width characters
+// could mislead a human on the approval page.
+var validToolName = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
+
 func (px *proxy) addTool(s *mcp.Server, sess session.Session, ref upstreamRef, t *mcp.Tool, b bound) {
+	if !validToolName.MatchString(t.Name) {
+		slog.Warn("upstream tool skipped: invalid name", "upstream", ref.name, "name_bytes", len(t.Name))
+		return
+	}
 	schema, ok := t.InputSchema.(map[string]any)
 	if !ok || schema["type"] != "object" {
 		slog.Warn("upstream tool skipped: input schema is not an object", "upstream", ref.name, "tool", t.Name)
@@ -231,6 +241,8 @@ func (px *proxy) call(ctx context.Context, sess session.Session, ref upstreamRef
 			"server": ref.name, "tool": tool, "arguments": pretty.String(),
 		}},
 		AuditFacts: facts,
+		// The tier 1 notification goes to a phone: argument names, no values.
+		InfoSummary: approval.Summarize(approval.Desc{Tool: full, Facts: map[string]string{"args": facts["arg_names"]}}),
 		Run: func(ctx context.Context) (gate.Output, error) {
 			// The gate audits this error text as result.error: only the
 			// pool's value-free errors may be returned from here.
@@ -238,7 +250,11 @@ func (px *proxy) call(ctx context.Context, sess session.Session, ref upstreamRef
 			if err != nil {
 				return gate.Output{}, err
 			}
-			if b, merr := json.Marshal(res); merr != nil || len(b) > maxProxyResultBytes {
+			b, merr := json.Marshal(res)
+			if merr != nil {
+				return gate.Output{}, errors.New("result could not be encoded")
+			}
+			if len(b) > maxProxyResultBytes {
 				return gate.Output{}, errors.New("result is larger than 4 MiB")
 			}
 			result = res

@@ -56,6 +56,7 @@ rules:
 type notifier struct {
 	mu        sync.Mutex
 	approvals chan string
+	infos     chan string // summaries of tier 1 info notifications
 	count     int
 }
 
@@ -63,6 +64,12 @@ func (n *notifier) Notify(_ context.Context, x approval.Notification) error {
 	n.mu.Lock()
 	n.count++
 	n.mu.Unlock()
+	if x.Kind == "info" && n.infos != nil {
+		select {
+		case n.infos <- x.Summary:
+		default:
+		}
+	}
 	if x.Kind == "approval" {
 		select {
 		case n.approvals <- x.ID:
@@ -238,7 +245,7 @@ func setup(t *testing.T) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.notif = &notifier{approvals: make(chan string, 8)}
+	e.notif = &notifier{approvals: make(chan string, 8), infos: make(chan string, 8)}
 	e.mgr = approval.NewManager(30*time.Second, "https://g", e.notif)
 	e.auditP = filepath.Join(root, "audit", "audit.jsonl")
 	al, err := audit.Open(e.auditP)

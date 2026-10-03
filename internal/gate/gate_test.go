@@ -230,6 +230,31 @@ func TestTier1NotifiesAfterRun(t *testing.T) {
 	}
 }
 
+// InfoSummary replaces the Desc text of the tier 1 notification; without it
+// the notification is unchanged.
+func TestTier1InfoSummaryReplacesDescFacts(t *testing.T) {
+	for _, tc := range []struct {
+		name, info, want string
+		leaksFact        bool
+	}{
+		{"set", "mcp:x/y args=\"a\"", `mcp:x/y args="a" -> executed`, false},
+		{"unset", "", `t k="v" -> executed`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t, policy.Tier1, time.Second)
+			r := req(ok)
+			r.InfoSummary = tc.info
+			if _, err := e.g.Do(context.Background(), r); err != nil {
+				t.Fatal(err)
+			}
+			n := e.notif.waitFor(t, "info")
+			if n.Summary != tc.want || strings.Contains(n.Summary, `"v"`) != tc.leaksFact {
+				t.Fatalf("summary = %q, want %q", n.Summary, tc.want)
+			}
+		})
+	}
+}
+
 func TestTier2BlocksUntilApproved(t *testing.T) {
 	e := newEnv(t, policy.Tier2, 2*time.Second)
 	ran := make(chan struct{})

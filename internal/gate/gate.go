@@ -76,6 +76,11 @@ type Request struct {
 	// AuditFacts, if non-nil, replaces Desc.Facts in every audit record of
 	// this request. Approvals and notifications still use Desc.
 	AuditFacts map[string]string
+
+	// InfoSummary, if non-empty, replaces the Summarize(Desc) text of the tier 1
+	// info notification, which goes to the user's phone. Tier 2 approval
+	// notifications are unaffected: the human must see what they approve.
+	InfoSummary string
 }
 
 // Gate needs Policy, Approval and Audit; Notifier is optional (tier 1 info
@@ -508,8 +513,12 @@ func (g *Gate) run(ctx context.Context, r Request, id string, dec policy.Decisio
 	}
 	if dec.Tier == policy.Tier1 && g.Notifier != nil {
 		g.init()
+		summary := approval.Summarize(r.Desc)
+		if r.InfoSummary != "" {
+			summary = r.InfoSummary
+		}
 		g.startNotify(g.infoSem, approval.Notification{
-			Kind: "info", ID: id, Summary: approval.Summarize(r.Desc) + " -> " + res.Decision, Tier: int(policy.Tier1),
+			Kind: "info", ID: id, Summary: summary + " -> " + res.Decision, Tier: int(policy.Tier1),
 		})
 	}
 	return out, err

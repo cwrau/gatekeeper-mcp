@@ -9,6 +9,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -52,6 +54,19 @@ func (c *callLog) last() string {
 	return c.args[len(c.args)-1]
 }
 
+// recv waits at most 5 seconds for a value, so a regression fails fast
+// instead of hanging until the test binary times out.
+func recv[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+		panic("unreachable")
+	}
+}
+
 func objSchema() map[string]any {
 	return map[string]any{
 		"type":       "object",
@@ -90,6 +105,7 @@ type proxyEnv struct {
 	srv      *httptest.Server
 	log      *callLog
 	cfg      *policy.Config
+	srvUp    *mcp.Server
 	failDial *atomic.Bool // makes the fake upstream refuse connections
 }
 
@@ -138,7 +154,7 @@ func setupProxy(t *testing.T, mcpYAML string, tweak ...func(*gate.Gate)) *proxyE
 	}
 	ts := httptest.NewServer(Handler(&deps, e.store, WithUpstreams(pool)))
 	t.Cleanup(ts.Close)
-	return &proxyEnv{env: e, pool: pool, srv: ts, log: log, cfg: cfg, failDial: &failDial}
+	return &proxyEnv{env: e, pool: pool, srv: ts, log: log, cfg: cfg, failDial: &failDial, srvUp: srv}
 }
 
 func (p *proxyEnv) connectPath(t *testing.T, path, token string) *mcp.ClientSession {
@@ -224,12 +240,7 @@ func TestProxyUnmatchedToolIsTier2AndRunsOnlyAfterApproval(t *testing.T) {
 		res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "echo", Arguments: map[string]any{"text": "do it"}})
 		done <- result{res, err}
 	}()
-	var id string
-	select {
-	case id = <-p.notif.approvals:
-	case <-time.After(5 * time.Second):
-		t.Fatal("no approval was requested")
-	}
+	id := recv(t, p.notif.approvals, "an approval request")
 	if p.log.count() != 0 {
 		t.Fatal("the upstream ran before approval")
 	}
@@ -244,15 +255,25 @@ func TestProxyUnmatchedToolIsTier2AndRunsOnlyAfterApproval(t *testing.T) {
 	if err := p.mgr.DecideID(id, true, "test"); err != nil {
 		t.Fatal(err)
 	}
-	r := <-done
+	r := recv(t, done, "the call result")
 	if r.err != nil || r.res.IsError || textOf(r.res) != "echo:do it" {
 		t.Fatalf("result = %+v, %v", r.res, r.err)
 	}
 	// What ran is exactly what was approved.
+	var shownC, ranC bytes.Buffer
+	if err := json.Compact(&shownC, []byte(facts["arguments"])); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Compact(&ranC, []byte(p.log.last())); err != nil {
+		t.Fatal(err)
+	}
+	if shownC.String() != ranC.String() {
+		t.Fatalf("approved %s but ran %s", shownC.String(), ranC.String())
+	}
 	var shown, ran map[string]any
 	_ = json.Unmarshal([]byte(facts["arguments"]), &shown)
 	_ = json.Unmarshal([]byte(p.log.last()), &ran)
-	if len(shown) != 1 || shown["text"] != ran["text"] {
+	if len(shown) != 1 || !reflect.DeepEqual(shown, ran) {
 		t.Fatalf("approved %v but ran %v", shown, ran)
 	}
 }
@@ -265,11 +286,11 @@ func TestProxyDeniedApprovalNeverReachesTheUpstream(t *testing.T) {
 		res, _ := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "echo", Arguments: map[string]any{"text": "no"}})
 		done <- res
 	}()
-	id := <-p.notif.approvals
+	id := recv(t, p.notif.approvals, "an approval request")
 	if err := p.mgr.DecideID(id, false, "test"); err != nil {
 		t.Fatal(err)
 	}
-	res := <-done
+	res := recv(t, done, "the call result")
 	if res == nil || !res.IsError {
 		t.Fatalf("result = %+v", res)
 	}
@@ -397,12 +418,21 @@ func TestProxyCoreEndpointIsUnchanged(t *testing.T) {
 	}
 }
 
-func TestProxyUpstreamDownGivesEmptyListAndAToolError(t *testing.T) {
+func TestProxyUpstreamDownGivesEmptyListAndACallError(t *testing.T) {
 	p := setupProxy(t, tier0Echo)
 	p.failDial.Store(true)
 	cs := p.connectPath(t, "/mcp/fake", p.tokA)
 	if names := toolNames(t, cs); len(names) != 0 {
 		t.Fatalf("tools of an unreachable upstream = %v", names)
+	}
+	// With nothing listed the call fails as an unknown tool; it must not carry
+	// the definition.
+	_, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "echo", Arguments: map[string]any{"text": "x"}})
+	if err == nil {
+		t.Fatal("a call to an unreachable upstream succeeded")
+	}
+	if strings.Contains(err.Error(), "UPSTREAM-SECRET") || strings.Contains(err.Error(), "unused") {
+		t.Fatalf("error leaked definition content: %v", err)
 	}
 }
 
@@ -482,7 +512,7 @@ func TestProxyAuditHasNoArgumentValuesOnAnyPath(t *testing.T) {
 				res, _ := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "echo", Arguments: map[string]any{"text": proxySentinel}})
 				done <- res
 			}()
-			id := <-p.notif.approvals
+			id := recv(t, p.notif.approvals, "an approval request")
 			views := p.mgr.PendingViews()
 			if len(views) != 1 || !strings.Contains(views[0].Desc.Facts["arguments"], proxySentinel) {
 				t.Fatalf("the approval page must show the full arguments: %+v", views)
@@ -490,7 +520,7 @@ func TestProxyAuditHasNoArgumentValuesOnAnyPath(t *testing.T) {
 			if err := p.mgr.DecideID(id, true, "test"); err != nil {
 				t.Fatal(err)
 			}
-			if res := <-done; res == nil || res.IsError {
+			if res := recv(t, done, "the call result"); res == nil || res.IsError {
 				t.Fatalf("result = %+v", res)
 			}
 		}},
@@ -500,11 +530,11 @@ func TestProxyAuditHasNoArgumentValuesOnAnyPath(t *testing.T) {
 				res, _ := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "echo", Arguments: map[string]any{"text": proxySentinel}})
 				done <- res
 			}()
-			id := <-p.notif.approvals
+			id := recv(t, p.notif.approvals, "an approval request")
 			if err := p.mgr.DecideID(id, false, "test"); err != nil {
 				t.Fatal(err)
 			}
-			if res := <-done; res == nil || !res.IsError {
+			if res := recv(t, done, "the call result"); res == nil || !res.IsError {
 				t.Fatalf("result = %+v", res)
 			}
 		}},
@@ -574,5 +604,53 @@ func TestProxyRefusesAmbiguousArguments(t *testing.T) {
 				t.Fatal("refused arguments reached the upstream")
 			}
 		})
+	}
+}
+
+func TestProxyTier1NotificationCarriesNoArgumentValues(t *testing.T) {
+	p := setupProxy(t, "mcp:\n  fake:\n    rules:\n      - tool: echo\n        tier: 1\n")
+	cs := p.connectPath(t, "/mcp/fake", p.tokA)
+	if res := p.callEcho(t, cs, proxySentinel); res.IsError {
+		t.Fatalf("call failed: %q", textOf(res))
+	}
+	sum := recv(t, p.notif.infos, "the tier 1 notification")
+	if strings.Contains(sum, proxySentinel) {
+		t.Fatalf("an argument value reached the notification: %q", sum)
+	}
+	if !strings.Contains(sum, "mcp:fake/echo") || !strings.Contains(sum, "text") {
+		t.Fatalf("summary lacks tool or argument name: %q", sum)
+	}
+}
+
+func TestProxyRefusesInvalidUpstreamToolNames(t *testing.T) {
+	p := setupProxy(t, "mcp:\n  fake:\n    default: 0\n")
+	bad := []string{"a/b", "evil\u200bname", strings.Repeat("a", 129)}
+	for _, n := range bad {
+		p.srvUp.AddTool(&mcp.Tool{Name: n, InputSchema: objSchema()},
+			func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				p.log.add(req.Params.Arguments)
+				return &mcp.CallToolResult{}, nil
+			})
+	}
+	cs := p.connectPath(t, "/mcp/fake", p.tokA)
+	names := toolNames(t, cs)
+	for _, n := range names {
+		if slices.Contains(bad, n) {
+			t.Fatalf("invalid tool name listed: %q", n)
+		}
+	}
+	if !slices.Contains(names, "echo") {
+		t.Fatalf("a valid name is missing: %v", names)
+	}
+	for _, n := range bad {
+		if res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: n, Arguments: map[string]any{}}); err == nil && !res.IsError {
+			t.Fatalf("invalid tool %q was callable", n)
+		}
+	}
+	if p.log.count() != 0 {
+		t.Fatal("an invalid tool reached the upstream")
+	}
+	if res := p.callEcho(t, cs, "ok"); res.IsError {
+		t.Fatalf("valid tool broke: %q", textOf(res))
 	}
 }
