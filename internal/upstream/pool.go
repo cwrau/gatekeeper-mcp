@@ -8,9 +8,12 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -31,6 +34,9 @@ const (
 	connectTimeout = 30 * time.Second
 	baseBackoff    = 500 * time.Millisecond
 	maxBackoff     = 30 * time.Second
+	// terminateGrace bounds how long the SDK waits for a stdio child after
+	// closing its stdin; the process group is killed before that anyway.
+	terminateGrace = 500 * time.Millisecond
 )
 
 type Options struct {
@@ -58,7 +64,8 @@ type Pool struct {
 	procs   int
 	closed  bool
 
-	testHookBeforeCall func()
+	testHookBeforeCall  func()
+	testHookSweepRemove func()
 }
 
 func NewPool(o Options) *Pool {
@@ -112,9 +119,7 @@ func (p *Pool) get(session, name string, d Def) (*entry, error) {
 		p.entries[k] = e
 	}
 	p.mu.Unlock()
-	for _, s := range stale {
-		s.retire()
-	}
+	retireAll(stale)
 	return e, nil
 }
 
@@ -134,12 +139,23 @@ func (p *Pool) releaseProc() {
 	p.mu.Unlock()
 }
 
+// headerRT adds the stored headers, but only to requests for the definition's
+// own origin. The SDK takes the SSE message endpoint from the server's
+// "endpoint" event without a same-origin check, so a hostile server could
+// otherwise make gatekeeper send the headers (e.g. Authorization) elsewhere.
 type headerRT struct {
 	base    http.RoundTripper
+	scheme  string
+	host    string
 	headers map[string]string
 }
 
+var errForeignOrigin = errors.New("request to another origin refused")
+
 func (h headerRT) RoundTrip(r *http.Request) (*http.Response, error) {
+	if !strings.EqualFold(r.URL.Scheme, h.scheme) || !strings.EqualFold(r.URL.Host, h.host) {
+		return nil, errForeignOrigin
+	}
 	r = r.Clone(r.Context())
 	for k, v := range h.headers {
 		r.Header.Set(k, v)
@@ -147,9 +163,13 @@ func (h headerRT) RoundTrip(r *http.Request) (*http.Response, error) {
 	return h.base.RoundTrip(r)
 }
 
-func httpClient(headers map[string]string) *http.Client {
+func httpClient(d Def) *http.Client {
+	var scheme, host string
+	if u, err := url.Parse(d.URL); err == nil {
+		scheme, host = u.Scheme, u.Host
+	}
 	return &http.Client{
-		Transport: headerRT{base: http.DefaultTransport, headers: headers},
+		Transport: headerRT{base: http.DefaultTransport, scheme: scheme, host: host, headers: d.Headers},
 		// A redirect would carry the stored headers to another host.
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
@@ -184,15 +204,37 @@ func (p *Pool) dial(d Def) (mcp.Transport, *exec.Cmd, error) {
 	}
 	switch d.Kind() {
 	case KindHTTP:
-		return &mcp.StreamableClientTransport{Endpoint: d.URL, HTTPClient: httpClient(d.Headers)}, nil, nil
+		return &mcp.StreamableClientTransport{Endpoint: d.URL, HTTPClient: httpClient(d)}, nil, nil
 	case KindSSE:
-		return &mcp.SSEClientTransport{Endpoint: d.URL, HTTPClient: httpClient(d.Headers)}, nil, nil
+		return &mcp.SSEClientTransport{Endpoint: d.URL, HTTPClient: httpClient(d)}, nil, nil
 	}
-	cmd := exec.Command(d.Command, d.Args...)
-	cmd.Dir = p.o.StateDir
-	cmd.Env = p.baseEnv(d)
+	path, err := p.lookPath(d.Command)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Built by hand: exec.Command would resolve a bare name against gatekeeper's
+	// own PATH instead of the one the upstream gets.
+	cmd := &exec.Cmd{Path: path, Args: append([]string{d.Command}, d.Args...), Dir: p.o.StateDir, Env: p.baseEnv(d)}
 	setProcAttr(cmd)
-	return &mcp.CommandTransport{Command: cmd}, cmd, nil
+	return &mcp.CommandTransport{Command: cmd, TerminateDuration: terminateGrace}, cmd, nil
+}
+
+// lookPath resolves a bare command name against Options.Path (or gatekeeper's
+// PATH when that is empty); a name with a slash is used as given.
+func (p *Pool) lookPath(command string) (string, error) {
+	if strings.Contains(command, "/") {
+		return command, nil
+	}
+	for _, dir := range filepath.SplitList(cmp.Or(p.o.Path, os.Getenv("PATH"))) {
+		if dir == "" {
+			continue
+		}
+		cand := filepath.Join(dir, command)
+		if st, err := os.Stat(cand); err == nil && st.Mode().IsRegular() && st.Mode().Perm()&0o111 != 0 {
+			return cand, nil
+		}
+	}
+	return "", errors.New("command not found")
 }
 
 // ensure returns a connected session, dialing if needed. Callers hold no locks.
@@ -225,9 +267,16 @@ func (e *entry) ensure(ctx context.Context) (cs *mcp.ClientSession, done func(),
 		client := mcp.NewClient(&mcp.Implementation{Name: "gatekeeper-mcp", Version: "0"}, &mcp.ClientOptions{
 			ToolListChangedHandler: func(context.Context, *mcp.ToolListChangedRequest) { e.stale.Store(true) },
 		})
-		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), connectTimeout)
+		// The context given to Connect also owns long-lived streams (SSE GET),
+		// so it must not be canceled once Connect succeeded: the limit is a timer
+		// that cancels only while Connect is still running.
+		cctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		timer := time.AfterFunc(connectTimeout, cancel)
 		sess, cerr := client.Connect(cctx, tr, nil)
-		cancel()
+		timer.Stop()
+		if cerr != nil {
+			cancel()
+		}
 		if cerr != nil {
 			if cmd != nil && cmd.Process != nil {
 				killGroup(cmd.Process.Pid)
@@ -284,12 +333,21 @@ func (e *entry) closeLocked() {
 	if e.cs == nil {
 		return
 	}
-	_ = e.cs.Close()
+	// Kill first: the leader is not reaped yet, so its pid cannot have been
+	// reused, and Close then returns at once instead of waiting for a child
+	// that ignores stdin EOF.
 	killGroup(e.pid)
+	_ = e.cs.Close()
 	if e.live {
 		e.p.releaseProc()
 	}
 	e.cs, e.pid, e.live, e.toolsOK, e.tools = nil, 0, false, false, nil
+}
+
+// canceled reports a call the caller gave up on. It says nothing about the
+// upstream's health, so the connection stays (other calls may be using it).
+func canceled(ctx context.Context) error {
+	return fmt.Errorf("upstream call aborted: %w", ctx.Err())
 }
 
 // Tools returns the upstream's tool list, cached until tools/list_changed.
@@ -314,6 +372,9 @@ func (p *Pool) Tools(ctx context.Context, sessionID, name string, d Def) ([]*mcp
 	var list []*mcp.Tool
 	for t, lerr := range cs.Tools(ctx, nil) {
 		if lerr != nil {
+			if ctx.Err() != nil {
+				return nil, canceled(ctx)
+			}
 			e.fail(cs)
 			return nil, ErrUnavailable
 		}
@@ -329,7 +390,7 @@ func (p *Pool) Tools(ctx context.Context, sessionID, name string, d Def) ([]*mcp
 
 // Call forwards one tool call. A JSON-RPC error answered by the upstream is
 // returned as an error without dropping the connection; any other error is a
-// transport failure and drops it.
+// transport failure and drops it, unless the caller's context ended.
 func (p *Pool) Call(ctx context.Context, sessionID, name string, d Def, tool string, args json.RawMessage) (*mcp.CallToolResult, error) {
 	e, err := p.get(sessionID, name, d)
 	if err != nil {
@@ -353,10 +414,27 @@ func (p *Pool) Call(ctx context.Context, sessionID, name string, d Def, tool str
 		if errors.As(err, &rpcErr) {
 			return nil, fmt.Errorf("upstream rejected the call: code %d", rpcErr.Code)
 		}
+		if ctx.Err() != nil {
+			return nil, canceled(ctx)
+		}
 		e.fail(cs)
 		return nil, ErrUnavailable
 	}
 	return res, nil
+}
+
+// retireAll retires the entries concurrently: each close can take a moment
+// (process teardown) and must not queue behind the others. Callers hold no lock.
+func retireAll(es []*entry) {
+	var wg sync.WaitGroup
+	for _, e := range es {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			e.retire()
+		}()
+	}
+	wg.Wait()
 }
 
 // CloseSession closes and forgets every connection of a session.
@@ -370,9 +448,7 @@ func (p *Pool) CloseSession(sessionID string) {
 		}
 	}
 	p.mu.Unlock()
-	for _, e := range drop {
-		e.retire()
-	}
+	retireAll(drop)
 }
 
 // Sweep forgets entries of sessions that are no longer active and stops idle
@@ -386,23 +462,38 @@ func (p *Pool) Sweep(active func(sessionID string) bool) {
 	}
 	p.mu.Unlock()
 	now := p.o.Now()
+	var gone []*entry
+	var wg sync.WaitGroup
 	for _, e := range all {
 		if !active(e.k.session) {
+			if p.testHookSweepRemove != nil {
+				p.testHookSweepRemove()
+			}
+			// Only remove the entry we looked at: between the snapshot and now the
+			// key may have been closed and recreated, and the new entry is live.
 			p.mu.Lock()
-			delete(p.entries, e.k)
+			if p.entries[e.k] == e {
+				delete(p.entries, e.k)
+				gone = append(gone, e)
+			}
 			p.mu.Unlock()
-			e.retire()
 			continue
 		}
 		if p.o.IdleTimeout <= 0 {
 			continue
 		}
-		e.mu.Lock()
-		if e.cs != nil && e.live && e.inflight == 0 && now.Sub(e.last) >= p.o.IdleTimeout {
-			e.closeLocked()
-		}
-		e.mu.Unlock()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			if e.cs != nil && e.live && e.inflight == 0 && now.Sub(e.last) >= p.o.IdleTimeout {
+				e.closeLocked()
+			}
+		}()
 	}
+	retireAll(gone)
+	wg.Wait()
 }
 
 // Close closes every connection; later calls fail with ErrUnavailable.
@@ -412,9 +503,11 @@ func (p *Pool) Close() {
 	all := p.entries
 	p.entries = map[key]*entry{}
 	p.mu.Unlock()
+	drop := make([]*entry, 0, len(all))
 	for _, e := range all {
-		e.retire()
+		drop = append(drop, e)
 	}
+	retireAll(drop)
 }
 
 func (p *Pool) entryCount() int {
@@ -423,30 +516,41 @@ func (p *Pool) entryCount() int {
 	return len(p.entries)
 }
 
-func (p *Pool) connected(sessionID, name string) bool {
+// find snapshots the entry for (session, name) so callers can lock e.mu without
+// holding p.mu (ensure and closeLocked take e.mu before p.mu).
+func (p *Pool) find(sessionID, name string) *entry {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for k, e := range p.entries {
 		if k.session == sessionID && k.name == name {
-			e.mu.Lock()
-			c := e.cs != nil
-			e.mu.Unlock()
-			return c
+			return e
 		}
 	}
-	return false
+	return nil
+}
+
+func (p *Pool) connected(sessionID, name string) bool {
+	e := p.find(sessionID, name)
+	if e == nil {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.cs != nil
 }
 
 func (p *Pool) pid(sessionID, name string) int {
+	e := p.find(sessionID, name)
+	if e == nil {
+		return 0
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.pid
+}
+
+func (p *Pool) procCount() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for k, e := range p.entries {
-		if k.session == sessionID && k.name == name {
-			e.mu.Lock()
-			pid := e.pid
-			e.mu.Unlock()
-			return pid
-		}
-	}
-	return 0
+	return p.procs
 }

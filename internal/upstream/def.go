@@ -2,6 +2,10 @@
 // a session and the pool of live connections gatekeeper keeps to them on the
 // host. Definitions contain secrets (env values, headers, URLs): nothing in
 // this package puts them in an error string or a log line.
+//
+// http.DefaultTransport honors HTTP_PROXY/HTTPS_PROXY from gatekeeper's own
+// environment, so for plain http upstreams such a proxy would see the stored
+// headers; this is accepted.
 package upstream
 
 import (
@@ -74,6 +78,17 @@ func ParseDef(raw []byte) (Def, error) {
 }
 
 func hasNUL(s string) bool { return strings.IndexByte(s, 0) >= 0 }
+
+// hasControl reports control characters other than HTAB (CR, LF and NUL allow
+// header injection; the rest are never valid in a field value).
+func hasControl(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; (c < 0x20 && c != '\t') || c == 0x7f {
+			return true
+		}
+	}
+	return false
+}
 
 func validEnvKey(k string) bool {
 	if k == "" || len(k) > 256 {
@@ -158,7 +173,7 @@ func (d Def) validate() error {
 			if !validHeaderName(k) {
 				return errors.New("a header name is invalid")
 			}
-			if len(v) > maxValueBytes || strings.ContainsAny(v, "\r\n\x00") {
+			if len(v) > maxValueBytes || hasControl(v) {
 				return errors.New("a header value is too long or invalid")
 			}
 		}

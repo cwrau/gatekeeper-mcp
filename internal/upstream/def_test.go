@@ -94,3 +94,15 @@ func TestCanonicalAndHashAreStable(t *testing.T) {
 		t.Fatalf("hash = %q", a.Hash())
 	}
 }
+
+func TestParseDefRejectsControlCharsInHeaderValues(t *testing.T) {
+	for name, v := range map[string]string{"SOH": `\u0001`, "DEL": `\u007f`, "CR": `\r`, "LF": `\n`, "NUL": `\u0000`, "ESC": `\u001b`} {
+		raw := `{"type":"http","url":"https://x","headers":{"A":"b` + v + `c"}}`
+		if _, err := ParseDef([]byte(raw)); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+	if _, err := ParseDef([]byte(`{"type":"http","url":"https://x","headers":{"A":"b\tc"}}`)); err != nil {
+		t.Errorf("HTAB rejected: %v", err)
+	}
+}
