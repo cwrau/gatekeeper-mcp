@@ -437,6 +437,19 @@ func retireAll(es []*entry) {
 	wg.Wait()
 }
 
+// SessionCount returns how many connection entries the pool holds for a session.
+func (p *Pool) SessionCount(sessionID string) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := 0
+	for k := range p.entries {
+		if k.session == sessionID {
+			n++
+		}
+	}
+	return n
+}
+
 // CloseSession closes and forgets every connection of a session.
 func (p *Pool) CloseSession(sessionID string) {
 	p.mu.Lock()

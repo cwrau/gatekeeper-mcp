@@ -34,6 +34,7 @@ import (
 	"github.com/cwrau/gatekeeper-mcp/internal/policy"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
 	"github.com/cwrau/gatekeeper-mcp/internal/tools"
+	"github.com/cwrau/gatekeeper-mcp/internal/upstream"
 )
 
 const (
@@ -50,6 +51,9 @@ const (
 	alertTimeout  = 30 * time.Second
 	maxAlerts     = 8
 	pageWindow    = time.Minute
+	// upstreamSweepInterval is how often expired sessions are purged and idle
+	// stdio upstreams stopped.
+	upstreamSweepInterval = time.Minute
 )
 
 // Addrs are the addresses actually bound, so callers can use port 0.
@@ -91,6 +95,7 @@ type app struct {
 	o        Options
 	cfg      atomic.Pointer[policy.Config]
 	sessions *session.Store
+	pool     *upstream.Pool
 	mgr      *approval.Manager
 	notifier approval.Notifier
 
@@ -145,6 +150,12 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	} else if n > 0 {
 		slog.Info("imported legacy sessions", "count", n, "renamed_to", cfg.SessionsPath+".imported")
 	}
+	a.pool = upstream.NewPool(upstream.Options{
+		IdleTimeout:  *cfg.Upstreams.IdleTimeout,
+		MaxProcesses: int(cfg.Upstreams.MaxProcesses),
+		Path:         cfg.Upstreams.Path,
+		StateDir:     filepath.Join(filepath.Dir(cfg.StateDB), "upstream"),
+	})
 	al, err := audit.Open(cfg.AuditPath)
 	if err != nil {
 		return err
@@ -158,11 +169,15 @@ func RunWith(ctx context.Context, o Options) (err error) {
 		Policy: a.policy, Approval: a.mgr, Notifier: a.notifier, Audit: al, Active: a.sessions.Active,
 		ToolCallsPerMinute: int(cfg.Limits.ToolCallsPerMinute), Tier2PerMinute: int(cfg.Limits.Tier2RequestsPerMinute),
 	}
-	// Runs on every return; the audit log is closed after everything that can write to it.
+	// Runs on every return. The pool closes after the background closers it
+	// was handed to (stopBackground waits for them) and before the audit log
+	// and the session db, which nothing it triggers may find closed. The
+	// deferred session store Close above runs after this func.
 	defer func() {
 		g.Close()
 		err = errors.Join(err, a.mgr.Close())
 		a.stopBackground()
+		a.pool.Close()
 		if cerr := al.Close(); cerr != nil {
 			err = errors.Join(err, fmt.Errorf("close audit log: %w", cerr))
 		}
@@ -220,10 +235,10 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	defer cancelRequests()
 	base := func(net.Listener) context.Context { return reqCtx }
 	track := &inflight{}
-	mcpSrv := mcpServer(track.wrap(mcpserver.Handler(deps, a.sessions)), base)
+	mcpSrv := mcpServer(track.wrap(mcpserver.Handler(deps, a.sessions, mcpserver.WithUpstreams(a.pool))), base)
 	apprSrv := approvalServer(track.wrap(a.mgr.PageHandler(approval.NewRateLimiter(int(cfg.Approval.RateLimit), pageWindow), cfg.Approval.ClientIPHeader)), base)
 	adminSrv := adminServer(&admin.API{
-		Sessions: a.sessions, Approvals: a.mgr,
+		Sessions: a.sessions, Approvals: a.mgr, OnRevoke: a.onRevoke,
 		ForbiddenRoots: forbiddenRoots(listen.AdminSocket, cfg.SessionsPath, cfg.StateDB, cfg.AuditPath, cfgPath),
 	}, base)
 
@@ -237,9 +252,10 @@ func RunWith(ctx context.Context, o Options) (err error) {
 
 	loopCtx, stopLoops := context.WithCancel(context.Background())
 	var loops sync.WaitGroup
-	loops.Add(2)
+	loops.Add(3)
 	go func() { defer loops.Done(); a.sweepLoop(loopCtx) }()
 	go func() { defer loops.Done(); a.reloadLoop(loopCtx, hup) }()
+	go func() { defer loops.Done(); a.upstreamLoop(loopCtx) }()
 	if o.Ready != nil {
 		o.Ready(addrs)
 	}
@@ -511,6 +527,56 @@ func (a *app) sweepLoop(ctx context.Context) {
 	}
 }
 
+// upstreamLoop purges expired sessions and stops idle or orphaned upstreams.
+func (a *app) upstreamLoop(ctx context.Context) {
+	t := time.NewTicker(upstreamSweepInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			a.sweepUpstreams()
+		}
+	}
+}
+
+// sweepUpstreams purges expired sessions and stops idle or orphaned upstreams.
+func (a *app) sweepUpstreams() {
+	ids, err := a.sessions.PurgeExpired()
+	if err != nil {
+		slog.Warn("purging expired sessions failed", "error", err)
+	}
+	for _, id := range ids {
+		a.pool.CloseSession(id)
+	}
+	a.pool.Sweep(a.sessions.Active)
+}
+
+// onRevoke closes a revoked session's upstream connections and kills its stdio
+// process groups. Closing can wait for process kills, so it runs in the
+// background: the admin response must not wait for it (net/http flushes only
+// when the handler returns). Shutdown waits for it.
+func (a *app) onRevoke(id string) {
+	a.goBackground(func() { a.pool.CloseSession(id) })
+}
+
+// goBackground runs f tracked by stopBackground; after shutdown began it is
+// dropped, which is safe because the pool is closed right after.
+func (a *app) goBackground(f func()) {
+	a.bgMu.Lock()
+	if a.bgClosed {
+		a.bgMu.Unlock()
+		return
+	}
+	a.bg.Add(1)
+	a.bgMu.Unlock()
+	go func() {
+		defer a.bg.Done()
+		f()
+	}()
+}
+
 // onTamper revokes the session whose repository changed while in use, cancels
 // its pending approvals and alerts the human.
 func (a *app) onTamper(sess session.Session, reason string) {
@@ -528,6 +594,10 @@ func (a *app) onTamper(sess session.Session, reason string) {
 		slog.Warn("tampering detected, session revoked", "session_id", sess.ID, "session_label", sess.Label,
 			"canceled_approvals", canceled, "reason", reason)
 		summary = fmt.Sprintf("session %s revoked: %s", sess.Label, reason)
+	}
+	if err == nil {
+		// Also when it was already revoked: entries may still be there.
+		a.onRevoke(sess.ID)
 	}
 	// No approval id: this alert belongs to no approval.
 	a.alert(approval.Notification{Kind: "alert", Summary: summary})

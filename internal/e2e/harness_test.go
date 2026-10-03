@@ -40,6 +40,9 @@ import (
 
 // TestMain lets git push to and fetch from the local bare repos.
 func TestMain(m *testing.M) {
+	if os.Getenv("E2E_UPSTREAM_HELPER") == "1" {
+		runStdioHelper() // serves one stdio MCP server and exits; never returns
+	}
 	restore := gitexec.AllowLocalTransportsForTesting()
 	code := m.Run()
 	restore()

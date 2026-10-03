@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -17,10 +18,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
 	"github.com/cwrau/gatekeeper-mcp/internal/admin"
 	"github.com/cwrau/gatekeeper-mcp/internal/approval"
 	"github.com/cwrau/gatekeeper-mcp/internal/policy"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
+	"github.com/cwrau/gatekeeper-mcp/internal/upstream"
 )
 
 func privateDir(t *testing.T) string {
@@ -339,8 +343,90 @@ func newTamperApp(t *testing.T) (*app, *recNotifier, session.Session, string) {
 	a := &app{sessions: store, notifier: n, alertSem: make(chan struct{}, maxAlerts)}
 	a.mgr = approval.NewManager(time.Minute, "https://g", nil)
 	a.bgCtx, a.bgCancel = context.WithCancel(context.Background())
+	a.pool = upstream.NewPool(upstream.Options{StateDir: t.TempDir(), Dial: fakeUpstreamDial})
+	t.Cleanup(a.pool.Close)
 	t.Cleanup(a.stopBackground)
 	return a, n, sess, token
+}
+
+// fakeUpstreamDial serves a one-tool MCP server over an in-memory transport.
+func fakeUpstreamDial(upstream.Def, []string, string) (mcp.Transport, *exec.Cmd, error) {
+	s := mcp.NewServer(&mcp.Implementation{Name: "fake", Version: "0"}, nil)
+	s.AddTool(&mcp.Tool{Name: "echo", InputSchema: map[string]any{"type": "object"}},
+		func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil
+		})
+	ct, st := mcp.NewInMemoryTransports()
+	go func() { _, _ = s.Connect(context.Background(), st, nil) }()
+	return ct, nil, nil
+}
+
+// waitSessionEntries polls (bounded) until the pool holds want entries for id.
+func waitSessionEntries(t *testing.T, a *app, id string, want int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for a.pool.SessionCount(id) != want {
+		if time.Now().After(deadline) {
+			t.Fatalf("pool holds %d entries for the session, want %d", a.pool.SessionCount(id), want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestOnTamperClosesTheSessionsUpstreams(t *testing.T) {
+	a, _, sess, _ := newTamperApp(t)
+	if _, err := a.pool.Tools(context.Background(), sess.ID, "up", upstream.Def{Command: "unused"}); err != nil {
+		t.Fatal(err)
+	}
+	if a.pool.SessionCount(sess.ID) != 1 {
+		t.Fatal("the pool has no entry for the session before the tamper")
+	}
+	a.onTamper(sess, "r")
+	waitSessionEntries(t, a, sess.ID, 0)
+}
+
+func TestSweepUpstreamsPurgesExpiredSessionsAndClosesTheirUpstreams(t *testing.T) {
+	a, _, live, _ := newTamperApp(t)
+	short, _, err := a.sessions.Register("short", "", live.PathMap, time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{live.ID, short.ID} {
+		if _, err := a.pool.Tools(context.Background(), id, "up", upstream.Def{Command: "unused"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(20 * time.Millisecond)
+	a.sweepUpstreams()
+	if a.sessions.Active(short.ID) || a.pool.SessionCount(short.ID) != 0 {
+		t.Fatal("the expired session or its upstream is still there")
+	}
+	if !a.sessions.Active(live.ID) || a.pool.SessionCount(live.ID) != 1 {
+		t.Fatal("the live session lost its upstream")
+	}
+}
+
+func TestRevokeThroughAdminClosesTheSessionsUpstreams(t *testing.T) {
+	a, _, sess, _ := newTamperApp(t)
+	if _, err := a.pool.Tools(context.Background(), sess.ID, "up", upstream.Def{Command: "unused"}); err != nil {
+		t.Fatal(err)
+	}
+	api := &admin.API{Sessions: a.sessions, Approvals: a.mgr, OnRevoke: a.onRevoke}
+	srv := httptest.NewServer(api.Handler())
+	t.Cleanup(srv.Close)
+	req, err := http.NewRequest(http.MethodDelete, srv.URL+"/sessions/"+sess.ID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		t.Fatalf("revoke status = %d", resp.StatusCode)
+	}
+	waitSessionEntries(t, a, sess.ID, 0)
 }
 
 func TestOnTamperRevokesCancelsAndAlerts(t *testing.T) {
