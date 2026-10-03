@@ -10,9 +10,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -46,6 +48,11 @@ type StoredUpstream struct {
 type Store struct {
 	db  *sql.DB
 	now func() time.Time
+	// rename moves the imported legacy file aside; tests replace it.
+	rename func(oldpath, newpath string) error
+	// lastLoadWarn is the unix nano time of the last "session lookup failed"
+	// warning, so a broken db logs at most once per loadWarnEvery.
+	lastLoadWarn atomic.Int64
 }
 
 const schema = `
@@ -115,7 +122,7 @@ func Open(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("init %s: %w", path, err)
 	}
-	return &Store{db: db, now: time.Now}, nil
+	return &Store{db: db, now: time.Now, rename: os.Rename}, nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -187,6 +194,24 @@ func (s *Store) insertTx(tx *sql.Tx, sess Session, expires any) error {
 	return nil
 }
 
+const loadWarnEvery = time.Minute
+
+// warnLoad logs that a session lookup failed for a reason other than the
+// session being absent, at most once per loadWarnEvery. Without it a broken db
+// refuses every request as "unknown session" with nothing in the log. The log
+// carries only the error type: db errors can echo statement text and values.
+func (s *Store) warnLoad(err error) {
+	now := s.now().UnixNano()
+	last := s.lastLoadWarn.Load()
+	if last != 0 && now-last < int64(loadWarnEvery) {
+		return
+	}
+	if !s.lastLoadWarn.CompareAndSwap(last, now) {
+		return
+	}
+	slog.Warn("session lookup failed", "error_type", fmt.Sprintf("%T", err))
+}
+
 func (s *Store) load(where string, arg any) (Session, bool) {
 	var sess Session
 	var expires sql.NullInt64
@@ -194,6 +219,9 @@ func (s *Store) load(where string, arg any) (Session, bool) {
 		`SELECT id, label, token_hash, profile, expires_at FROM sessions WHERE `+where+` = ?`, arg,
 	).Scan(&sess.ID, &sess.Label, &sess.TokenHash, &sess.Profile, &expires)
 	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			s.warnLoad(err)
+		}
 		return Session{}, false
 	}
 	if expires.Valid {
@@ -202,17 +230,20 @@ func (s *Store) load(where string, arg any) (Session, bool) {
 	}
 	rows, err := s.db.Query(`SELECT container, host FROM session_paths WHERE session_id = ? ORDER BY ord`, sess.ID)
 	if err != nil {
+		s.warnLoad(err)
 		return Session{}, false
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var p PathPair
 		if err := rows.Scan(&p.Container, &p.Host); err != nil {
+			s.warnLoad(err)
 			return Session{}, false
 		}
 		sess.PathMap = append(sess.PathMap, p)
 	}
-	if rows.Err() != nil {
+	if err := rows.Err(); err != nil {
+		s.warnLoad(err)
 		return Session{}, false
 	}
 	// The two queries are not atomic: a concurrent Revoke can delete the paths
@@ -359,23 +390,41 @@ func (s *Store) Upstreams(sessionID string) ([]StoredUpstream, error) {
 	return out, rows.Err()
 }
 
-// ImportLegacy imports a sessions.json written by the pre-SQLite store into an
-// empty db, once, and renames the file to <path>.imported. It never deletes
-// the file. An absent file, or a db that already has sessions, is a no-op.
-// All sessions are imported in one transaction, so a bad entry leaves the db
-// empty and the import retryable. If the rename fails after the commit, a retry
-// is a no-op because the db is no longer empty; the stale file is then ignored.
+// legacyImportedKey is the meta row that marks the legacy sessions.json import
+// as done. It is written in the same transaction as the import (or when the db
+// already has sessions, or there is no file), so the file can never be
+// imported again: counting sessions instead would re-import a leftover file
+// after every session was revoked, resurrecting revoked tokens.
+const legacyImportedKey = "legacy_imported"
+
+// ImportLegacy imports a sessions.json written by the pre-SQLite store into
+// the db, once, and renames the file to <path>.imported. It never deletes the
+// file. The import runs only while the legacy_imported meta row is unset; the
+// row is set in the same transaction as the import, so a bad entry (empty id,
+// token hash or path map, a duplicate id) rejects the whole file and leaves the
+// db unchanged and the import retryable. A db that already has sessions, or an
+// absent file, only sets the row. Once it is set, a leftover file is never
+// imported again; the rename is retried but a failure only logs a warning,
+// because the file is inert by then and must not abort startup.
 func (s *Store) ImportLegacy(jsonPath string) (int, error) {
+	var done int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM meta WHERE key = ?`, legacyImportedKey).Scan(&done); err != nil {
+		return 0, err
+	}
+	if done > 0 {
+		s.renameLegacy(jsonPath)
+		return 0, nil
+	}
 	var n int
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&n); err != nil {
 		return 0, err
 	}
 	if n > 0 {
-		return 0, nil
+		return 0, s.markLegacyImported(s.db)
 	}
 	data, err := os.ReadFile(jsonPath)
 	if errors.Is(err, os.ErrNotExist) {
-		return 0, nil
+		return 0, s.markLegacyImported(s.db)
 	}
 	if err != nil {
 		return 0, err
@@ -383,6 +432,11 @@ func (s *Store) ImportLegacy(jsonPath string) (int, error) {
 	var list []Session
 	if err := json.Unmarshal(data, &list); err != nil {
 		return 0, fmt.Errorf("parse %s: %w", jsonPath, err)
+	}
+	for i, sess := range list {
+		if sess.ID == "" || sess.TokenHash == "" || len(sess.PathMap) == 0 {
+			return 0, fmt.Errorf("invalid legacy session at index %d in %s: id, token_hash and path_map are required", i, jsonPath)
+		}
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -398,11 +452,32 @@ func (s *Store) ImportLegacy(jsonPath string) (int, error) {
 			return 0, fmt.Errorf("import session %s: %w", sess.ID, err)
 		}
 	}
+	if err := s.markLegacyImported(tx); err != nil {
+		return 0, err
+	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
-	if err := os.Rename(jsonPath, jsonPath+".imported"); err != nil {
-		return 0, err
-	}
+	s.renameLegacy(jsonPath)
 	return len(list), nil
+}
+
+type execer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}
+
+func (s *Store) markLegacyImported(e execer) error {
+	_, err := e.Exec(`INSERT OR IGNORE INTO meta (key, value) VALUES (?, '1')`, legacyImportedKey)
+	return err
+}
+
+// renameLegacy moves a leftover sessions.json out of the way. It never fails
+// the caller: the import is already recorded, so the file is ignored either way.
+func (s *Store) renameLegacy(jsonPath string) {
+	if _, err := os.Lstat(jsonPath); err != nil {
+		return
+	}
+	if err := s.rename(jsonPath, jsonPath+".imported"); err != nil {
+		slog.Warn("could not rename the imported legacy sessions file", "error", err)
+	}
 }

@@ -3,6 +3,7 @@ package session
 import (
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -410,5 +411,234 @@ func TestSessionWithoutPathsIsNotFound(t *testing.T) {
 	}
 	if s.Active("x") {
 		t.Fatal("pathless session active")
+	}
+}
+
+func legacyEntry(id, tok string) string {
+	return `{"id":"` + id + `","label":"l","token_hash":"` + HashToken(tok) + `","path_map":[{"container":"/w","host":"/h/w"}]}`
+}
+
+func legacyFlag(t *testing.T, s *Store) bool {
+	t.Helper()
+	var n int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM meta WHERE key = ?`, legacyImportedKey).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n > 0
+}
+
+func revokeAll(t *testing.T, s *Store) {
+	t.Helper()
+	for _, sess := range s.List() {
+		if ok, err := s.Revoke(sess.ID); !ok || err != nil {
+			t.Fatalf("revoke %s = %v, %v", sess.ID, ok, err)
+		}
+	}
+	if got := s.List(); len(got) != 0 {
+		t.Fatalf("sessions left: %+v", got)
+	}
+}
+
+func TestImportLegacyNeverReimportsRevokedSessions(t *testing.T) {
+	dir := t.TempDir()
+	legacy := filepath.Join(dir, "sessions.json")
+	body := `[` + legacyEntry("a", "tok") + `]`
+	if err := os.WriteFile(legacy, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(dir, "gatekeeper.db")
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.ImportLegacy(legacy); err != nil || n != 1 {
+		t.Fatalf("import = %d, %v", n, err)
+	}
+	revokeAll(t, s)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s2, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s2.Close() })
+	if err := os.WriteFile(legacy, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s2.ImportLegacy(legacy); err != nil || n != 0 {
+		t.Fatalf("reimport = %d, %v", n, err)
+	}
+	if _, ok := s2.Lookup("tok"); ok {
+		t.Fatal("revoked token valid again after a reimport")
+	}
+}
+
+func TestImportLegacyFailedRenameIsHarmless(t *testing.T) {
+	dir := t.TempDir()
+	legacy := filepath.Join(dir, "sessions.json")
+	body := `[` + legacyEntry("a", "tok") + `]`
+	if err := os.WriteFile(legacy, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(dir, "gatekeeper.db")
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.rename = func(string, string) error { return errors.New("read-only file system") }
+	if n, err := s.ImportLegacy(legacy); err != nil || n != 1 {
+		t.Fatalf("import with failing rename = %d, %v", n, err)
+	}
+	if _, err := os.Stat(legacy); err != nil {
+		t.Fatalf("file must stay when the rename failed: %v", err)
+	}
+	// The next start finds the file again: no error, no second import.
+	if n, err := s.ImportLegacy(legacy); err != nil || n != 0 {
+		t.Fatalf("second import = %d, %v", n, err)
+	}
+	revokeAll(t, s)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s2, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s2.Close() })
+	s2.rename = func(string, string) error { return errors.New("read-only file system") }
+	if n, err := s2.ImportLegacy(legacy); err != nil || n != 0 {
+		t.Fatalf("import after restart = %d, %v", n, err)
+	}
+	if _, ok := s2.Lookup("tok"); ok {
+		t.Fatal("revoked token valid again")
+	}
+	// With a working rename the leftover is moved aside, still without import.
+	s2.rename = os.Rename
+	if n, err := s2.ImportLegacy(legacy); err != nil || n != 0 {
+		t.Fatalf("import with working rename = %d, %v", n, err)
+	}
+	if _, err := os.Stat(legacy + ".imported"); err != nil {
+		t.Fatalf("leftover not renamed: %v", err)
+	}
+}
+
+func TestImportLegacyRejectsInvalidEntries(t *testing.T) {
+	good := legacyEntry("a", "t1")
+	tests := []struct{ name, entry string }{
+		{"empty id", `{"id":"","label":"l","token_hash":"h","path_map":[{"container":"/w","host":"/h"}]}`},
+		{"missing id", `{"label":"l","token_hash":"h","path_map":[{"container":"/w","host":"/h"}]}`},
+		{"empty token hash", `{"id":"b","label":"l","token_hash":"","path_map":[{"container":"/w","host":"/h"}]}`},
+		{"missing path map", `{"id":"b","label":"l","token_hash":"h"}`},
+		{"empty path map", `{"id":"b","label":"l","token_hash":"h","path_map":[]}`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			legacy := filepath.Join(dir, "sessions.json")
+			if err := os.WriteFile(legacy, []byte(`[`+good+`,`+tc.entry+`]`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			s, err := Open(filepath.Join(dir, "gatekeeper.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = s.Close() })
+			if n, err := s.ImportLegacy(legacy); err == nil || n != 0 {
+				t.Fatalf("import = %d, %v; want an error", n, err)
+			}
+			if got := s.List(); len(got) != 0 {
+				t.Fatalf("db not empty: %+v", got)
+			}
+			if legacyFlag(t, s) {
+				t.Fatal("legacy_imported set by a rejected import")
+			}
+			if _, err := os.Stat(legacy); err != nil {
+				t.Fatalf("file must stay: %v", err)
+			}
+		})
+	}
+}
+
+func captureLog(t *testing.T) *strings.Builder {
+	t.Helper()
+	var b strings.Builder
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&b, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+	return &b
+}
+
+func TestLoadFailureIsLoggedRateLimited(t *testing.T) {
+	s, _ := newStore(t)
+	_, tok, _ := s.Register("a", "", pm, 0)
+	now := time.Now()
+	s.now = func() time.Time { return now }
+	logs := captureLog(t)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for range 5 {
+		if _, ok := s.Lookup(tok); ok {
+			t.Fatal("closed store found a session")
+		}
+	}
+	if got := strings.Count(logs.String(), "session lookup failed"); got != 1 {
+		t.Fatalf("warnings = %d, want 1:\n%s", got, logs)
+	}
+	if strings.Contains(logs.String(), tok) || strings.Contains(logs.String(), HashToken(tok)) {
+		t.Fatal("log leaks the token")
+	}
+	now = now.Add(2 * time.Minute)
+	s.Active("x")
+	if got := strings.Count(logs.String(), "session lookup failed"); got != 2 {
+		t.Fatalf("warnings after the interval = %d, want 2", got)
+	}
+}
+
+func TestMissingSessionIsNotLogged(t *testing.T) {
+	s, _ := newStore(t)
+	logs := captureLog(t)
+	if _, ok := s.Lookup("nope"); ok {
+		t.Fatal("unknown token found")
+	}
+	if logs.Len() != 0 {
+		t.Fatalf("absent session logged: %s", logs)
+	}
+}
+
+func TestRawTokenNeverStored(t *testing.T) {
+	s, p := newStore(t)
+	sess, tok, err := s.Register("a", "", pm, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s2, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The db is closed before scanning; the -wal file is scanned too in case
+	// a checkpoint did not happen.
+	got, ok := s2.Lookup(tok)
+	if !ok || got.ID != sess.ID || got.TokenHash != HashToken(tok) {
+		t.Fatalf("lookup = %+v %v", got, ok)
+	}
+	if err := s2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{p, p + "-wal"} {
+		data, err := os.ReadFile(f)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(data), tok) {
+			t.Fatalf("raw token found in %s", f)
+		}
 	}
 }
