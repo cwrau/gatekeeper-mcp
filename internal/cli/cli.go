@@ -481,8 +481,9 @@ func displaySafe(s string) string {
 	return b.String()
 }
 
-// maxUpstreamInput bounds the definitions read from stdin or a file.
-const maxUpstreamInput = 1 << 20
+// maxUpstreamInput bounds the definitions read from stdin or a file; it matches
+// the admin server's request body cap so oversized input fails here, clearly.
+const maxUpstreamInput = 64 << 10
 
 func upstreamSet(args []string, env Env) error {
 	fs := newFlags("upstream set")
@@ -510,7 +511,7 @@ func upstreamSet(args []string, env Env) error {
 		return err
 	}
 	if len(data) > maxUpstreamInput {
-		return usageErr("upstream set: input is larger than 1 MiB")
+		return usageErr("upstream set: input is larger than 64 KiB")
 	}
 	defs, err := parseDefinitions(data)
 	if err != nil {
@@ -540,7 +541,13 @@ func parseDefinitions(data []byte) (map[string]json.RawMessage, error) {
 		if err := json.Unmarshal(inner, &defs); err != nil {
 			return nil, errors.New("mcpServers must be a JSON object")
 		}
+		if defs == nil {
+			return nil, errors.New("mcpServers must be a JSON object, not null")
+		}
 		return defs, nil
+	}
+	if top == nil {
+		return nil, errors.New("input must be a JSON object, not null")
 	}
 	return top, nil
 }

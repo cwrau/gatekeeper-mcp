@@ -15,6 +15,7 @@ import (
 
 	"github.com/cwrau/gatekeeper-mcp/internal/approval"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
+	"github.com/cwrau/gatekeeper-mcp/internal/upstream"
 )
 
 func openStore(t *testing.T) (*session.Store, string) {
@@ -764,4 +765,87 @@ func TestRevokeCallsOnRevoke(t *testing.T) {
 	if rec.Code != 404 || len(got) != 1 {
 		t.Fatalf("second revoke: status = %d, calls = %v", rec.Code, got)
 	}
+}
+
+func TestSetUpstreamsRejectsNullAndKeepsTheSet(t *testing.T) {
+	h, store, _ := newHandler(t)
+	sess := registerSession(t, store)
+	if rec := putJSON(t, h, "/sessions/"+sess.ID+"/upstreams", `{"keep":{"command":"c"}}`); rec.Code != 200 {
+		t.Fatalf("seed PUT = %d", rec.Code)
+	}
+	rec := putJSON(t, h, "/sessions/"+sess.ID+"/upstreams", `null`)
+	if rec.Code != 400 {
+		t.Fatalf("null PUT = %d, want 400 (%s)", rec.Code, rec.Body)
+	}
+	if stored, _ := store.Upstreams(sess.ID); len(stored) != 1 || stored[0].Name != "keep" {
+		t.Fatalf("null must not change the set: %+v", stored)
+	}
+}
+
+func TestSetUpstreamsStoresTheCanonicalForm(t *testing.T) {
+	h, store, _ := newHandler(t)
+	sess := registerSession(t, store)
+	// Keys out of canonical order and an implicit stdio type.
+	body := json.RawMessage(`{"env":{"B":"2","A":"1"},"args":["x"],"command":"npx"}`)
+	if rec := putJSON(t, h, "/sessions/"+sess.ID+"/upstreams", `{"a":`+string(body)+`}`); rec.Code != 200 {
+		t.Fatalf("PUT = %d %s", rec.Code, rec.Body)
+	}
+	def, err := upstream.ParseDef(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := store.Upstreams(sess.ID)
+	if err != nil || len(stored) != 1 {
+		t.Fatalf("stored = %+v, %v", stored, err)
+	}
+	if string(stored[0].Definition) != string(def.Canonical()) || stored[0].Hash != def.Hash() {
+		t.Fatalf("stored %s (hash %s), want canonical %s (hash %s)", stored[0].Definition, stored[0].Hash, def.Canonical(), def.Hash())
+	}
+	if string(stored[0].Definition) == string(body) {
+		t.Fatal("test input must differ from its canonical form")
+	}
+}
+
+func TestSetUpstreamsLimitIsExactly64(t *testing.T) {
+	h, store, _ := newHandler(t)
+	sess := registerSession(t, store)
+	build := func(n int) string {
+		parts := make([]string, n)
+		for i := range parts {
+			parts[i] = fmt.Sprintf(`"u%d":{"command":"c"}`, i)
+		}
+		return "{" + strings.Join(parts, ",") + "}"
+	}
+	if rec := putJSON(t, h, "/sessions/"+sess.ID+"/upstreams", build(64)); rec.Code != 200 {
+		t.Fatalf("64 upstreams = %d, want 200 (%s)", rec.Code, rec.Body)
+	}
+	if stored, _ := store.Upstreams(sess.ID); len(stored) != 64 {
+		t.Fatalf("stored %d, want 64", len(stored))
+	}
+	if rec := putJSON(t, h, "/sessions/"+sess.ID+"/upstreams", build(65)); rec.Code != 400 {
+		t.Fatalf("65 upstreams = %d, want 400", rec.Code)
+	}
+	if stored, _ := store.Upstreams(sess.ID); len(stored) != 64 {
+		t.Fatalf("rejected request changed the set: %d", len(stored))
+	}
+}
+
+func TestPanickingOnRevokeStillRevokes(t *testing.T) {
+	store, _ := openStore(t)
+	api := &API{Sessions: store, Approvals: approval.NewManager(time.Minute, "https://g", nil), OnRevoke: func(string) { panic("boom") }}
+	h := api.Handler()
+	sess := registerSession(t, store)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("DELETE", "/sessions/"+sess.ID, nil))
+	if rec.Code != 200 {
+		t.Fatalf("revoke = %d, want 200 (%s)", rec.Code, rec.Body)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("DELETE", "/sessions/"+sess.ID, nil))
+	if rec.Code != 404 {
+		t.Fatalf("session must be gone, second revoke = %d", rec.Code)
+	}
+	// The recover must be the hook wrapper's own, not the generic harden one:
+	// calling it directly must not panic.
+	api.notifyRevoked("x")
 }

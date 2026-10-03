@@ -497,14 +497,79 @@ func TestUpstreamSetRejectsInputThatIsNotAnObject(t *testing.T) {
 	}
 }
 
-func TestUpstreamSetRejectsOversizedInput(t *testing.T) {
-	h := newHarness()
-	h.stdin = `{"a":{"command":"` + strings.Repeat("x", maxUpstreamInput) + `"}}`
-	if got := h.run("upstream", "set", sessID); got != ExitUsage {
-		t.Fatalf("exit %d, want %d", got, ExitUsage)
+// objectOfSize returns a valid JSON object definition map of exactly n bytes.
+func objectOfSize(t *testing.T, n int) string {
+	t.Helper()
+	const prefix, suffix = `{"a":{"command":"`, `"}}`
+	pad := n - len(prefix) - len(suffix)
+	if pad < 0 {
+		t.Fatalf("size %d too small", n)
 	}
-	if len(h.client.calls) != 0 {
-		t.Fatalf("the client was called: %v", h.client.calls)
+	return prefix + strings.Repeat("x", pad) + suffix
+}
+
+func TestUpstreamSetInputCap(t *testing.T) {
+	over := newHarness()
+	over.stdin = objectOfSize(t, maxUpstreamInput+1)
+	if got := over.run("upstream", "set", sessID); got != ExitUsage || !strings.Contains(over.stderr.String(), "input is larger than 64 KiB") {
+		t.Fatalf("over the cap: exit %d, stderr %q", got, over.stderr.String())
+	}
+	if len(over.client.calls) != 0 {
+		t.Fatalf("the client was called: %v", over.client.calls)
+	}
+	at := newHarness()
+	at.stdin = objectOfSize(t, maxUpstreamInput)
+	if got := at.run("upstream", "set", sessID); got != ExitOK {
+		t.Fatalf("exactly at the cap: exit %d, stderr %q", got, at.stderr.String())
+	}
+}
+
+func TestUpstreamSetNullAndEmptyMcpServersAreUsageErrors(t *testing.T) {
+	for _, in := range []string{`null`, `{"mcpServers":null}`, `{"mcpServers":[]}`} {
+		h := newHarness()
+		h.stdin = in
+		if got := h.run("upstream", "set", sessID); got != ExitUsage {
+			t.Errorf("%q: exit %d, want %d", in, got, ExitUsage)
+		}
+		if len(h.client.calls) != 0 {
+			t.Errorf("%q: the client was called: %v", in, h.client.calls)
+		}
+	}
+}
+
+func TestUpstreamSetEmptyObjectClears(t *testing.T) {
+	for _, in := range []string{`{}`, `{"mcpServers":{}}`} {
+		h := newHarness()
+		h.stdin = in
+		if got := h.run("upstream", "set", sessID); got != ExitOK {
+			t.Fatalf("%q: exit %d, stderr %q", in, got, h.stderr.String())
+		}
+		if len(h.client.calls) != 1 || h.client.upstreamDefs == nil || len(h.client.upstreamDefs) != 0 {
+			t.Fatalf("%q: calls %v, defs %#v, want one call with an empty non-nil map", in, h.client.calls, h.client.upstreamDefs)
+		}
+	}
+}
+
+func TestUpstreamSetStripsMcpServersOnlyAsTheSoleKey(t *testing.T) {
+	h := newHarness()
+	h.stdin = `{"mcpServers":{"a":{"command":"c"}},"other":{"command":"d"}}`
+	if got := h.run("upstream", "set", sessID); got != ExitOK {
+		t.Fatalf("exit %d, stderr %q", got, h.stderr.String())
+	}
+	// Treated as a bare map; the server then rejects "mcpServers" as a name.
+	if len(h.client.upstreamDefs) != 2 || h.client.upstreamDefs["mcpServers"] == nil || h.client.upstreamDefs["other"] == nil {
+		t.Fatalf("defs = %v, want the bare two-key map", h.client.upstreamDefs)
+	}
+}
+
+func TestUpstreamCommandsHonorSocket(t *testing.T) {
+	h := newHarness()
+	h.stdin = `{}`
+	if got := h.run("upstream", "set", "-socket", "/tmp/s1.sock", sessID); got != ExitOK || h.client.socket != "/tmp/s1.sock" {
+		t.Fatalf("set: exit %d, dialed %q", got, h.client.socket)
+	}
+	if got := h.run("upstream", "list", "-socket", "/tmp/s2.sock", sessID); got != ExitOK || h.client.socket != "/tmp/s2.sock" {
+		t.Fatalf("list: exit %d, dialed %q", got, h.client.socket)
 	}
 }
 

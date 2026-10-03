@@ -5,7 +5,9 @@ package admin
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"mime"
 	"net/http"
 	"net/url"
@@ -277,10 +279,10 @@ func (a *API) revoke(w http.ResponseWriter, r *http.Request) {
 		if a.Approvals != nil {
 			a.Approvals.CancelSession(r.PathValue("id"))
 		}
-		if a.OnRevoke != nil {
-			a.OnRevoke(r.PathValue("id"))
-		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "revoked"})
+		// After the response: the revoke already happened, so a failing hook must
+		// not turn it into a 500 the client would retry into a 404.
+		a.notifyRevoked(r.PathValue("id"))
 	}
 }
 
@@ -326,6 +328,12 @@ func (a *API) setUpstreams(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "body must be a JSON object mapping upstream names to definitions")
 		return
 	}
+	// A JSON null decodes to a nil map without error; it must not silently wipe the
+	// set. {} is the one way to clear.
+	if raw == nil {
+		fail(w, http.StatusBadRequest, "body must be a JSON object mapping upstream names to definitions")
+		return
+	}
 	if len(raw) > maxUpstreamsPerSession {
 		fail(w, http.StatusBadRequest, "too many upstreams")
 		return
@@ -368,6 +376,18 @@ func (a *API) listUpstreams(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeJSON(w, http.StatusOK, upstreamViews(list))
 	}
+}
+
+func (a *API) notifyRevoked(id string) {
+	if a.OnRevoke == nil {
+		return
+	}
+	defer func() {
+		if p := recover(); p != nil {
+			slog.Error("OnRevoke hook panicked", "panic_type", fmt.Sprintf("%T", p))
+		}
+	}()
+	a.OnRevoke(id)
 }
 
 func (a *API) pending(w http.ResponseWriter, _ *http.Request) {
