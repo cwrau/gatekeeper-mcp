@@ -2,9 +2,11 @@ package policy
 
 import "testing"
 
-// Each row is a call the old example config decided; the migrated example must decide it the same way.
-// Old model: remote role fork (cwrau/*) and upstream (example-upstream-org/*, gitlab */*), fork_exists derived;
-// new model: the same situations as gathered facts.
+// Each row is a call the old example config decided; the migrated example must decide it the same way,
+// with ONE intended semantic change. Old model: remote role fork (cwrau/*) and upstream (example-upstream-org/*,
+// gitlab */*), fork_exists derived from the policy listing any role: fork remote on the same host, so
+// every github.com upstream push was tier 2. New model: the real has_own_fork fact, so "push upstream,
+// no fork" is tier 1. All other rows are the same situations expressed as gathered facts.
 func TestMigratedExampleReplaysTodaysDecisions(t *testing.T) {
 	cfg, err := Load("../../examples/gatekeeper.yaml")
 	if err != nil {
