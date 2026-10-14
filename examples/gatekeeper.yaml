@@ -25,66 +25,101 @@ sessions_path: /home/me/.local/state/gatekeeper/sessions.json
 #   path: /home/me/.local/bin:/usr/bin   # PATH for stdio upstreams
 notify_command:
   - agent-notification
-remotes:
-  # Setting protected_branches on a remote replaces the main/master default.
-  - host: github.com
-    path: cwrau/*
-    role: fork
-    forge: github
-  - host: github.com
-    path: example-upstream-org/*
-    role: upstream
-    forge: github
-  # '*/*' does not match GitLab subgroup paths (a/b/c); add '*/*/*' for those.
-  # A non-default port is part of the host: gitlab.example.com:2222
-  - host: gitlab.example.com
-    path: '*/*'
-    role: upstream
-    forge: gitlab
+version: 2
+# Anything no rule matches: deny for git and PR tools, tier 2 for proxied MCP tools.
+default: deny
+mcp_default: 2
+# four_eyes: true   # pr_merge needs an approval from a third person unless a rule says four_eyes: false
+# protected_fallback: [main, master]   # used when the forge cannot say whether a branch is protected
+#
+# Rules: first match wins. match.tools maps a tool-name regex to conditions;
+# several tool entries are OR, args and facts inside one entry are AND. Values
+# are RE2 patterns that must match the whole value; a list means OR.
+#   args:  what the agent sent (not trusted)
+#   facts: gathered by gatekeeper from the forge (trusted):
+#     host repo owner forge is_fork parent own_fork has_own_fork protected
+#     default_branch archived profile
+# Proxied MCP tools are named mcp:<server>/<tool>.
 rules:
-  - tool: git_commit
+  - name: local commits
     tier: 0
-  - tool: git_fetch
+    match:
+      tools:
+        git_commit: {}
+  - name: fetch from our repos and upstreams
     tier: 0
-  - tool: git_push
     match:
-      force: true
+      tools:
+        git_fetch:
+          facts:
+            repo: ['github\.com/cwrau/[^/]+', 'github\.com/example-upstream-org/[^/]+', 'gitlab\.example\.com/[^/]+/[^/]+']
+  - name: force pushes need a human
     tier: 2
-  - tool: git_push
     match:
-      protected: true
+      tools:
+        git_push:
+          args: {force: true}
+          facts:
+            repo: ['github\.com/cwrau/[^/]+', 'github\.com/example-upstream-org/[^/]+', 'gitlab\.example\.com/[^/]+/[^/]+']
+  - name: protected branches need a human
     tier: 2
-  - tool: git_push
     match:
-      role: upstream
-      fork_exists: true
+      tools:
+        git_push:
+          facts:
+            protected: true
+            repo: ['github\.com/cwrau/[^/]+', 'github\.com/example-upstream-org/[^/]+', 'gitlab\.example\.com/[^/]+/[^/]+']
+  - name: upstream with our own fork (push to the fork instead)
     tier: 2
-  - tool: git_push
     match:
-      role: fork
+      tools:
+        git_push:
+          facts:
+            repo: ['github\.com/example-upstream-org/[^/]+', 'gitlab\.example\.com/[^/]+/[^/]+']
+            has_own_fork: true
+  - name: our namespace
     tier: 1
-  - tool: git_push
     match:
-      role: upstream
-      fork_exists: false
+      tools:
+        git_push:
+          facts:
+            repo: 'github\.com/cwrau/[^/]+'
+  - name: upstream without a fork of ours
     tier: 1
-  - tool: pr_create
+    match:
+      tools:
+        git_push:
+          facts:
+            repo: ['github\.com/example-upstream-org/[^/]+', 'gitlab\.example\.com/[^/]+/[^/]+']
+            has_own_fork: false
+  - name: comment and open PRs
     tier: 1
-  - tool: pr_comment
-    tier: 1
-  - tool: pr_merge
+    match:
+      tools:
+        'pr_(create|comment)':
+          facts:
+            repo: ['github\.com/cwrau/[^/]+', 'github\.com/example-upstream-org/[^/]+', 'gitlab\.example\.com/[^/]+/[^/]+']
+  - name: merge needs a human (and four eyes)
     tier: 2
-# Proxied MCP servers (registered per session via `gatekeeper upstream set`).
-# First matching rule wins; a call no rule matches runs at tier 2.
-# mcp:
-#   home-assistant:
-#     default: 2
-#     rules:
-#       - tool: ha_get_*
-#         tier: 0
-#       - tool: ha_call_service
-#         args:
-#           domain: [light, switch]
-#         tier: 1
-#       - tool: ha_restart
-#         tier: deny
+    match:
+      tools:
+        pr_merge:
+          facts:
+            repo: ['github\.com/cwrau/[^/]+', 'github\.com/example-upstream-org/[^/]+', 'gitlab\.example\.com/[^/]+/[^/]+']
+# Proxied MCP servers:
+#   - name: home assistant reads
+#     tier: 0
+#     match:
+#       tools:
+#         'mcp:home-assistant/ha_(get|list)_.*': {}
+#   - name: home assistant lights
+#     tier: 1
+#     match:
+#       tools:
+#         'mcp:home-assistant/ha_call_service':
+#           args: {domain: [light, switch]}
+#   - name: never restart
+#     tier: deny
+#     match:
+#       tools:
+#         'mcp:home-assistant/ha_restart': {}

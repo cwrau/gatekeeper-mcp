@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -187,6 +188,7 @@ type fixture struct {
 	bare     string
 	upBare   string
 	forge    *fakeForge
+	facts    *fakeFacts
 	runner   *countingRunner
 	mgr      *approval.Manager
 	notif    *memNotifier
@@ -261,7 +263,7 @@ func resolvedTemp(t *testing.T) string {
 	return d
 }
 
-const yamlCfg = `
+const yamlHeader = `
 listen:
   mcp: 0.0.0.0:1
   approval: 127.0.0.1:2
@@ -270,50 +272,178 @@ approval:
   base_url: https://g
 audit_path: /a
 sessions_path: /s
-remotes:
-  - host: example.test
-    path: me/*
-    role: fork
-    forge: github
-  - host: example.test
-    path: up/*
-    role: upstream
-    forge: github
-rules:
-  - tool: git_commit
-    tier: 0
-  - tool: git_fetch
-    tier: 0
-  - tool: git_push
-    match:
-      force: true
-    tier: 2
-  - tool: git_push
-    match:
-      protected: true
-    tier: 2
-  - tool: git_push
-    match:
-      role: fork
-    tier: 1
-  - tool: git_push
-    match:
-      role: upstream
-      fork_exists: true
-    tier: deny
-  - tool: git_push
-    match:
-      role: upstream
-    tier: 2
-  - tool: pr_create
-    tier: 1
-  - tool: pr_comment
-    tier: 1
-  - tool: pr_merge
-    tier: 2
+version: 2
 `
 
-// globalConfig is the host user's ~/.gitconfig: it rewrites the allowlisted
+// rulesFrom loads v2 rule list items (the YAML under rules:) as compiled rules.
+func rulesFrom(t *testing.T, items string) []policy.Rule {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "rules.yaml")
+	mustWrite(t, p, yamlHeader+"rules:\n"+items, 0o600)
+	cfg, err := policy.Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg.Rules
+}
+
+// prependRules puts v2 rule list items before the fixture's rules.
+func (f *fixture) prependRules(t *testing.T, items string) {
+	t.Helper()
+	f.cfg.Rules = append(rulesFrom(t, items), f.cfg.Rules...)
+}
+
+const yamlCfg = yamlHeader + `rules:
+  - name: commits
+    tier: 0
+    match:
+      tools:
+        git_commit: {}
+  - name: fetch
+    tier: 0
+    match:
+      tools:
+        git_fetch:
+          facts:
+            repo: 'example\.test/(me|up)/[^/]+'
+  - name: force pushes need a human
+    tier: 2
+    match:
+      tools:
+        git_push:
+          args: {force: true}
+          facts:
+            repo: 'example\.test/(me|up)/[^/]+'
+  - name: protected branches need a human
+    tier: 2
+    match:
+      tools:
+        git_push:
+          facts:
+            protected: true
+            repo: 'example\.test/(me|up)/[^/]+'
+  - name: our fork
+    tier: 1
+    match:
+      tools:
+        git_push:
+          facts:
+            own_fork: true
+            protected: false
+            repo: 'example\.test/me/[^/]+'
+  - name: upstream with our own fork
+    tier: deny
+    match:
+      tools:
+        git_push:
+          facts:
+            has_own_fork: true
+            repo: 'example\.test/up/[^/]+'
+  - name: upstream without a fork of ours
+    tier: 2
+    match:
+      tools:
+        git_push:
+          facts:
+            has_own_fork: false
+            repo: 'example\.test/up/[^/]+'
+  - name: pull requests
+    tier: 1
+    match:
+      tools:
+        'pr_(create|comment)':
+          facts:
+            repo: 'example\.test/(me|up)/[^/]+'
+  - name: merges
+    tier: 2
+    match:
+      tools:
+        pr_merge:
+          facts:
+            repo: 'example\.test/(me|up)/[^/]+'
+`
+
+// The fixture's repositories as the forge reports them.
+const (
+	forkRepo     = "example.test/me/proj"
+	upstreamRepo = "example.test/up/proj"
+)
+
+func fixtureRepos() map[string]forge.RepoFacts {
+	return map[string]forge.RepoFacts{
+		forkRepo: {Host: "example.test", Repo: forkRepo, Owner: "me", Forge: "github", IsFork: true,
+			Parent: upstreamRepo, OwnFork: true, DefaultBranch: "main"},
+		upstreamRepo: {Host: "example.test", Repo: upstreamRepo, Owner: "up", Forge: "github",
+			HasOwnFork: true, DefaultBranch: "main"},
+	}
+}
+
+// fakeFacts is a forge.FactSource with fixed answers; calls are counted so
+// tests can see what was (not) asked.
+type fakeFacts struct {
+	mu        sync.Mutex
+	forge     string
+	repos     map[string]forge.RepoFacts // key host/path
+	repoErr   error
+	protected map[string]bool // key host/path#branch
+	protErr   error
+	repoCalls int
+	forgot    []string
+}
+
+func newFakeFacts() *fakeFacts {
+	return &fakeFacts{forge: "github", repos: map[string]forge.RepoFacts{}, protected: map[string]bool{}}
+}
+
+func (f *fakeFacts) Forge(context.Context, string) (string, error) { return f.forge, nil }
+
+func (f *fakeFacts) Repo(_ context.Context, i remote.Info) (forge.RepoFacts, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.repoCalls++
+	if f.repoErr != nil {
+		return forge.RepoFacts{}, f.repoErr
+	}
+	rf, ok := f.repos[i.Host+"/"+i.Path]
+	if !ok {
+		return forge.RepoFacts{}, errors.New("unknown repo")
+	}
+	return rf, nil
+}
+
+func (f *fakeFacts) Protected(_ context.Context, i remote.Info, b string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.protErr != nil {
+		return false, f.protErr
+	}
+	p, ok := f.protected[i.Host+"/"+i.Path+"#"+b]
+	if !ok {
+		return false, errors.New("unknown branch")
+	}
+	return p, nil
+}
+
+func (f *fakeFacts) Forget(i remote.Info) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.forgot = append(f.forgot, i.Host+"/"+i.Path)
+}
+
+// set changes the facts under the lock (tests change them while a call waits).
+func (f *fakeFacts) set(fn func(*fakeFacts)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fn(f)
+}
+
+func (f *fakeFacts) state() (repoCalls int, forgot []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.repoCalls, append([]string(nil), f.forgot...)
+}
+
+// globalConfig is the host user's ~/.gitconfig: it rewrites the fixture's
 // remote URLs to local bare repos.
 func (f *fixture) globalConfig(extra string) string {
 	return "[user]\n\tname = Host\n\temail = host@example.com\n" +
@@ -364,11 +494,13 @@ func newFixture(t *testing.T) *fixture {
 		}
 	})
 	f.forge = &fakeForge{review: forge.Review{Author: "alice", Self: "me", HeadSHA: headA, Approvers: []string{"bob"}}}
+	f.facts = newFakeFacts()
+	f.facts.repos = fixtureRepos()
 	f.runner = &countingRunner{}
 	g := &gate.Gate{Policy: func() *policy.Config { return cfg }, Approval: f.mgr, Notifier: f.notif, Audit: al}
 	f.deps = &Deps{
 		Gate: g, Policy: func() *policy.Config { return cfg }, Git: f.runner,
-		Forges: map[string]forge.Forge{"github": f.forge}, Sign: false,
+		Forges: map[string]forge.Forge{"github": f.forge}, Facts: f.facts, Sign: false,
 		OnTamper: func(sess session.Session, reason string) {
 			f.tamperMu.Lock()
 			defer f.tamperMu.Unlock()

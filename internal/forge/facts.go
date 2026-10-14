@@ -124,6 +124,16 @@ func (g *Gatherer) Forget(info remote.Info) {
 	}
 }
 
+// Reset drops every cached fact, including the forge detection. The app calls
+// it on a config reload (SIGHUP).
+func (g *Gatherer) Reset() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	clear(g.repos)
+	clear(g.prot)
+	clear(g.forges)
+}
+
 // Forge reports which CLI serves host: github.com is GitHub, any other host is
 // the one of gh and glab that is logged in to it.
 //

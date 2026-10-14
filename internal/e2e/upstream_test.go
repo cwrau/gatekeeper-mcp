@@ -90,14 +90,18 @@ func runSleeper() {
 	os.Exit(0)
 }
 
-// withMCPRules adds an mcp: section for upstream "fake" with the given rules.
+// withMCPRules puts rules for tools of upstream "fake" in front of the
+// example's rules. Each rule is {"tool": <tool name>, "tier": <tier>}.
 func withMCPRules(rules ...map[string]any) cfgOverride {
 	return func(m map[string]any) {
-		rs := make([]any, len(rules))
-		for i, r := range rules {
-			rs[i] = r
+		rs := make([]any, 0, len(rules))
+		for _, r := range rules {
+			rs = append(rs, map[string]any{
+				"tier":  r["tier"],
+				"match": map[string]any{"tools": map[string]any{"mcp:fake/" + regexp.QuoteMeta(r["tool"].(string)): map[string]any{}}},
+			})
 		}
-		m["mcp"] = map[string]any{"fake": map[string]any{"rules": rs}}
+		m["rules"] = append(rs, m["rules"].([]any)...)
 	}
 }
 

@@ -24,7 +24,9 @@ import (
 
 	"github.com/cwrau/gatekeeper-mcp/internal/admin"
 	"github.com/cwrau/gatekeeper-mcp/internal/approval"
+	"github.com/cwrau/gatekeeper-mcp/internal/forge"
 	"github.com/cwrau/gatekeeper-mcp/internal/policy"
+	"github.com/cwrau/gatekeeper-mcp/internal/remote"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
 	"github.com/cwrau/gatekeeper-mcp/internal/upstream"
 )
@@ -51,16 +53,37 @@ approval:
   base_url: https://g
 audit_path: ` + filepath.Join(dir, "state", "audit.jsonl") + `
 sessions_path: ` + filepath.Join(dir, "state", "sessions.json") + `
-remotes:
-  - host: example.test
-    path: me/*
-    role: fork
-    forge: github
+version: 2
 rules:
-  - tool: git_commit
-    tier: 0
+  - tier: 0
+    match:
+      tools:
+        git_commit: {}
 `
 }
+
+// rule is one more v2 rule item for configYAML's rules list.
+func rule(tool, tier string) string {
+	return "  - tier: " + tier + "\n    match:\n      tools:\n        " + tool + ": {}\n"
+}
+
+// resetFacts is a forge.FactSource that knows nothing and counts Reset calls.
+type resetFacts struct{ resets atomic.Int32 }
+
+func (*resetFacts) Forge(context.Context, string) (string, error) {
+	return "", errors.New("no forge")
+}
+
+func (*resetFacts) Repo(context.Context, remote.Info) (forge.RepoFacts, error) {
+	return forge.RepoFacts{}, errors.New("no facts")
+}
+
+func (*resetFacts) Protected(context.Context, remote.Info, string) (bool, error) {
+	return false, errors.New("no facts")
+}
+
+func (*resetFacts) Forget(remote.Info) {}
+func (f *resetFacts) Reset()           { f.resets.Add(1) }
 
 func writeFile(t *testing.T, path, data string) {
 	t.Helper()
@@ -242,7 +265,7 @@ func TestRestartOnlyNamesEverySettingThatNeedsARestart(t *testing.T) {
 	dir := "/srv/gk"
 	base := configYAML(dir)
 	prev := loadCfg(t, base)
-	if got := restartOnly(prev, loadCfg(t, base+"  - tool: git_push\n    tier: 1\n")); len(got) != 0 {
+	if got := restartOnly(prev, loadCfg(t, base+rule("git_push", "1"))); len(got) != 0 {
 		t.Fatalf("rule change flagged as restart-only: %q", got)
 	}
 	for _, tc := range []struct{ name, from, to string }{
@@ -252,16 +275,16 @@ func TestRestartOnlyNamesEverySettingThatNeedsARestart(t *testing.T) {
 		{"audit_path", "audit.jsonl", "audit2.jsonl"},
 		{"sessions_path", "sessions.json", "sessions2.json"},
 		{"state_db", "sessions.json\n", "sessions.json\nstate_db: " + filepath.Join(dir, "other.db") + "\n"},
-		{"upstreams.max_processes", "remotes:", "upstreams:\n  max_processes: 5\nremotes:"},
-		{"upstreams.idle_timeout", "remotes:", "upstreams:\n  idle_timeout: 0s\nremotes:"},
-		{"upstreams.path", "remotes:", "upstreams:\n  path: /usr/bin\nremotes:"},
+		{"upstreams.max_processes", "version: 2", "upstreams:\n  max_processes: 5\nversion: 2"},
+		{"upstreams.idle_timeout", "version: 2", "upstreams:\n  idle_timeout: 0s\nversion: 2"},
+		{"upstreams.path", "version: 2", "upstreams:\n  path: /usr/bin\nversion: 2"},
 		{"approval.base_url", "base_url: https://g", "base_url: https://h"},
 		{"approval.timeout", "base_url: https://g", "base_url: https://g\n  timeout: 5m"},
 		{"approval.client_ip_header", "base_url: https://g", "base_url: https://g\n  client_ip_header: X-Real-IP"},
 		{"approval.rate_limit", "base_url: https://g", "base_url: https://g\n  rate_limit: 5"},
-		{"notify_command", "remotes:", "notify_command:\n  - notify-send\nremotes:"},
-		{"limits.tool_calls_per_minute", "remotes:", "limits:\n  tool_calls_per_minute: 10\nremotes:"},
-		{"limits.tier2_requests_per_minute", "remotes:", "limits:\n  tier2_requests_per_minute: 1\nremotes:"},
+		{"notify_command", "version: 2", "notify_command:\n  - notify-send\nversion: 2"},
+		{"limits.tool_calls_per_minute", "version: 2", "limits:\n  tool_calls_per_minute: 10\nversion: 2"},
+		{"limits.tier2_requests_per_minute", "version: 2", "limits:\n  tier2_requests_per_minute: 1\nversion: 2"},
 	} {
 		y := strings.Replace(base, tc.from, tc.to, 1)
 		if y == base {
@@ -282,7 +305,8 @@ func TestReloadSwapsOrKeepsConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := &app{o: Options{ConfigPath: p}}
+	facts := &resetFacts{}
+	a := &app{o: Options{ConfigPath: p}, facts: facts}
 	a.cfg.Store(first)
 
 	writeFile(t, p, "rules: [")
@@ -295,14 +319,20 @@ func TestReloadSwapsOrKeepsConfig(t *testing.T) {
 	if !strings.Contains(logs.String(), "keeping the previous config") {
 		t.Fatalf("no reload failure logged: %s", logs)
 	}
+	if facts.resets.Load() != 0 {
+		t.Fatal("a failed reload dropped the cached facts")
+	}
 
-	y := configYAML(dir) + "  - tool: git_push\n    tier: deny\n"
+	y := configYAML(dir) + rule("git_push", "deny")
 	writeFile(t, p, strings.Replace(y, "mcp: 127.0.0.1:1", "mcp: 127.0.0.1:9", 1))
 	if err := a.reload(); err != nil {
 		t.Fatal(err)
 	}
 	if a.policy() == first || len(a.policy().Rules) != 2 {
 		t.Fatalf("config not swapped: %+v", a.policy().Rules)
+	}
+	if facts.resets.Load() != 1 {
+		t.Fatalf("a reload must drop the cached forge facts once, got %d resets", facts.resets.Load())
 	}
 	out := logs.String()
 	if !strings.Contains(out, "only take effect after a restart") || !strings.Contains(out, "settings=listen.mcp") {
@@ -616,7 +646,7 @@ func TestSIGHUPReloadsWithoutTheSeam(t *testing.T) {
 	writeFile(t, cfg, configYAML(dir))
 	reloaded := make(chan error, 4)
 	_, stop := startApp(t, dir, func(o *Options) { o.Reloaded = func(err error) { reloaded <- err } })
-	writeFile(t, cfg, configYAML(dir)+"  - tool: git_push\n    tier: deny\n")
+	writeFile(t, cfg, configYAML(dir)+rule("git_push", "deny"))
 	if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
 		t.Fatal(err)
 	}

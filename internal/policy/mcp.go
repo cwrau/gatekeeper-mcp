@@ -4,135 +4,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"math/big"
-	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
-
-	"github.com/cwrau/gatekeeper-mcp/internal/mcpname"
 )
-
-// MCPRule maps a tool-name glob plus optional top-level argument globs to a
-// tier for one proxied MCP server. Tier is a pointer so a missing tier is
-// detectable (the zero Tier is the permissive Tier0).
-type MCPRule struct {
-	Tool string              `yaml:"tool"`
-	Args map[string][]string `yaml:"args"`
-	Tier *Tier               `yaml:"tier"`
-}
-
-// MCPServer holds the rules of one proxied server. Default is the tier of a
-// call no rule matches; nil means tier 2.
-type MCPServer struct {
-	Default *Tier     `yaml:"default"`
-	Rules   []MCPRule `yaml:"rules"`
-}
-
-// globMatch matches s against pattern where * matches any run of characters
-// (including / and none) and ? matches exactly one rune. Empty pattern never matches.
-func globMatch(pattern, s string) bool {
-	if pattern == "" {
-		return false
-	}
-	p, t := []rune(pattern), []rune(s)
-	pi, ti, star, mark := 0, 0, -1, 0
-	for ti < len(t) {
-		switch {
-		case pi < len(p) && p[pi] == '*':
-			star, mark = pi, ti
-			pi++
-		case pi < len(p) && (p[pi] == '?' || p[pi] == t[ti]):
-			pi++
-			ti++
-		case star >= 0:
-			pi = star + 1
-			mark++
-			ti = mark
-		default:
-			return false
-		}
-	}
-	for pi < len(p) && p[pi] == '*' {
-		pi++
-	}
-	return pi == len(p)
-}
-
-func (r MCPRule) matches(a Action) bool {
-	if !globMatch(r.Tool, a.Tool) {
-		return false
-	}
-	for name, pats := range r.Args {
-		// Exact-case lookup: a case-sensitive upstream does not see "MODE" as
-		// "mode", so a case variant must never satisfy a rule's argument.
-		v, ok := a.Args[name]
-		if !ok {
-			return false
-		}
-		if !slices.ContainsFunc(pats, func(p string) bool { return globMatch(p, v) }) {
-			return false
-		}
-	}
-	return true
-}
-
-// hasCaseVariantArg reports whether any key of args is equal under
-// strings.EqualFold to an argument name used by one of rules without being
-// byte-equal to it.
-func hasCaseVariantArg(rules []MCPRule, args map[string]string) bool {
-	for k := range args {
-		for _, r := range rules {
-			for name := range r.Args {
-				if k != name && strings.EqualFold(k, name) {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
-func (c *Config) evaluateMCP(a Action) Decision {
-	srv := c.MCP[a.Server]
-	// Upstreams may compare argument names case-sensitively or not; a key that
-	// only differs in case from a policy argument name is ambiguous, so it is
-	// denied before any rule can match or fall through.
-	if hasCaseVariantArg(srv.Rules, a.Args) {
-		return Decision{Tier: Deny, Reason: "argument key differs in case from a policy argument name"}
-	}
-	for i, r := range srv.Rules {
-		if r.matches(a) {
-			if r.Tier == nil {
-				return Decision{Tier: Deny, Reason: fmt.Sprintf("mcp rule %d for %s has no tier", i, a.Server)}
-			}
-			return Decision{Tier: *r.Tier, Reason: fmt.Sprintf("matched mcp rule %d for %s", i, a.Server)}
-		}
-	}
-	if srv.Default != nil {
-		return Decision{Tier: *srv.Default, Reason: "mcp server default for " + a.Server}
-	}
-	return Decision{Tier: Tier2, Reason: "no mcp rule matches; default tier 2"}
-}
-
-// MCPHidden reports whether a tool is left out of tools/list. It only
-// decides what tools/list shows: the first unconditional rule (no argument
-// conditions) that matches the tool name decides (deny hides); argument-conditional
-// rules are skipped because their outcome depends on the call's arguments.
-// With no such rule the server default decides. MCPHidden and Evaluate may
-// disagree (e.g., a tool can be hidden but still allowed with certain arguments):
-// Evaluate is the authority on what is allowed for any given call.
-func (c *Config) MCPHidden(server, tool string) bool {
-	srv := c.MCP[server]
-	for _, r := range srv.Rules {
-		if len(r.Args) == 0 && globMatch(r.Tool, tool) && r.Tier != nil {
-			return *r.Tier == Deny
-		}
-	}
-	return srv.Default != nil && *srv.Default == Deny
-}
 
 // Errors returned by ScalarArgs. They carry fixed texts and never echo any
 // part of the input.
@@ -352,20 +229,6 @@ func canonicalNumber(lit string) (string, error) {
 	return strings.TrimSuffix(s, "."), nil
 }
 
-// validGlob allows printable ASCII except the characters path.Match would
-// treat specially besides * and ?.
-func validGlob(g string) bool {
-	if g == "" {
-		return false
-	}
-	for i := 0; i < len(g); i++ {
-		if g[i] < 0x20 || g[i] >= 0x7f || strings.IndexByte("[]\\", g[i]) >= 0 {
-			return false
-		}
-	}
-	return true
-}
-
 // maxArgNameLen bounds a policy argument name. Call arguments are bounded too
 // (the proxy refuses long keys), so a longer name could never match.
 const maxArgNameLen = 128
@@ -383,60 +246,4 @@ func validArgName(n string) bool {
 		}
 	}
 	return true
-}
-
-func (c *Config) validateMCP() error {
-	names := make([]string, 0, len(c.MCP))
-	for name := range c.MCP {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-
-	for _, name := range names {
-		srv := c.MCP[name]
-		if !mcpname.Valid(name) {
-			return fmt.Errorf("mcp: server name %q must match [a-z0-9][a-z0-9_-]{0,63}", name)
-		}
-		// Argument names of this server's rules by folded spelling. The proxy
-		// denies a call that spells a policy argument in another case, so two
-		// rules that differ only in case would make one of them dead or the
-		// choice between them depend on the caller.
-		spelled := map[string]string{}
-		for i, r := range srv.Rules {
-			where := fmt.Sprintf("mcp %s rule %d", name, i)
-			if r.Tool == "" {
-				return fmt.Errorf("%s: tool is required", where)
-			}
-			if !validGlob(r.Tool) {
-				return fmt.Errorf("%s: tool pattern %q must be printable ASCII without [, ] or \\", where, r.Tool)
-			}
-			if r.Tier == nil {
-				return fmt.Errorf("%s (%s): tier is required", where, r.Tool)
-			}
-			argNames := make([]string, 0, len(r.Args))
-			for arg := range r.Args {
-				argNames = append(argNames, arg)
-			}
-			slices.Sort(argNames)
-			for _, arg := range argNames {
-				pats := r.Args[arg]
-				if !validArgName(arg) {
-					return fmt.Errorf("%s (%s): an argument name must be 1 to %d bytes of printable ASCII", where, r.Tool, maxArgNameLen)
-				}
-				if prev, ok := spelled[strings.ToLower(arg)]; ok && prev != arg {
-					return fmt.Errorf("%s (%s): two argument names of this server's rules differ only in case", where, r.Tool)
-				}
-				spelled[strings.ToLower(arg)] = arg
-				if len(pats) == 0 {
-					return fmt.Errorf("%s (%s): args.%s needs at least one pattern", where, r.Tool, arg)
-				}
-				for _, p := range pats {
-					if !validGlob(p) {
-						return fmt.Errorf("%s (%s): args.%s pattern %q must be printable ASCII without [, ] or \\", where, r.Tool, arg, p)
-					}
-				}
-			}
-		}
-	}
-	return nil
 }

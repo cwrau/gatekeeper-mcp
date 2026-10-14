@@ -26,20 +26,24 @@ func TestExampleRulesAreWhatTheE2ERuns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(ex.Rules, got.Rules) || !reflect.DeepEqual(ex.Remotes, got.Remotes) ||
-		!reflect.DeepEqual(ex.Profiles, got.Profiles) || !reflect.DeepEqual(ex.RepoConfigAllow, got.RepoConfigAllow) {
+	if !reflect.DeepEqual(ex.Rules, got.Rules) || !reflect.DeepEqual(ex.Default, got.Default) ||
+		!reflect.DeepEqual(ex.MCPDefault, got.MCPDefault) || !reflect.DeepEqual(ex.FourEyes, got.FourEyes) ||
+		!reflect.DeepEqual(ex.ProtectedFallback, got.ProtectedFallback) || !reflect.DeepEqual(ex.RepoConfigAllow, got.RepoConfigAllow) {
 		t.Fatal("the e2e config's policy differs from examples/gatekeeper.yaml")
 	}
 	if got.AuditPath != w.auditPath || got.SessionsPath != w.sessionsPath || got.Listen.AdminSocket != w.socket {
 		t.Fatalf("paths not overridden: %+v", got)
 	}
 	var tools []string
-	for _, r := range got.Rules {
-		if !slices.Contains(tools, r.Tool) {
-			tools = append(tools, r.Tool)
+	for _, tool := range []string{"git_commit", "git_fetch", "git_push", "pr_comment", "pr_create", "pr_merge"} {
+		for _, r := range got.Rules {
+			for pat := range r.Match.Tools {
+				if p, err := policy.CompilePattern(pat); err == nil && p.Match(tool) && !slices.Contains(tools, tool) {
+					tools = append(tools, tool)
+				}
+			}
 		}
 	}
-	slices.Sort(tools)
 	if want := []string{"git_commit", "git_fetch", "git_push", "pr_comment", "pr_create", "pr_merge"}; !slices.Equal(tools, want) {
 		t.Fatalf("example rules cover %q, want %q", tools, want)
 	}
@@ -107,7 +111,8 @@ func TestTier2PushApprovedOnThePage(t *testing.T) {
 		t.Fatalf("approval notification = %+v", n)
 	}
 	pv := s.pendingOne(t)
-	if pv.ID != n.ID || pv.SessionID != reg.ID || pv.Facts["commit"] != head || pv.Facts["protected"] != "true" || pv.Facts["branch"] != "main" {
+	if pv.ID != n.ID || pv.SessionID != reg.ID || pv.Facts["commit"] != head || pv.Facts["policy.fact.protected"] != "true" || pv.Facts["branch"] != "main" ||
+		pv.Facts["policy.rule"] != "protected branches need a human" {
 		t.Fatalf("pending = %+v", pv)
 	}
 	if got := refOf(t, w.forkBare, "refs/heads/main"); got != "" {
@@ -268,8 +273,8 @@ func TestHostileRepoContent(t *testing.T) {
 	t.Run("swapped remote URL is denied", func(t *testing.T) {
 		sh(t, w.proj, "remote", "set-url", "fork", "https://evil.example/cwrau/proj.git")
 		defer sh(t, w.proj, "remote", "set-url", "fork", forkURL)
-		w.mustFail(t, call(t, cs, "git_push", pushArgs("fork", "main")), "not in the policy allowlist")
-		if r := w.lastRecord(t, "git_push"); r.Decision != "denied" {
+		w.mustFail(t, call(t, cs, "git_push", pushArgs("fork", "main")), "no policy rule matches git_push; default")
+		if r := w.lastRecord(t, "git_push"); r.Decision != "denied" || r.Facts["policy.rule"] != "default" {
 			t.Fatalf("audit = %+v", r)
 		}
 	})

@@ -10,8 +10,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/cwrau/gatekeeper-mcp/internal/remote"
 )
 
 const sample = `
@@ -23,35 +21,30 @@ approval:
   base_url: https://gate.example.com
 audit_path: /tmp/audit.jsonl
 sessions_path: /tmp/sessions.json
-remotes:
-  - host: github.com
-    path: cwrau/*
-    role: fork
-    forge: github
-  - host: github.com
-    path: upstream/*
-    role: upstream
-    forge: github
-    four_eyes: false
+version: 2
 rules:
-  - tool: git_commit
+  - name: commits
     tier: 0
-  - tool: git_push
     match:
-      force: true
+      tools:
+        git_commit: {}
+  - name: force pushes
     tier: 2
-  - tool: git_push
     match:
-      role: fork
-      protected: false
+      tools:
+        git_push:
+          args: {force: true}
+  - name: fork pushes
     tier: 1
-  - tool: pr_merge
+    match:
+      tools:
+        git_push:
+          facts: {own_fork: true, protected: false}
+  - name: merges
     tier: 2
-profiles:
-  strict:
-    rules:
-      - tool: git_push
-        tier: deny
+    match:
+      tools:
+        pr_merge: {}
 `
 
 const header = `
@@ -65,12 +58,8 @@ audit_path: /tmp/audit.jsonl
 sessions_path: /tmp/sessions.json
 `
 
-const goodRemotes = `remotes:
-  - host: github.com
-    path: cwrau/*
-    role: fork
-    forge: github
-`
+// v2 is the smallest valid policy part of a config.
+const v2 = "version: 2\n"
 
 func writeCfg(t *testing.T, y string) string {
 	t.Helper()
@@ -104,10 +93,10 @@ func loadErr(t *testing.T, y, wantSubstr string) {
 // withListen builds a config with the given listen block lines.
 func withListen(mcp, approval string) string {
 	return "listen:\n  mcp: '" + mcp + "'\n  approval: '" + approval + "'\n  admin_socket: /x\n" +
-		"approval:\n  base_url: https://x\naudit_path: /a\nsessions_path: /s\n" + goodRemotes
+		"approval:\n  base_url: https://x\naudit_path: /a\nsessions_path: /s\n" + v2
 }
 
-func withRules(rules string) string { return header + goodRemotes + "rules:\n" + rules }
+func withRules(rules string) string { return header + v2 + "rules:\n" + rules }
 
 func TestLoadMissingFile(t *testing.T) {
 	if _, err := Load(filepath.Join(t.TempDir(), "nope.yaml")); !errors.Is(err, fs.ErrNotExist) {
@@ -124,7 +113,7 @@ func TestLoadDefaults(t *testing.T) {
 
 func TestApprovalTimeoutAndRateLimit(t *testing.T) {
 	base := "listen:\n  mcp: 0.0.0.0:1\n  approval: 127.0.0.1:2\n  admin_socket: /x\n"
-	tail := "audit_path: /a\nsessions_path: /s\n" + goodRemotes
+	tail := "audit_path: /a\nsessions_path: /s\n" + v2
 	mk := func(approval string) string {
 		return base + "approval:\n  base_url: https://x\n" + approval + tail
 	}
@@ -147,23 +136,20 @@ func TestApprovalTimeoutAndRateLimit(t *testing.T) {
 
 func TestEvaluate(t *testing.T) {
 	c := load(t, sample)
+	fork := facts(map[string]string{"own_fork": "true", "protected": "false"})
 	cases := []struct {
 		a    Action
 		want Tier
 	}{
 		{Action{Tool: "git_commit"}, Tier0},
-		{Action{Tool: "git_push", Role: "fork", Force: true}, Tier2},
-		{Action{Tool: "git_push", Role: "fork"}, Tier1},
-		{Action{Tool: "git_push", Role: "fork", Protected: true}, Deny},
-		{Action{Tool: "pr_merge", Role: "upstream"}, Tier2},
+		{Action{Tool: "git_push", Args: map[string]string{"force": "true"}, Facts: fork}, Tier2},
+		{Action{Tool: "git_push", Args: map[string]string{"force": "false"}, Facts: fork}, Tier1},
+		{Action{Tool: "git_push", Facts: facts(map[string]string{"own_fork": "true", "protected": "true"})}, Deny},
+		{Action{Tool: "pr_merge"}, Tier2},
 		{Action{Tool: "pr_comment"}, Deny},
-		{Action{Tool: "git_push", Role: "fork", Profile: "strict"}, Deny},
-		{Action{Tool: "git_commit", Profile: "strict"}, Tier0},
 		{Action{Tool: ""}, Deny},
 		{Action{Tool: "rm_rf"}, Deny},
-		{Action{Tool: "git_push", Role: "upstream"}, Deny},
-		// Unknown non-empty profile must not silently fall back to global rules.
-		{Action{Tool: "git_commit", Profile: "typo"}, Deny},
+		{Action{Tool: "git_push", Facts: facts(map[string]string{"own_fork": "false", "protected": "false"})}, Deny},
 	}
 	for _, tc := range cases {
 		if got := c.Evaluate(tc.a).Tier; got != tc.want {
@@ -180,88 +166,30 @@ func TestEvaluateDenyReasonNonEmpty(t *testing.T) {
 	}
 }
 
-func TestEvaluateProfileBeforeGlobalFirstMatchWins(t *testing.T) {
-	y := header + goodRemotes + `rules:
-  - tool: git_push
-    tier: 0
-  - tool: git_push
-    tier: deny
-profiles:
-  loose:
-    rules:
-      - tool: git_push
-        match:
-          force: true
-        tier: 2
-      - tool: git_push
-        tier: 1
-      - tool: git_push
-        tier: deny
-  tight:
-    rules:
-      - tool: git_commit
-        tier: 0
-`
-	c := load(t, y)
-	cases := []struct {
-		a    Action
-		want Tier
-	}{
-		// Global rule 1 says 0, profile must win.
-		{Action{Tool: "git_push", Profile: "loose", Force: true}, Tier2},
-		{Action{Tool: "git_push", Profile: "loose"}, Tier1},
-		// Without profile: first global rule wins, not the later deny.
-		{Action{Tool: "git_push"}, Tier0},
-		// Profile with no matching rule falls through to global rules.
-		{Action{Tool: "git_push", Profile: "tight"}, Tier0},
-	}
-	for _, tc := range cases {
-		if got := c.Evaluate(tc.a).Tier; got != tc.want {
-			t.Errorf("%+v: got %v, want %v", tc.a, got, tc.want)
-		}
-	}
-}
-
-func TestEvaluateMatchFields(t *testing.T) {
-	y := withRules(`  - tool: git_push
-    match:
-      fork_exists: true
-    tier: 2
-  - tool: git_push
-    match:
-      role: upstream
-      fork_exists: false
-    tier: 1
-`)
-	c := load(t, y)
-	cases := []struct {
-		a    Action
-		want Tier
-	}{
-		{Action{Tool: "git_push", ForkExists: true}, Tier2},
-		{Action{Tool: "git_push", Role: "upstream"}, Tier1},
-		{Action{Tool: "git_push", Role: "fork"}, Deny},
-	}
-	for _, tc := range cases {
-		if got := c.Evaluate(tc.a).Tier; got != tc.want {
-			t.Errorf("%+v: got %v, want %v", tc.a, got, tc.want)
-		}
-	}
+// ruleFor is a v2 rule for one tool without conditions.
+func ruleFor(tool, tier string) string {
+	return "  - tier: " + tier + "\n    match:\n      tools:\n        " + tool + ": {}\n"
 }
 
 func TestTierParsing(t *testing.T) {
 	ok := map[string]Tier{"deny": Deny, "0": Tier0, "1": Tier1, "2": Tier2}
 	for in, want := range ok {
-		c := load(t, withRules("  - tool: git_commit\n    tier: "+in+"\n"))
+		c := load(t, withRules(ruleFor("git_commit", in)))
 		if got := c.Evaluate(Action{Tool: "git_commit"}).Tier; got != want {
 			t.Errorf("tier %s: got %v, want %v", in, got, want)
 		}
 	}
 	for _, in := range []string{"3", "-1", `"1"`, `'deny'`, `"0"`, "yes", "true", "1.0", "0x1", "DENY", "[1]", "{a: 1}", "null", "~", ""} {
-		loadErr(t, withRules("  - tool: git_commit\n    tier: "+in+"\n"), "tier")
+		loadErr(t, withRules(ruleFor("git_commit", in)), "tier")
+		// The same parser reads the defaults. (A null default is unset: yaml.v3
+		// skips the unmarshaler for null, and unset is deny or tier 2.)
+		if in != "null" && in != "~" && in != "" {
+			loadErr(t, header+v2+"default: "+in+"\n", "tier")
+			loadErr(t, header+v2+"mcp_default: "+in+"\n", "tier")
+		}
 	}
 	// missing tier must not default to the permissive zero value Tier0
-	loadErr(t, withRules("  - tool: git_commit\n"), "tier")
+	loadErr(t, withRules("  - match:\n      tools:\n        git_commit: {}\n"), "tier")
 }
 
 func TestTierString(t *testing.T) {
@@ -272,173 +200,19 @@ func TestTierString(t *testing.T) {
 	}
 }
 
-func TestMatchRemoteAndOptions(t *testing.T) {
-	c := load(t, sample)
-	r, ok := c.MatchRemote(remote.Info{Host: "github.com", Path: "cwrau/proj"})
-	if !ok || r.Role != "fork" || !r.FourEyesRequired() {
-		t.Fatalf("fork remote: %+v %v", r, ok)
-	}
-	r, ok = c.MatchRemote(remote.Info{Host: "github.com", Path: "upstream/x"})
-	if !ok || r.FourEyesRequired() {
-		t.Fatalf("upstream remote: %+v %v", r, ok)
-	}
-	if _, ok := c.MatchRemote(remote.Info{Host: "evil.example", Path: "cwrau/x"}); ok {
-		t.Fatal("unlisted host matched")
-	}
-	if _, ok := c.MatchRemote(remote.Info{Host: "github.com", Path: "other/x"}); ok {
-		t.Fatal("unlisted owner matched")
-	}
-	r, ok = c.MatchRemote(remote.Info{Host: "github.com", Path: "cwrau/proj"})
-	if !ok {
-		t.Fatal("fork remote vanished")
-	}
-	if !r.IsProtected("main") || !r.IsProtected("master") || r.IsProtected("feat/x") {
-		t.Fatal("default protected branches wrong")
-	}
-}
-
-func TestFourEyesDefaultsTrue(t *testing.T) {
-	var r Remote
-	if !r.FourEyesRequired() {
-		t.Fatal("four_eyes must default to true")
-	}
-}
-
-func TestMatchRemoteStarDoesNotCrossSegments(t *testing.T) {
-	c := load(t, sample)
-	for _, p := range []string{"cwrau/a/b", "cwrau/", "cwrau", "/cwrau/x", "cwrau/x/"} {
-		if r, ok := c.MatchRemote(remote.Info{Host: "github.com", Path: p}); ok {
-			t.Errorf("path %q matched %+v", p, r)
-		}
-	}
-	// A bare `*` pattern also must not span segments.
-	y := header + "remotes:\n  - host: github.com\n    path: '*'\n    role: fork\n    forge: github\n"
-	c = load(t, y)
-	if _, ok := c.MatchRemote(remote.Info{Host: "github.com", Path: "a/b"}); ok {
-		t.Fatal("`*` crossed a path separator")
-	}
-	if _, ok := c.MatchRemote(remote.Info{Host: "github.com", Path: "a"}); !ok {
-		t.Fatal("`*` should match a single segment")
-	}
-}
-
-func TestMatchRemoteCaseInsensitivePolicySide(t *testing.T) {
-	y := header + "remotes:\n  - host: GitHub.COM\n    path: CWrau/*\n    role: fork\n    forge: github\n"
-	c := load(t, y)
-	if _, ok := c.MatchRemote(remote.Info{Host: "github.com", Path: "cwrau/x"}); !ok {
-		t.Fatal("mixed-case policy entry did not match lowercase remote")
-	}
-}
-
-func TestMatchRemotePortIsPartOfHost(t *testing.T) {
-	y := header + `remotes:
-  - host: gitlab.example.com:2222
-    path: '*/*'
-    role: upstream
-    forge: gitlab
-  - host: github.com
-    path: cwrau/*
-    role: fork
-    forge: github
-`
-	c := load(t, y)
-	if _, ok := c.MatchRemote(remote.Info{Host: "gitlab.example.com:2222", Path: "a/b"}); !ok {
-		t.Fatal("port-qualified host did not match")
-	}
-	for _, h := range []string{"gitlab.example.com", "gitlab.example.com:22", "gitlab.example.com:2222:1", "x.gitlab.example.com:2222", "github.com:443"} {
-		if r, ok := c.MatchRemote(remote.Info{Host: h, Path: "cwrau/b"}); ok {
-			t.Errorf("host %q matched %+v", h, r)
-		}
-	}
-	// Portless entry must not match a ported host (no port stripping).
-	if _, ok := c.MatchRemote(remote.Info{Host: "github.com:8443", Path: "cwrau/x"}); ok {
-		t.Fatal("port was stripped during matching")
-	}
-}
-
-func TestRemoteValidation(t *testing.T) {
-	remoteYAML := func(body string) string { return header + "remotes:\n" + body }
-	entry := func(host, path, role, forge string) string {
-		var b strings.Builder
-		b.WriteString("  - ")
-		first := true
-		add := func(k, v string) {
-			if v == "-" {
-				return
-			}
-			if !first {
-				b.WriteString("    ")
-			}
-			first = false
-			b.WriteString(k + ": " + v + "\n")
-		}
-		add("host", host)
-		add("path", path)
-		add("role", role)
-		add("forge", forge)
-		return b.String()
-	}
-	cases := map[string]struct{ y, want string }{
-		"empty remotes list":    {header + "remotes: []\n", "remotes"},
-		"missing remotes":       {header, "remotes"},
-		"remotes null":          {header + "remotes:\n", "remotes"},
-		"missing host":          {remoteYAML(entry("-", "a/*", "fork", "github")), "host"},
-		"missing path":          {remoteYAML(entry("github.com", "-", "fork", "github")), "path"},
-		"missing role":          {remoteYAML(entry("github.com", "a/*", "-", "github")), "role"},
-		"bad role":              {remoteYAML(entry("github.com", "a/*", "origin", "github")), "role"},
-		"missing forge":         {remoteYAML(entry("github.com", "a/*", "fork", "-")), "forge"},
-		"bad forge":             {remoteYAML(entry("github.com", "a/*", "fork", "gitea")), "forge"},
-		"bad glob":              {remoteYAML(entry("github.com", "'a/[x'", "fork", "github")), "pattern"},
-		"bad glob escape":       {remoteYAML(entry("github.com", `'a/\'`, "fork", "github")), "pattern"},
-		"host with path":        {remoteYAML(entry("github.com/x", "a/*", "fork", "github")), "host"},
-		"host with wildcard":    {remoteYAML(entry("'*.github.com'", "a/*", "fork", "github")), "host"},
-		"host with userinfo":    {remoteYAML(entry("x@github.com", "a/*", "fork", "github")), "host"},
-		"host with space":       {remoteYAML(entry("'git hub.com'", "a/*", "fork", "github")), "host"},
-		"host empty port":       {remoteYAML(entry("'github.com:'", "a/*", "fork", "github")), "host"},
-		"host non-numeric port": {remoteYAML(entry("github.com:ssh", "a/*", "fork", "github")), "host"},
-		"host port zero":        {remoteYAML(entry("github.com:0", "a/*", "fork", "github")), "host"},
-		"host port too big":     {remoteYAML(entry("github.com:65536", "a/*", "fork", "github")), "host"},
-		"host non-ascii":        {remoteYAML(entry("'gıthub.com'", "a/*", "fork", "github")), "host"},
-		"path non-ascii":        {remoteYAML(entry("github.com", "'ä/*'", "fork", "github")), "path"},
-		"duplicate remote":      {remoteYAML(entry("github.com", "a/*", "fork", "github") + entry("GitHub.com", "A/*", "upstream", "github")), "duplicate"},
-	}
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) { loadErr(t, tc.y, tc.want) })
-	}
-}
-
-func TestProtectedBranches(t *testing.T) {
-	y := header + `remotes:
-  - host: github.com
-    path: a/*
-    role: fork
-    forge: github
-    protected_branches:
-      - release/*
-      - prod
-`
-	c := load(t, y)
-	r, ok := c.MatchRemote(remote.Info{Host: "github.com", Path: "a/b"})
-	if !ok {
-		t.Fatal("no match")
-	}
+// protected_fallback replaces the per-remote protected_branches.
+func TestProtectedFallbackGlobs(t *testing.T) {
+	c := load(t, header+v2+"protected_fallback:\n  - release/*\n  - prod\n")
 	for br, want := range map[string]bool{"release/1.0": true, "prod": true, "main": false, "release/a/b": false, "feat/x": false} {
-		if got := r.IsProtected(br); got != want {
-			t.Errorf("IsProtected(%q) = %v, want %v", br, got, want)
+		if got := c.ProtectedByName(br); got != want {
+			t.Errorf("ProtectedByName(%q) = %v, want %v", br, got, want)
 		}
 	}
-	// A malformed pattern in a hand-built Remote must fail closed.
-	if !(Remote{ProtectedBranches: []string{"["}}).IsProtected("anything") {
+	// A malformed pattern in a hand-built Config must fail closed.
+	if !(&Config{ProtectedFallback: []string{"["}}).ProtectedByName("anything") {
 		t.Fatal("malformed protected pattern must fail closed (protected)")
 	}
-	loadErr(t, header+`remotes:
-  - host: github.com
-    path: a/*
-    role: fork
-    forge: github
-    protected_branches:
-      - "[x"
-`, "protected_branches")
+	loadErr(t, header+v2+"protected_fallback:\n  - \"[x\"\n", "protected_fallback")
 }
 
 func TestUnknownKeysRejected(t *testing.T) {
@@ -446,12 +220,15 @@ func TestUnknownKeysRejected(t *testing.T) {
 		"top level":        sample + "bogus: 1\n",
 		"listen":           strings.Replace(sample, "admin_socket: /tmp/g.sock", "admin_socket: /tmp/g.sock\n  extra: 1", 1),
 		"approval":         strings.Replace(sample, "base_url: https://gate.example.com", "base_url: https://gate.example.com\n  extra: 1", 1),
-		"remote":           strings.Replace(sample, "role: fork\n", "role: fork\n    extra: 1\n", 1),
-		"rule":             withRules("  - tool: git_commit\n    tier: 0\n    extra: 1\n"),
-		"match typo":       withRules("  - tool: git_push\n    mach:\n      force: true\n    tier: 0\n"),
-		"match key":        withRules("  - tool: git_push\n    match:\n      forced: true\n    tier: 0\n"),
-		"profile":          sample + "  extra:\n    bogus: 1\n",
-		"profile rule key": sample + "  extra:\n    rules:\n      - tool: git_push\n        tier: 0\n        zzz: 1\n",
+		"rule":             withRules(ruleFor("git_commit", "0") + "    extra: 1\n"),
+		"match typo":       withRules("  - tier: 0\n    mach:\n      tools:\n        git_push: {}\n"),
+		"match key":        withRules("  - tier: 0\n    match:\n      tools:\n        git_push: {}\n      forced: true\n"),
+		"tool entry key":   withRules("  - tier: 0\n    match:\n      tools:\n        git_push:\n          arg: {force: true}\n"),
+		"old remotes":      sample + "remotes: []\n",
+		"old profiles":     sample + "profiles: {}\n",
+		"old mcp section":  sample + "mcp: {}\n",
+		"old rule tool":    withRules(ruleFor("git_commit", "0") + "    tool: git_commit\n"),
+		"old match fields": withRules("  - tier: 0\n    match:\n      role: fork\n      tools:\n        git_push: {}\n"),
 	}
 	for name, y := range cases {
 		t.Run(name, func(t *testing.T) { loadErr(t, y, "field") })
@@ -470,8 +247,9 @@ func TestMalformedYAMLRejected(t *testing.T) {
 func TestDuplicateAndMissingRequiredFields(t *testing.T) {
 	// duplicate YAML keys are an error, not last-wins
 	loadErr(t, sample+"audit_path: /other\n", "already defined")
-	loadErr(t, strings.Replace(sample, "role: fork\n", "role: fork\n    role: upstream\n", 1), "already defined")
-	loadErr(t, withRules("  - tool: git_push\n    tool: git_commit\n    tier: 0\n"), "already defined")
+	loadErr(t, strings.Replace(sample, "    tier: 1\n", "    tier: 1\n    tier: 2\n", 1), "already defined")
+	loadErr(t, withRules(ruleFor("git_push", "0")+"    name: a\n    name: b\n"), "already defined")
+	loadErr(t, withRules("  - tier: 0\n    match:\n      tools:\n        git_push:\n          args: {force: true, force: false}\n"), "already defined")
 	for _, key := range []string{"audit_path", "sessions_path"} {
 		y := ""
 		for _, l := range strings.SplitAfter(sample, "\n") {
@@ -487,23 +265,42 @@ func TestDuplicateAndMissingRequiredFields(t *testing.T) {
 }
 
 func TestRuleValidation(t *testing.T) {
-	loadErr(t, withRules("  - tier: 0\n"), "tool")
-	loadErr(t, withRules("  - tool: rm_rf\n    tier: 0\n"), "unknown tool")
-	loadErr(t, withRules("  - tool: git_push\n    match:\n      role: origin\n    tier: 0\n"), "role")
-	loadErr(t, sample+"  extra:\n    rules:\n      - tool: git_push\n        tier: 7\n", "tier")
-	loadErr(t, sample+"  extra2:\n    rules:\n      - tool: rm_rf\n        tier: 0\n", "unknown tool")
-	loadErr(t, sample+"  extra3:\n    rules:\n      - tool: git_push\n", "tier")
-	loadErr(t, sample+"  '':\n    rules: []\n", "profile")
+	loadErr(t, withRules("  - tier: 0\n"), "rule 0: match.tools needs at least one entry")
+	loadErr(t, withRules(ruleFor("git_commit", "0")+"  - tier: 0\n    match:\n      tools: {}\n"), "rule 1: match.tools")
+	loadErr(t, withRules("  - tier: 0\n    match:\n      tools:\n        git_push:\n          facts: {role: fork}\n"), `unknown fact "role"`)
+	loadErr(t, withRules("  - tier: 0\n    match:\n      tools:\n        git_push:\n          facts: {fork_exists: true}\n"), `unknown fact "fork_exists"`)
+	loadErr(t, withRules(ruleFor("git_push", "7")), "tier")
+	loadErr(t, withRules("  - match:\n      tools:\n        git_push: {}\n"), "rule 0: tier is required")
+	loadErr(t, withRules("  - tier: 0\n    match:\n      tools:\n        'git_(': {}\n"), "rule 0: tool pattern")
+	loadErr(t, withRules("  - tier: 0\n    match:\n      tools:\n        git_push:\n          args: {branch: ~}\n"), "branch needs at least one pattern")
+	loadErr(t, withRules("  - tier: 0\n    four_eyes: false\n    match:\n      tools:\n        git_push: {}\n"), "four_eyes only applies to pr_merge")
+}
+
+// The proxy denies a call whose argument name is a case variant of a policy
+// argument name, so two policy names differing only in case would make one of
+// them unreachable: Load rejects them, within one rule and across rules.
+func TestArgNamesDifferingInCaseRejected(t *testing.T) {
+	entry := func(tool, arg string) string {
+		return "  - tier: 0\n    match:\n      tools:\n        '" + tool + "':\n          args: {" + arg + ": a}\n"
+	}
+	loadErr(t, withRules(entry("mcp:a/x", "Dry_Run")+entry("mcp:a/y", "dry_run")), `rule 1 (mcp:a/y): argument names "Dry_Run" and "dry_run" differ only in case`)
+	loadErr(t, withRules("  - tier: 0\n    match:\n      tools:\n        'mcp:a/x':\n          args: {k: a, K: a}\n"), "differ only in case")
+	// The deny of a case variant does not depend on the server, so neither
+	// does this check (the old per-server mcp section allowed it across servers).
+	loadErr(t, withRules(entry("mcp:a/x", "K")+entry("mcp:b/x", "k")), "differ only in case")
+	// A git rule's argument names count too.
+	loadErr(t, withRules(entry("git_push", "force")+entry("mcp:a/x", "Force")), "differ only in case")
+	load(t, withRules(entry("mcp:a/x", "dry")+entry("mcp:a/y", "dry_run")+entry("mcp:a/z", "dry")))
 }
 
 func TestNotifyCommandValidation(t *testing.T) {
-	ok := header + goodRemotes + "notify_command:\n  - agent-notification\n  - --urgent\n"
+	ok := header + v2 + "notify_command:\n  - agent-notification\n  - --urgent\n"
 	c := load(t, ok)
 	if len(c.NotifyCommand) != 2 || c.NotifyCommand[0] != "agent-notification" {
 		t.Fatalf("notify_command lost: %v", c.NotifyCommand)
 	}
-	loadErr(t, header+goodRemotes+"notify_command:\n  - ''\n", "notify_command")
-	loadErr(t, header+goodRemotes+"notify_command:\n  - ok\n  - ''\n", "notify_command")
+	loadErr(t, header+v2+"notify_command:\n  - ''\n", "notify_command")
+	loadErr(t, header+v2+"notify_command:\n  - ok\n  - ''\n", "notify_command")
 }
 
 func TestBaseURLValidation(t *testing.T) {
@@ -566,10 +363,14 @@ func TestExampleConfigLoads(t *testing.T) {
 	if c.Limits.ToolCallsPerMinute != 120 || c.Limits.Tier2RequestsPerMinute != 6 {
 		t.Fatalf("example limits = %+v", c.Limits)
 	}
-	if got := c.Evaluate(Action{Tool: "git_push", Role: "fork"}).Tier; got != Tier1 {
+	push := func(protected string) Action {
+		return Action{Tool: "git_push", Args: map[string]string{"branch": "feat/x", "force": "false"},
+			Facts: facts(map[string]string{"repo": "github.com/cwrau/proj", "protected": protected, "has_own_fork": "false"})}
+	}
+	if got := c.Evaluate(push("false")).Tier; got != Tier1 {
 		t.Fatalf("example fork push: got %v, want 1", got)
 	}
-	if got := c.Evaluate(Action{Tool: "git_push", Role: "fork", Protected: true}).Tier; got != Tier2 {
+	if got := c.Evaluate(push("true")).Tier; got != Tier2 {
 		t.Fatalf("example protected push: got %v, want 2", got)
 	}
 }
@@ -584,7 +385,7 @@ func TestTierPtr(t *testing.T) {
 	if TierPtr(Tier1) == TierPtr(Tier1) {
 		t.Fatal("TierPtr must return distinct pointers")
 	}
-	c := &Config{Rules: []Rule{{Tool: "git_commit", Tier: TierPtr(Tier1)}}}
+	c := &Config{Rules: []Rule{ToolRule("git_commit", Tier1)}}
 	if got := c.Evaluate(Action{Tool: "git_commit"}).Tier; got != Tier1 {
 		t.Fatalf("hand-built rule: got %v, want 1", got)
 	}
@@ -595,22 +396,6 @@ func TestListenPortsCompareNumerically(t *testing.T) {
 	loadErr(t, withListen("0.0.0.0:08788", "127.0.0.1:8788"), "different")
 	loadErr(t, withListen("127.0.0.1:008788", "127.0.0.1:8788"), "different")
 	load(t, withListen("172.17.0.1:08787", "127.0.0.1:8788"))
-}
-
-func TestRemotePathGlobRejectsClassesAndEscapes(t *testing.T) {
-	for _, p := range []string{`'cwrau[^a]*'`, `'[a-z]/x'`, `'a]'`, `'a\*'`, `'cwrau\/x'`} {
-		y := header + "remotes:\n  - host: github.com\n    path: " + p + "\n    role: fork\n    forge: github\n"
-		loadErr(t, y, "not allowed")
-	}
-	// * and ? still work and stay within one segment.
-	y := header + "remotes:\n  - host: github.com\n    path: 'cwr?u/pro*'\n    role: fork\n    forge: github\n"
-	c := load(t, y)
-	if _, ok := c.MatchRemote(remote.Info{Host: "github.com", Path: "cwrau/project"}); !ok {
-		t.Fatal("? and * pattern did not match")
-	}
-	if _, ok := c.MatchRemote(remote.Info{Host: "github.com", Path: "cwr/u/project"}); ok {
-		t.Fatal("? crossed a separator")
-	}
 }
 
 func TestStatePathsMustBeAbsoluteAndClean(t *testing.T) {
@@ -637,7 +422,7 @@ func TestStatePathsMustBeAbsoluteAndClean(t *testing.T) {
 }
 
 func TestLimits(t *testing.T) {
-	mk := func(limits string) string { return header + goodRemotes + limits }
+	mk := func(limits string) string { return header + v2 + limits }
 	c := load(t, mk(""))
 	if c.Limits.ToolCallsPerMinute != 120 || c.Limits.Tier2RequestsPerMinute != 6 {
 		t.Fatalf("defaults wrong: %+v", c.Limits)
@@ -666,7 +451,7 @@ func TestLimits(t *testing.T) {
 }
 
 // baseWith is a valid config; extra top-level YAML is appended to it.
-func baseWith(extra string) string { return header + goodRemotes + extra }
+func baseWith(extra string) string { return header + v2 + extra }
 
 func TestStateDBDefaultsNextToSessionsPath(t *testing.T) {
 	cfg := load(t, baseWith(""))

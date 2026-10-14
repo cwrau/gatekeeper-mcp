@@ -66,6 +66,9 @@ type Options struct {
 	ConfigPath string
 	// Forges defaults to GitHub (gh) and GitLab (glab) through forge.OSRunner.
 	Forges map[string]forge.Forge
+	// Facts defaults to a forge.Gatherer over gh and glab (forge.OSRunner). A
+	// reload calls its Reset method, if it has one, to drop cached facts.
+	Facts forge.FactSource
 	// Git defaults to gitexec.OSRunner.
 	Git gitexec.Runner
 	// Notifier defaults to approval.ExecNotifier running the config's notify_command.
@@ -98,6 +101,7 @@ type app struct {
 	pool     *upstream.Pool
 	mgr      *approval.Manager
 	notifier approval.Notifier
+	facts    forge.FactSource
 
 	alertSem chan struct{}
 	bgMu     sync.Mutex
@@ -191,8 +195,12 @@ func RunWith(ctx context.Context, o Options) (err error) {
 			"gitlab": forge.GitLab{R: forge.OSRunner{}},
 		}
 	}
+	a.facts = o.Facts
+	if a.facts == nil {
+		a.facts = forge.NewGatherer(forge.OSRunner{})
+	}
 	deps := &tools.Deps{
-		Gate: g, Policy: a.policy, Git: git, Forges: forges, Sign: true, OnTamper: a.onTamper,
+		Gate: g, Policy: a.policy, Git: git, Forges: forges, Facts: a.facts, Sign: true, OnTamper: a.onTamper,
 	}
 
 	listen := Addrs{MCP: cfg.Listen.MCP, Approval: cfg.Listen.Approval, AdminSocket: cfg.Listen.AdminSocket}
@@ -490,9 +498,9 @@ func restartOnly(prev, next *policy.Config) []string {
 }
 
 // reload swaps in the config file's current content; an invalid file keeps
-// the previous config. Rules, remotes, profiles and repo_config_allow apply to
-// the next tool call; the settings listed by restartOnly need a restart (only
-// their names are logged, never values).
+// the previous config. Rules and repo_config_allow apply to the next tool
+// call, and the cached forge facts are dropped; the settings listed by
+// restartOnly need a restart (only their names are logged, never values).
 func (a *app) reload() error {
 	next, err := policy.Load(a.o.ConfigPath)
 	if err != nil {
@@ -503,6 +511,9 @@ func (a *app) reload() error {
 		slog.Warn("config reloaded, but these settings only take effect after a restart", "settings", strings.Join(changed, ","))
 	}
 	a.cfg.Store(next)
+	if r, ok := a.facts.(interface{ Reset() }); ok {
+		r.Reset()
+	}
 	slog.Info("config reloaded")
 	return nil
 }

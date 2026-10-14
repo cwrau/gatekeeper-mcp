@@ -236,7 +236,7 @@ func (px *proxy) call(ctx context.Context, sess session.Session, ref upstreamRef
 		Policy:  cfg,
 		Session: sess,
 		Tool:    full,
-		Action:  policy.Action{Tool: tool, Server: ref.name, Args: scalars, Profile: sess.Profile},
+		Action:  policy.Action{Tool: full, Args: scalars, Profile: sess.Profile},
 		Desc: approval.Desc{Tool: full, Facts: map[string]string{
 			"server": ref.name, "tool": tool, "arguments": pretty.String(),
 		}},

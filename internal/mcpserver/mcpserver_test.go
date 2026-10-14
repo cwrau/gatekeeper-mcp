@@ -32,7 +32,8 @@ import (
 	"github.com/cwrau/gatekeeper-mcp/internal/tools"
 )
 
-const yamlCfg = `
+// yamlHeader is the config without its policy part.
+const yamlHeader = `
 listen:
   mcp: 0.0.0.0:1
   approval: 127.0.0.1:2
@@ -41,17 +42,40 @@ approval:
   base_url: https://g
 audit_path: /a
 sessions_path: /s
-remotes:
-  - host: example.test
-    path: up/*
-    role: upstream
-    forge: github
-rules:
-  - tool: git_commit
-    tier: 0
-  - tool: pr_merge
-    tier: 2
 `
+
+const yamlCfg = yamlHeader + `version: 2
+rules:
+  - tier: 0
+    match:
+      tools:
+        git_commit: {}
+  - tier: 2
+    match:
+      tools:
+        pr_merge:
+          facts:
+            repo: 'example\.test/up/[^/]+'
+`
+
+// staticFacts is a forge.FactSource for the test repositories: every
+// example.test repository is a GitHub repository under its own name.
+type staticFacts struct{}
+
+func (staticFacts) Forge(context.Context, string) (string, error) { return "github", nil }
+
+func (staticFacts) Repo(_ context.Context, i remote.Info) (forge.RepoFacts, error) {
+	if i.Host != "example.test" {
+		return forge.RepoFacts{}, errors.New("unknown repo")
+	}
+	return forge.RepoFacts{Host: i.Host, Repo: i.Host + "/" + i.Path, Forge: "github", DefaultBranch: "main"}, nil
+}
+
+func (staticFacts) Protected(context.Context, remote.Info, string) (bool, error) {
+	return false, errors.New("unknown branch")
+}
+
+func (staticFacts) Forget(remote.Info) {}
 
 type notifier struct {
 	mu        sync.Mutex
@@ -262,7 +286,7 @@ func setup(t *testing.T) *env {
 	e.forge = newFakeForge()
 	e.deps = &tools.Deps{
 		Gate: g, Policy: func() *policy.Config { return cfg }, Git: gitexec.OSRunner{},
-		Forges: map[string]forge.Forge{"github": e.forge}, Sign: false,
+		Forges: map[string]forge.Forge{"github": e.forge}, Facts: staticFacts{}, Sign: false,
 	}
 	e.srv = httptest.NewServer(Handler(e.deps, e.store))
 	t.Cleanup(e.srv.Close)

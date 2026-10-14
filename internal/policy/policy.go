@@ -12,14 +12,11 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
-
-	"github.com/cwrau/gatekeeper-mcp/internal/remote"
 )
 
 type Tier int
@@ -76,70 +73,6 @@ func (t *Tier) UnmarshalYAML(n *yaml.Node) error {
 	return nil
 }
 
-type Action struct {
-	Tool, Profile, Role, Server  string
-	Args                         map[string]string
-	Protected, Force, ForkExists bool
-}
-
-// Decision is the outcome of Evaluate. Its zero value is Tier0, the most
-// permissive tier: callers must never construct a bare Decision as a default.
-type Decision struct {
-	Tier   Tier
-	Reason string
-}
-
-type Remote struct {
-	Host              string   `yaml:"host"`
-	Path              string   `yaml:"path"`
-	Role              string   `yaml:"role"`
-	Forge             string   `yaml:"forge"`
-	FourEyes          *bool    `yaml:"four_eyes"`
-	ProtectedBranches []string `yaml:"protected_branches"`
-}
-
-func (r Remote) FourEyesRequired() bool { return r.FourEyes == nil || *r.FourEyes }
-
-// IsProtected reports whether branch matches a protected pattern (default
-// main and master). A malformed pattern fails closed: the branch is protected.
-func (r Remote) IsProtected(branch string) bool {
-	pats := r.ProtectedBranches
-	if len(pats) == 0 {
-		pats = []string{"main", "master"}
-	}
-	for _, p := range pats {
-		ok, err := path.Match(p, branch)
-		if err != nil || ok {
-			return true
-		}
-	}
-	return false
-}
-
-type Match struct {
-	Role       string `yaml:"role"`
-	Protected  *bool  `yaml:"protected"`
-	Force      *bool  `yaml:"force"`
-	ForkExists *bool  `yaml:"fork_exists"`
-}
-
-// Rule maps a tool plus optional match conditions to a tier. Tier is a pointer
-// because the zero Tier is Tier0, the most permissive: a missing tier must
-// not silently allow, so it has to be detectable. Load rejects rules without
-// one; build values in Go with TierPtr.
-type Rule struct {
-	Tool  string `yaml:"tool"`
-	Match Match  `yaml:"match"`
-	Tier  *Tier  `yaml:"tier"`
-}
-
-// TierPtr returns a pointer to t, for building Rule values.
-func TierPtr(t Tier) *Tier { return &t }
-
-type Profile struct {
-	Rules []Rule `yaml:"rules"`
-}
-
 type Config struct {
 	NotifyCommand []string `yaml:"notify_command"`
 	AuditPath     string   `yaml:"audit_path"`
@@ -160,17 +93,14 @@ type Config struct {
 		ToolCallsPerMinute     Int `yaml:"tool_calls_per_minute"`
 		Tier2RequestsPerMinute Int `yaml:"tier2_requests_per_minute"`
 	} `yaml:"limits"`
-	RepoConfigAllow []string             `yaml:"repo_config_allow"`
-	Remotes         []Remote             `yaml:"remotes"`
-	Rules           []Rule               `yaml:"rules"`
-	Profiles        map[string]Profile   `yaml:"profiles"`
-	Upstreams       UpstreamSettings     `yaml:"upstreams"`
-	MCP             map[string]MCPServer `yaml:"mcp"`
-}
-
-var knownTools = map[string]bool{
-	"git_commit": true, "git_push": true, "git_fetch": true,
-	"pr_create": true, "pr_comment": true, "pr_merge": true,
+	RepoConfigAllow   []string         `yaml:"repo_config_allow"`
+	Upstreams         UpstreamSettings `yaml:"upstreams"`
+	Version           Int              `yaml:"version"`
+	Default           *Tier            `yaml:"default"`
+	MCPDefault        *Tier            `yaml:"mcp_default"`
+	FourEyes          *bool            `yaml:"four_eyes"`
+	ProtectedFallback []string         `yaml:"protected_fallback"`
+	Rules             []Rule           `yaml:"rules"`
 }
 
 const (
@@ -205,6 +135,22 @@ func Load(file string) (*Config, error) {
 	data, err := os.ReadFile(file)
 	if err != nil {
 		return nil, err
+	}
+	// The version gate runs before the strict decode, so an old file gets this
+	// explanation instead of "field remotes not found". An empty document falls
+	// through to the strict decode, which reports it.
+	var probe struct {
+		Version *int `yaml:"version"`
+	}
+	if err := yaml.Unmarshal(data, &probe); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", file, err)
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", file, err)
+	}
+	if doc.Kind != 0 && (probe.Version == nil || *probe.Version != 2) {
+		return nil, fmt.Errorf("%s: the config needs `version: 2`. This gatekeeper only reads the policy v2 format: the remotes, profiles and mcp sections and the per-rule tool, role and fork_exists keys were replaced by rules with match.tools, args and facts (see README \"Policy\" and examples/gatekeeper.yaml)", file)
 	}
 	var c Config
 	dec := yaml.NewDecoder(bytes.NewReader(data))
@@ -289,40 +235,6 @@ func bindsOverlap(a, b string) bool {
 	return ipa != nil && ipb != nil && ipa.Equal(ipb)
 }
 
-func validateRemoteHost(h string) error {
-	if h == "" {
-		return errors.New("host is required")
-	}
-	for i := 0; i < len(h); i++ {
-		if h[i] <= ' ' || h[i] >= 0x7f || strings.IndexByte("/\\@?#*[]%", h[i]) >= 0 {
-			return fmt.Errorf("host %q contains an invalid character", h)
-		}
-	}
-	if strings.Count(h, ":") > 1 {
-		return fmt.Errorf("host %q: more than one ':'", h)
-	}
-	name, port, hasPort := strings.Cut(h, ":")
-	if name == "" {
-		return fmt.Errorf("host %q: empty host name", h)
-	}
-	if hasPort {
-		n, err := strconv.ParseUint(port, 10, 16)
-		if err != nil || n == 0 {
-			return fmt.Errorf("host %q: port must be a number between 1 and 65535", h)
-		}
-	}
-	return nil
-}
-
-func isPrintableASCII(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if s[i] < 0x20 || s[i] >= 0x7f {
-			return false
-		}
-	}
-	return true
-}
-
 func (c *Config) validate() error {
 	for name, v := range map[string]string{
 		"listen.mcp": c.Listen.MCP, "listen.approval": c.Listen.Approval,
@@ -399,131 +311,18 @@ func (c *Config) validate() error {
 			return fmt.Errorf("notify_command[%d] must not be empty", i)
 		}
 	}
-	if len(c.Remotes) == 0 {
-		return errors.New("remotes: at least one remote is required")
+	for i := range c.Rules {
+		if err := c.Rules[i].compile(fmt.Sprintf("rule %d", i)); err != nil {
+			return err
+		}
 	}
-	seen := map[string]bool{}
-	for i := range c.Remotes {
-		r := &c.Remotes[i]
-		r.Host = strings.ToLower(r.Host)
-		r.Path = strings.ToLower(r.Path)
-		if err := validateRemoteHost(r.Host); err != nil {
-			return fmt.Errorf("remotes[%d]: %w", i, err)
-		}
-		if r.Path == "" || !isPrintableASCII(r.Path) {
-			return fmt.Errorf("remotes[%d] %s: path is required and must be printable ASCII", i, r.Host)
-		}
-		// Only * and ? plus literals: path.Match character classes and escapes
-		// can match across "/", which would defeat the one-segment rule of *.
-		if strings.ContainsAny(r.Path, "[]\\") {
-			return fmt.Errorf("remotes[%d] %s: path pattern %q: [, ] and \\ are not allowed (only * and ?)", i, r.Host, r.Path)
-		}
-		if r.Role != "fork" && r.Role != "upstream" {
-			return fmt.Errorf("remotes[%d] %s/%s: role must be fork or upstream", i, r.Host, r.Path)
-		}
-		if r.Forge != "github" && r.Forge != "gitlab" {
-			return fmt.Errorf("remotes[%d] %s/%s: forge must be github or gitlab", i, r.Host, r.Path)
-		}
-		for _, p := range r.ProtectedBranches {
-			if _, err := path.Match(p, ""); err != nil {
-				return fmt.Errorf("remotes[%d] %s/%s: invalid protected_branches pattern %q: %w", i, r.Host, r.Path, p, err)
-			}
-		}
-		key := r.Host + "/" + r.Path
-		if seen[key] {
-			return fmt.Errorf("remotes[%d]: duplicate remote %s", i, key)
-		}
-		seen[key] = true
-	}
-	check := func(rules []Rule) error {
-		for i, r := range rules {
-			if r.Tool == "" {
-				return fmt.Errorf("rule %d: tool is required", i)
-			}
-			if !knownTools[r.Tool] {
-				return fmt.Errorf("unknown tool %q in rule %d", r.Tool, i)
-			}
-			if r.Tier == nil {
-				return fmt.Errorf("rule %d (%s): tier is required", i, r.Tool)
-			}
-			if role := r.Match.Role; role != "" && role != "fork" && role != "upstream" {
-				return fmt.Errorf("rule %d (%s): match.role must be fork or upstream, got %q", i, r.Tool, role)
-			}
-		}
-		return nil
-	}
-	if err := check(c.Rules); err != nil {
+	if err := checkArgCase(c.Rules); err != nil {
 		return err
 	}
-	for name, p := range c.Profiles {
-		if name == "" {
-			return errors.New("profile name must not be empty")
-		}
-		if err := check(p.Rules); err != nil {
-			return fmt.Errorf("profile %s: %w", name, err)
+	for _, p := range c.ProtectedFallback {
+		if _, err := path.Match(p, ""); err != nil {
+			return fmt.Errorf("protected_fallback: invalid pattern %q: %w", p, err)
 		}
 	}
-	return c.validateMCP()
-}
-
-func (m Match) matches(a Action) bool {
-	if m.Role != "" && m.Role != a.Role {
-		return false
-	}
-	for _, pair := range []struct {
-		want *bool
-		got  bool
-	}{{m.Protected, a.Protected}, {m.Force, a.Force}, {m.ForkExists, a.ForkExists}} {
-		if pair.want != nil && *pair.want != pair.got {
-			return false
-		}
-	}
-	return true
-}
-
-// Evaluate returns the tier of the first matching rule, profile rules before
-// global rules. No match, or a named profile that does not exist, is Deny.
-func (c *Config) Evaluate(a Action) Decision {
-	if a.Server != "" {
-		return c.evaluateMCP(a)
-	}
-	var lists [][]Rule
-	if a.Profile != "" {
-		p, ok := c.Profiles[a.Profile]
-		if !ok {
-			return Decision{Tier: Deny, Reason: "unknown profile " + strconv.Quote(a.Profile)}
-		}
-		lists = append(lists, p.Rules)
-	}
-	lists = append(lists, c.Rules)
-	for _, rules := range lists {
-		for _, r := range rules {
-			if r.Tool == a.Tool && r.Match.matches(a) {
-				if r.Tier == nil {
-					return Decision{Tier: Deny, Reason: "rule for " + r.Tool + " has no tier"}
-				}
-				return Decision{Tier: *r.Tier, Reason: "matched rule for " + r.Tool}
-			}
-		}
-	}
-	return Decision{Tier: Deny, Reason: "no policy rule matches " + strconv.Quote(a.Tool)}
-}
-
-// MatchRemote returns the first configured remote whose host equals info.Host
-// exactly (ports are part of the host) and whose path glob matches info.Path.
-// Paths with empty segments never match.
-func (c *Config) MatchRemote(info remote.Info) (Remote, bool) {
-	if slices.Contains(strings.Split(info.Path, "/"), "") {
-		return Remote{}, false
-	}
-	for _, r := range c.Remotes {
-		if strings.ToLower(r.Host) != info.Host {
-			continue
-		}
-		ok, err := path.Match(strings.ToLower(r.Path), info.Path)
-		if err == nil && ok {
-			return r, true
-		}
-	}
-	return Remote{}, false
+	return nil
 }

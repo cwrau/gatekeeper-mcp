@@ -76,7 +76,7 @@ type env struct {
 }
 
 func rules(tier policy.Tier) *policy.Config {
-	return &policy.Config{Rules: []policy.Rule{{Tool: "t", Tier: policy.TierPtr(tier)}}}
+	return &policy.Config{Rules: []policy.Rule{policy.ToolRule("t", tier)}}
 }
 
 func newEnv(t *testing.T, tier policy.Tier, timeout time.Duration) *env {
@@ -193,7 +193,9 @@ func TestMissingPolicyOrBadTierDenies(t *testing.T) {
 		"tier 3":          func(g *Gate) { c := rules(policy.Tier(3)); g.Policy = func() *policy.Config { return c } },
 		"tier -2":         func(g *Gate) { c := rules(policy.Tier(-2)); g.Policy = func() *policy.Config { return c } },
 		"rule without tier": func(g *Gate) {
-			c := &policy.Config{Rules: []policy.Rule{{Tool: "t"}}}
+			r := policy.ToolRule("t", policy.Tier0)
+			r.Tier = nil
+			c := &policy.Config{Rules: []policy.Rule{r}}
 			g.Policy = func() *policy.Config { return c }
 		},
 	} {

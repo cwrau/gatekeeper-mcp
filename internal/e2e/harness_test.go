@@ -1,7 +1,8 @@
 // Package e2e runs the whole gatekeeper (app.RunWith) against real git repos,
 // the real admin socket, the real MCP transport and the real approval page.
-// Only the forges and the notifier are fakes; remotes are local bare repos
-// reached through url.insteadOf in a test-controlled ~/.gitconfig.
+// Only the forges, the forge facts and the notifier are fakes; remotes are
+// local bare repos reached through url.insteadOf in a test-controlled
+// ~/.gitconfig.
 package e2e
 
 import (
@@ -76,6 +77,7 @@ type world struct {
 	socket           string
 	notif            *recNotifier
 	gh               *fakeForge
+	facts            *e2eFacts
 	logs             *syncBuf
 
 	secretsMu sync.Mutex
@@ -163,6 +165,52 @@ func hostGit(dir string, args ...string) *exec.Cmd {
 	return cmd
 }
 
+// The world's repositories as the forge reports them: proj under the example's
+// own namespace is a fork of the upstream proj, which has that fork.
+const (
+	forkRepo     = "github.com/cwrau/proj"
+	upstreamRepo = "github.com/example-upstream-org/proj"
+)
+
+// e2eFacts is the forge.FactSource of the world: fixed repository facts, and
+// no branch protection answer (the protected_fallback decides).
+type e2eFacts struct {
+	mu    sync.Mutex
+	repos map[string]forge.RepoFacts
+}
+
+func newE2EFacts() *e2eFacts {
+	return &e2eFacts{repos: map[string]forge.RepoFacts{
+		forkRepo: {Host: "github.com", Repo: forkRepo, Owner: "cwrau", Forge: "github", IsFork: true,
+			Parent: upstreamRepo, OwnFork: true, DefaultBranch: "main"},
+		upstreamRepo: {Host: "github.com", Repo: upstreamRepo, Owner: "example-upstream-org", Forge: "github",
+			HasOwnFork: true, DefaultBranch: "main"},
+	}}
+}
+
+func (f *e2eFacts) Forge(_ context.Context, host string) (string, error) {
+	if host != "github.com" {
+		return "", errors.New("no authenticated gh or glab login for " + host)
+	}
+	return "github", nil
+}
+
+func (f *e2eFacts) Repo(_ context.Context, i remote.Info) (forge.RepoFacts, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	rf, ok := f.repos[i.Host+"/"+i.Path]
+	if !ok {
+		return forge.RepoFacts{}, errors.New("repository not found")
+	}
+	return rf, nil
+}
+
+func (f *e2eFacts) Protected(context.Context, remote.Info, string) (bool, error) {
+	return false, errors.New("branch protection unknown")
+}
+
+func (f *e2eFacts) Forget(remote.Info) {}
+
 type cfgOverride func(m map[string]any)
 
 func withTimeout(d string) cfgOverride {
@@ -184,6 +232,7 @@ func newWorld(t *testing.T) *world {
 		socket:       filepath.Join(root, "run", "gatekeeper", "admin.sock"),
 		notif:        &recNotifier{},
 		gh:           newFakeForge(),
+		facts:        newE2EFacts(),
 	}
 	// Registered first, so it runs after every server of the test has stopped.
 	t.Cleanup(w.assertNoSecretsLogged)
@@ -302,6 +351,7 @@ func (w *world) options() app.Options {
 	return app.Options{
 		ConfigPath: w.cfgPath,
 		Forges:     map[string]forge.Forge{"github": w.gh, "gitlab": w.gh},
+		Facts:      w.facts,
 		Notifier:   w.notif,
 		Listen:     &app.Addrs{MCP: "127.0.0.1:0", Approval: "127.0.0.1:0", AdminSocket: w.socket},
 	}

@@ -110,8 +110,9 @@ type proxyEnv struct {
 }
 
 // setupProxy starts a gatekeeper handler with a pool whose "fake" upstream is
-// served in memory. mcpYAML is appended to the base test config (top-level
-// keys such as "mcp:"). The fake upstream is registered for session A only.
+// served in memory. mcpYAML is the policy part of the config (version: 2 and
+// the rules) appended to the base test config. The fake upstream is
+// registered for session A only.
 //
 // tweak, if given, adjusts the gate (for example its rate limits) before the
 // handler starts serving.
@@ -139,7 +140,7 @@ func setupProxy(t *testing.T, mcpYAML string, tweak ...func(*gate.Gate)) *proxyE
 	t.Cleanup(pool.Close)
 
 	cfgPath := filepath.Join(e.root, "proxy.yaml")
-	mustWrite(t, cfgPath, yamlCfg+"\n"+mcpYAML)
+	mustWrite(t, cfgPath, yamlHeader+mcpYAML)
 	cfg, err := policy.Load(cfgPath)
 	if err != nil {
 		t.Fatal(err)
@@ -190,7 +191,7 @@ func toolNames(t *testing.T, cs *mcp.ClientSession) []string {
 	return out
 }
 
-const tier0Echo = "mcp:\n  fake:\n    rules:\n      - tool: echo\n        tier: 0\n      - tool: big\n        tier: 0\n"
+const tier0Echo = "version: 2\nrules:\n  - tier: 0\n    match:\n      tools:\n        'mcp:fake/echo': {}\n        'mcp:fake/big': {}\n"
 
 func TestProxyListsToolsWithTheUpstreamSchema(t *testing.T) {
 	p := setupProxy(t, tier0Echo)
@@ -229,7 +230,7 @@ func TestProxyTier0CallRunsAtOnce(t *testing.T) {
 }
 
 func TestProxyUnmatchedToolIsTier2AndRunsOnlyAfterApproval(t *testing.T) {
-	p := setupProxy(t, "mcp:\n  fake:\n    rules: []\n")
+	p := setupProxy(t, "version: 2\n")
 	cs := p.connectPath(t, "/mcp/fake", p.tokA)
 	type result struct {
 		res *mcp.CallToolResult
@@ -279,7 +280,7 @@ func TestProxyUnmatchedToolIsTier2AndRunsOnlyAfterApproval(t *testing.T) {
 }
 
 func TestProxyDeniedApprovalNeverReachesTheUpstream(t *testing.T) {
-	p := setupProxy(t, "mcp:\n  fake:\n    rules: []\n")
+	p := setupProxy(t, "version: 2\n")
 	cs := p.connectPath(t, "/mcp/fake", p.tokA)
 	done := make(chan *mcp.CallToolResult, 1)
 	go func() {
@@ -300,7 +301,7 @@ func TestProxyDeniedApprovalNeverReachesTheUpstream(t *testing.T) {
 }
 
 func TestProxyDenyRuleHidesTheToolAndRefusesTheCall(t *testing.T) {
-	p := setupProxy(t, "mcp:\n  fake:\n    rules:\n      - tool: secret_*\n        tier: deny\n      - tool: echo\n        tier: 0\n")
+	p := setupProxy(t, "version: 2\nrules:\n  - tier: deny\n    match:\n      tools:\n        'mcp:fake/secret_.*': {}\n  - tier: 0\n    match:\n      tools:\n        'mcp:fake/echo': {}\n")
 	cs := p.connectPath(t, "/mcp/fake", p.tokA)
 	for _, n := range toolNames(t, cs) {
 		if n == "secret_tool" {
@@ -317,7 +318,7 @@ func TestProxyDenyRuleHidesTheToolAndRefusesTheCall(t *testing.T) {
 }
 
 func TestProxyArgumentRules(t *testing.T) {
-	p := setupProxy(t, "mcp:\n  fake:\n    default: deny\n    rules:\n      - tool: echo\n        args:\n          text: [ok*, fine]\n        tier: 0\n")
+	p := setupProxy(t, "version: 2\nmcp_default: deny\nrules:\n  - tier: 0\n    match:\n      tools:\n        'mcp:fake/echo':\n          args: {text: ['ok.*', fine]}\n")
 	cs := p.connectPath(t, "/mcp/fake", p.tokA)
 	if res := p.callEcho(t, cs, "ok-1"); res.IsError {
 		t.Fatalf("matching argument was refused: %q", textOf(res))
@@ -498,8 +499,8 @@ func (p *proxyEnv) checkAuditClean(t *testing.T) {
 }
 
 func TestProxyAuditHasNoArgumentValuesOnAnyPath(t *testing.T) {
-	const tier2 = "mcp:\n  fake:\n    rules: []\n"
-	const deny = "mcp:\n  fake:\n    rules:\n      - tool: echo\n        tier: deny\n"
+	const tier2 = "version: 2\n"
+	const deny = "version: 2\nrules:\n  - tier: deny\n    match:\n      tools:\n        'mcp:fake/echo': {}\n"
 	cases := []struct {
 		name  string
 		yaml  string
@@ -608,7 +609,7 @@ func TestProxyRefusesAmbiguousArguments(t *testing.T) {
 }
 
 func TestProxyTier1NotificationCarriesNoArgumentValues(t *testing.T) {
-	p := setupProxy(t, "mcp:\n  fake:\n    rules:\n      - tool: echo\n        tier: 1\n")
+	p := setupProxy(t, "version: 2\nrules:\n  - tier: 1\n    match:\n      tools:\n        'mcp:fake/echo': {}\n")
 	cs := p.connectPath(t, "/mcp/fake", p.tokA)
 	if res := p.callEcho(t, cs, proxySentinel); res.IsError {
 		t.Fatalf("call failed: %q", textOf(res))
@@ -623,7 +624,7 @@ func TestProxyTier1NotificationCarriesNoArgumentValues(t *testing.T) {
 }
 
 func TestProxyRefusesInvalidUpstreamToolNames(t *testing.T) {
-	p := setupProxy(t, "mcp:\n  fake:\n    default: 0\n")
+	p := setupProxy(t, "version: 2\nrules:\n  - tier: 0\n    match:\n      tools:\n        'mcp:fake/.*': {}\n")
 	bad := []string{"a/b", "evil\u200bname", strings.Repeat("a", 129)}
 	for _, n := range bad {
 		p.srvUp.AddTool(&mcp.Tool{Name: n, InputSchema: objSchema()},

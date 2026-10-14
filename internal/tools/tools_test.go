@@ -49,7 +49,8 @@ func TestCommitThenPushTier1(t *testing.T) {
 		t.Fatalf("pushed %q, want %q", got, want)
 	}
 	r := f.lastRecord(t, "git_push")
-	if r.Decision != "executed" || r.Tier != "1" || r.Facts["url"] != "example.test/me/proj" || r.Facts["protected"] != "false" ||
+	if r.Decision != "executed" || r.Tier != "1" || r.Facts["url"] != "example.test/me/proj" || r.Facts["policy.fact.protected"] != "false" ||
+		r.Facts["policy.rule"] != "our fork" || r.Facts["policy.fact.own_fork"] != "true" ||
 		r.Facts["commit"] != sh(t, f.hostDir, "rev-parse", "HEAD") {
 		t.Fatalf("push audit = %+v", r)
 	}
@@ -103,7 +104,7 @@ func TestPushProtectedBranchNeedsApproval(t *testing.T) {
 	if got := execGit(f.bare, "rev-parse", "--verify", "refs/heads/main"); got != head {
 		t.Fatalf("approved push landed %q, want %q", got, head)
 	}
-	if r := f.lastRecord(t, "git_push"); r.Tier != "2" || r.Facts["protected"] != "true" || r.Decision != "executed" {
+	if r := f.lastRecord(t, "git_push"); r.Tier != "2" || r.Facts["policy.fact.protected"] != "true" || r.Decision != "executed" {
 		t.Fatalf("audit = %+v", r)
 	}
 }
@@ -132,9 +133,9 @@ func TestForcePushNeedsApproval(t *testing.T) {
 	}
 }
 
-// ForkExists comes from the policy (a fork remote on the same host), so the
+// has_own_fork comes from the forge, never from the repository, so the
 // sandbox cannot lower the tier by deleting its fork remote.
-func TestPushUpstreamTiersFollowForkExists(t *testing.T) {
+func TestPushUpstreamTiersFollowHasOwnFork(t *testing.T) {
 	f := newFixture(t)
 	f.commitOnBranch(t, "feat/x")
 	for _, removeFork := range []bool{false, true} {
@@ -146,7 +147,8 @@ func TestPushUpstreamTiersFollowForkExists(t *testing.T) {
 			t.Fatalf("upstream push (fork remote removed: %v): err = %v", removeFork, err)
 		}
 		f.assertErrPathFree(t, err)
-		if r := f.assertDeniedAudit(t, "git_push", "matched rule"); r.Tier != "deny" || r.Facts["role"] != "upstream" {
+		if r := f.assertDeniedAudit(t, "git_push", "matched upstream with our own fork"); r.Tier != "deny" || r.Facts["url"] != upstreamRepo ||
+			r.Facts["policy.fact.has_own_fork"] != "true" || r.Facts["policy.fact.repo"] != upstreamRepo {
 			t.Fatalf("audit = %+v", r)
 		}
 	}
@@ -154,12 +156,12 @@ func TestPushUpstreamTiersFollowForkExists(t *testing.T) {
 		t.Fatalf("denied push notified or ran git: %v", f.runner.subcommands())
 	}
 
-	// The policy's fork lives on another host: no fork on this host, the upstream tier applies.
-	for i := range f.cfg.Remotes {
-		if f.cfg.Remotes[i].Role == "fork" {
-			f.cfg.Remotes[i].Host = "other.test"
-		}
-	}
+	// The forge reports no fork of ours: the upstream tier applies.
+	f.facts.set(func(ff *fakeFacts) {
+		up := ff.repos[upstreamRepo]
+		up.HasOwnFork = false
+		ff.repos[upstreamRepo] = up
+	})
 	done := make(chan error, 1)
 	go func() {
 		_, err := f.deps.GitPush(bg(), f.sess, PushInput{RepoPath: "/workspace", Remote: "origin", Branch: "feat/x"})
@@ -493,14 +495,24 @@ func TestSwappedRemoteURLIsDenied(t *testing.T) {
 			f.commitOnBranch(t, "feat/x")
 			sh(t, f.hostDir, "remote", "set-url", "fork", url)
 			_, err := f.deps.GitPush(bg(), f.sess, PushInput{RepoPath: "/workspace", Remote: "fork", Branch: "feat/x"})
-			if !errors.Is(err, gate.ErrRejected) || !(strings.Contains(err.Error(), "allowlist") || strings.Contains(err.Error(), "unsupported URL")) {
+			// A parseable URL no rule allows gets the default (deny); others are
+			// rejected before the policy.
+			parsed := !strings.Contains(url, "::") && strings.HasPrefix(url, "https://")
+			switch {
+			case parsed && (!errors.Is(err, gate.ErrDenied) || !strings.Contains(err.Error(), "no policy rule matches git_push; default")):
+				t.Fatalf("err = %v", err)
+			case !parsed && (!errors.Is(err, gate.ErrRejected) || !strings.Contains(err.Error(), "unsupported URL")):
 				t.Fatalf("err = %v", err)
 			}
 			f.assertErrPathFree(t, err)
 			if f.runner.n.Load() != 0 {
 				t.Fatal("git ran")
 			}
-			f.assertDeniedAudit(t, "git_push", "remote")
+			if parsed {
+				f.assertDeniedAudit(t, "git_push", "default")
+			} else {
+				f.assertDeniedAudit(t, "git_push", "remote")
+			}
 		})
 	}
 }
@@ -684,16 +696,18 @@ func TestPrepareErrorsAreContainerized(t *testing.T) {
 	f.assertErrPathFree(t, err)
 }
 
+// Profiles are a fact now: a rule can deny a session's profile.
 func TestPolicyDenialsAreAudited(t *testing.T) {
 	f := newFixture(t)
+	f.prependRules(t, "  - name: profile nope may not commit\n    tier: deny\n    match:\n      tools:\n        git_commit:\n          facts: {profile: nope}\n")
 	f.sess.Profile = "nope"
 	f.stageFile(t, "a")
 	_, err := f.deps.GitCommit(bg(), f.sess, CommitInput{RepoPath: "/workspace", Message: "feat: a"})
-	if !errors.Is(err, gate.ErrDenied) || !strings.Contains(err.Error(), "unknown profile") {
+	if !errors.Is(err, gate.ErrDenied) || !strings.Contains(err.Error(), "matched profile nope may not commit") {
 		t.Fatalf("err = %v", err)
 	}
 	f.assertErrPathFree(t, err)
-	if r := f.assertDeniedAudit(t, "git_commit", "unknown profile"); r.Facts["repo"] != f.hostDir {
+	if r := f.assertDeniedAudit(t, "git_commit", "profile nope may not commit"); r.Facts["repo"] != f.hostDir || r.Facts["policy.fact.profile"] != "nope" {
 		t.Fatalf("audit = %+v", r)
 	}
 	if f.runner.n.Load() != 0 {
@@ -881,10 +895,7 @@ func TestPRMergeApprovalWithdrawnAfterApproval(t *testing.T) {
 func TestPRMergeFourEyesOverride(t *testing.T) {
 	f := newFixture(t)
 	f.forge.review.Approvers = nil
-	off := false
-	for i := range f.cfg.Remotes {
-		f.cfg.Remotes[i].FourEyes = &off
-	}
+	f.prependRules(t, "  - tier: 2\n    four_eyes: false\n    match:\n      tools:\n        pr_merge: {}\n")
 	done := mergeAsync(f, PRMergeInput{RepoPath: "/workspace", Remote: "origin", Number: 7, Method: "squash"})
 	id := f.approvalID(t)
 	if v := f.mgr.PendingViews(); len(v) != 1 || v[0].Desc.Facts["four_eyes"] != "false" {
@@ -905,6 +916,307 @@ func TestPRMergeFourEyesOverride(t *testing.T) {
 	f.forge.mu.Unlock()
 	if _, err := f.deps.PRMerge(bg(), f.sess, PRMergeInput{RepoPath: "/workspace", Remote: "origin", Number: 7, Method: "squash"}); !errors.Is(err, gate.ErrRejected) || !strings.Contains(err.Error(), "head commit unknown") {
 		t.Fatalf("override without head sha: %v", err)
+	}
+}
+
+// ---------------------------------------------------------------- policy v2: rules, args and gathered facts
+
+// pushAsync runs a push in the background, for calls that wait for approval.
+func pushAsync(f *fixture, in PushInput) chan error {
+	done := make(chan error, 1)
+	go func() {
+		_, err := f.deps.GitPush(bg(), f.sess, in)
+		done <- err
+	}()
+	return done
+}
+
+// policyKeys returns the policy.* keys of facts, sorted.
+func policyKeys(facts map[string]string) []string {
+	var out []string
+	for k := range facts {
+		if strings.HasPrefix(k, "policy.") {
+			out = append(out, k)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// TestPushToAnUnlistedRepoIsDenied: the allowlist is "a rule must say yes".
+// The repository is even an own fork, but no rule names its namespace.
+func TestPushToAnUnlistedRepoIsDenied(t *testing.T) {
+	f := newFixture(t)
+	const stranger = "example.test/stranger/proj"
+	f.facts.set(func(ff *fakeFacts) {
+		ff.repos[stranger] = forge.RepoFacts{Host: "example.test", Repo: stranger, Owner: "stranger", Forge: "github",
+			IsFork: true, Parent: upstreamRepo, OwnFork: true, DefaultBranch: "main"}
+	})
+	f.commitOnBranch(t, "feat/x")
+	sh(t, f.hostDir, "remote", "add", "stranger", "https://"+stranger+".git")
+	_, err := f.deps.GitPush(bg(), f.sess, PushInput{RepoPath: "/workspace", Remote: "stranger", Branch: "feat/x"})
+	if !errors.Is(err, gate.ErrDenied) || !strings.Contains(err.Error(), "no policy rule matches git_push; default") {
+		t.Fatalf("err = %v", err)
+	}
+	f.assertErrPathFree(t, err)
+	if r := f.assertDeniedAudit(t, "git_push", "default"); r.Tier != "deny" || r.Facts["policy.rule"] != "default" || r.Facts["url"] != stranger {
+		t.Fatalf("audit = %+v", r)
+	}
+	if f.runner.n.Load() != 0 || len(f.notif.byKind("approval")) != 0 {
+		t.Fatalf("denied push ran git or asked for approval: %v", f.runner.subcommands())
+	}
+	// The same push to the listed fork goes through: the denial is the rule's.
+	if _, err := f.deps.GitPush(bg(), f.sess, PushInput{RepoPath: "/workspace", Remote: "fork", Branch: "feat/x"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestUnreachableForgeFallsThroughToDeny: when the forge cannot be asked, every
+// rule naming a gathered fact fails to match (not even a `false` matches), so
+// the push ends at the default.
+func TestUnreachableForgeFallsThroughToDeny(t *testing.T) {
+	f := newFixture(t)
+	// An unknown fact read as its zero value would make this rule allow the push.
+	f.prependRules(t, "  - name: not archived\n    tier: 0\n    match:\n      tools:\n        git_(push|fetch):\n          facts: {archived: false}\n")
+	f.facts.set(func(ff *fakeFacts) { ff.repoErr = errors.New("HTTP 403: API rate limit exceeded") })
+	f.commitOnBranch(t, "feat/x")
+	_, err := f.deps.GitPush(bg(), f.sess, PushInput{RepoPath: "/workspace", Remote: "fork", Branch: "feat/x"})
+	if !errors.Is(err, gate.ErrDenied) {
+		t.Fatalf("err = %v", err)
+	}
+	f.assertErrPathFree(t, err)
+	if r := f.assertDeniedAudit(t, "git_push", "default"); r.Facts["policy.rule"] != "default" {
+		t.Fatalf("audit = %+v", r)
+	}
+	if _, err := f.deps.GitFetch(bg(), f.sess, FetchInput{RepoPath: "/workspace", Remote: "fork"}); !errors.Is(err, gate.ErrDenied) {
+		t.Fatalf("fetch: err = %v", err)
+	}
+	f.assertDeniedAudit(t, "git_fetch", "default")
+	if f.runner.n.Load() != 0 || execGit(f.bare, "for-each-ref") != "" {
+		t.Fatalf("git ran although the policy denied: %v", f.runner.subcommands())
+	}
+	if calls, _ := f.facts.state(); calls == 0 {
+		t.Fatal("the forge was never asked")
+	}
+}
+
+// TestProtectedFallsBackToTheBranchName: when the forge cannot say whether a
+// branch is protected, protected_fallback (default main, master) decides.
+func TestProtectedFallsBackToTheBranchName(t *testing.T) {
+	f := newFixture(t)
+	f.facts.set(func(ff *fakeFacts) { ff.protErr = errors.New("HTTP 502") })
+	head := f.commitOnBranch(t, "main")
+	done := pushAsync(f, PushInput{RepoPath: "/workspace", Remote: "fork", Branch: "main"})
+	id := f.approvalID(t)
+	if v := f.mgr.PendingViews(); len(v) != 1 || v[0].Desc.Facts["commit"] != head ||
+		v[0].Desc.Facts["policy.rule"] != "protected branches need a human" || v[0].Desc.Facts["policy.fact.protected"] != "true" {
+		t.Fatalf("pending = %+v", v)
+	}
+	if err := f.mgr.DecideID(id, false, "admin-cli"); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, gate.ErrApprovalDenied) {
+		t.Fatalf("main: err = %v", err)
+	}
+
+	sh(t, f.hostDir, "switch", "-q", "-c", "feature/x")
+	if _, err := f.deps.GitPush(bg(), f.sess, PushInput{RepoPath: "/workspace", Remote: "fork", Branch: "feature/x"}); err != nil {
+		t.Fatalf("feature/x: %v", err)
+	}
+	if r := f.lastRecord(t, "git_push"); r.Decision != "executed" || r.Tier != "1" || r.Facts["policy.fact.protected"] != "false" {
+		t.Fatalf("feature/x audit = %+v", r)
+	}
+
+	// The forge's answer, when there is one, wins over the branch name.
+	f.facts.set(func(ff *fakeFacts) {
+		ff.protErr = nil
+		ff.protected[forkRepo+"#feature/x"] = true
+	})
+	done = pushAsync(f, PushInput{RepoPath: "/workspace", Remote: "fork", Branch: "feature/x"})
+	ids := f.approvalIDs(t, 2)
+	if err := f.mgr.DecideID(ids[1], false, "admin-cli"); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, gate.ErrApprovalDenied) {
+		t.Fatalf("API-protected feature/x: err = %v", err)
+	}
+}
+
+// TestTierTwoApprovalCarriesPolicyFacts: the approver sees the deciding rule
+// and every fact it consulted, and nothing else from the policy.
+func TestTierTwoApprovalCarriesPolicyFacts(t *testing.T) {
+	f := newFixture(t)
+	f.facts.set(func(ff *fakeFacts) { ff.protected[forkRepo+"#main"] = true })
+	f.commitOnBranch(t, "main")
+	done := pushAsync(f, PushInput{RepoPath: "/workspace", Remote: "fork", Branch: "main"})
+	id := f.approvalID(t)
+	v := f.mgr.PendingViews()
+	if len(v) != 1 {
+		t.Fatalf("pending = %+v", v)
+	}
+	facts := v[0].Desc.Facts
+	if got, want := policyKeys(facts), []string{"policy.fact.protected", "policy.fact.repo", "policy.rule"}; !slices.Equal(got, want) {
+		t.Fatalf("policy facts = %q, want %q", got, want)
+	}
+	if facts["policy.rule"] != "protected branches need a human" || facts["policy.fact.repo"] != forkRepo || facts["policy.fact.protected"] != "true" {
+		t.Fatalf("pending facts = %+v", facts)
+	}
+	if err := f.mgr.DecideID(id, false, "admin-cli"); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, gate.ErrApprovalDenied) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// TestFactChangeAfterApprovalIsStateChanged: the re-check after an approval
+// gathers the facts again (bypassing the cache); a different fact set refuses
+// the push.
+func TestFactChangeAfterApprovalIsStateChanged(t *testing.T) {
+	f := newFixture(t)
+	f.facts.set(func(ff *fakeFacts) { ff.protected[forkRepo+"#main"] = true })
+	f.commitOnBranch(t, "main")
+	done := pushAsync(f, PushInput{RepoPath: "/workspace", Remote: "fork", Branch: "main"})
+	id := f.approvalID(t)
+	f.facts.set(func(ff *fakeFacts) { ff.protected[forkRepo+"#main"] = false })
+	if err := f.mgr.DecideID(id, true, "admin-cli"); err != nil {
+		t.Fatal(err)
+	}
+	err := <-done
+	if !errors.Is(err, gate.ErrStateChanged) {
+		t.Fatalf("err = %v", err)
+	}
+	f.assertErrPathFree(t, err)
+	if execGit(f.bare, "for-each-ref") != "" || slices.Contains(f.runner.subcommands(), "push") {
+		t.Fatal("pushed although the facts changed after the approval")
+	}
+	if r := f.lastRecord(t, "git_push"); r.Decision != "state-changed" {
+		t.Fatalf("audit = %+v", r)
+	}
+	if _, forgot := f.facts.state(); !slices.Contains(forgot, forkRepo) {
+		t.Fatalf("the re-check did not bypass the cache: forgot = %q", forgot)
+	}
+}
+
+// TestMergeFourEyesFollowsTheRule: four_eyes: false on the deciding rule lets
+// an author-only review merge; the default refuses the same review.
+func TestMergeFourEyesFollowsTheRule(t *testing.T) {
+	authorOnly := func(f *fixture) { f.forge.review.Approvers = []string{"alice"} }
+
+	f := newFixture(t)
+	authorOnly(f)
+	_, err := f.deps.PRMerge(bg(), f.sess, PRMergeInput{RepoPath: "/workspace", Remote: "origin", Number: 7, Method: "squash"})
+	if !errors.Is(err, gate.ErrRejected) || !strings.Contains(err.Error(), "four-eyes") {
+		t.Fatalf("default rule: err = %v", err)
+	}
+	if r := f.assertDeniedAudit(t, "pr_merge", "four-eyes"); r.Facts["four_eyes"] != "true" || r.Facts["policy.rule"] != "merges" {
+		t.Fatalf("audit = %+v", r)
+	}
+
+	f = newFixture(t)
+	authorOnly(f)
+	f.prependRules(t, "  - name: upstream merges without four eyes\n    tier: 2\n    four_eyes: false\n    match:\n      tools:\n        pr_merge:\n          facts: {repo: 'example\\.test/up/[^/]+'}\n")
+	done := mergeAsync(f, PRMergeInput{RepoPath: "/workspace", Remote: "origin", Number: 7, Method: "squash"})
+	id := f.approvalID(t)
+	if v := f.mgr.PendingViews(); len(v) != 1 || v[0].Desc.Facts["four_eyes"] != "false" ||
+		v[0].Desc.Facts["policy.rule"] != "upstream merges without four eyes" || v[0].Desc.Facts["policy.fact.repo"] != upstreamRepo {
+		t.Fatalf("pending = %+v", v)
+	}
+	if err := f.mgr.DecideID(id, true, "admin-cli"); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("four_eyes: false rule: %v", err)
+	}
+	if merged, _, _, _ := f.forge.state(); len(merged) != 1 || merged[0] != headA+" squash" {
+		t.Fatalf("merged = %v", merged)
+	}
+}
+
+// TestRulesSeeTheAgentArgs: args match what the agent sent, per tool.
+func TestRulesSeeTheAgentArgs(t *testing.T) {
+	f := newFixture(t)
+	f.prependRules(t, `  - name: feature branches
+    tier: 0
+    match:
+      tools:
+        git_push:
+          args: {branch: 'feature/.*'}
+          facts: {repo: 'example\.test/me/[^/]+'}
+  - name: prs against main
+    tier: 0
+    match:
+      tools:
+        pr_create:
+          args: {base: main}
+  - name: comments on 7
+    tier: 0
+    match:
+      tools:
+        pr_comment:
+          args: {number: '7'}
+`)
+	tierOf := func(tool string) (tier, rule string) {
+		r := f.lastRecord(t, tool)
+		if r.Decision != "executed" {
+			t.Fatalf("%s audit = %+v", tool, r)
+		}
+		return r.Tier, r.Facts["policy.rule"]
+	}
+	want := func(tool, tier, rule string) {
+		t.Helper()
+		if gt, gr := tierOf(tool); gt != tier || gr != rule {
+			t.Fatalf("%s: tier %s rule %q, want tier %s rule %q", tool, gt, gr, tier, rule)
+		}
+	}
+	f.commitOnBranch(t, "feature/a")
+	if _, err := f.deps.GitPush(bg(), f.sess, PushInput{RepoPath: "/workspace", Remote: "fork", Branch: "feature/a"}); err != nil {
+		t.Fatal(err)
+	}
+	want("git_push", "0", "feature branches")
+	sh(t, f.hostDir, "switch", "-q", "-c", "chore/a")
+	if _, err := f.deps.GitPush(bg(), f.sess, PushInput{RepoPath: "/workspace", Remote: "fork", Branch: "chore/a"}); err != nil {
+		t.Fatal(err)
+	}
+	want("git_push", "1", "our fork")
+
+	for _, tc := range []struct{ base, tier, rule string }{{"main", "0", "prs against main"}, {"develop", "1", "pull requests"}} {
+		if _, err := f.deps.PRCreate(bg(), f.sess, PRCreateInput{RepoPath: "/workspace", Remote: "origin", Title: "t", Base: tc.base, Head: "x"}); err != nil {
+			t.Fatal(err)
+		}
+		want("pr_create", tc.tier, tc.rule)
+	}
+	for _, tc := range []struct {
+		number     int
+		tier, rule string
+	}{{7, "0", "comments on 7"}, {8, "1", "pull requests"}, {77, "1", "pull requests"}} {
+		if _, err := f.deps.PRComment(bg(), f.sess, PRCommentInput{RepoPath: "/workspace", Remote: "origin", Number: tc.number, Body: "b"}); err != nil {
+			t.Fatal(err)
+		}
+		want("pr_comment", tc.tier, tc.rule)
+	}
+}
+
+// TestNoRepoFactsForGitCommit: a call decided by rules that name no gathered
+// fact never asks the forge.
+func TestNoRepoFactsForGitCommit(t *testing.T) {
+	f := newFixture(t)
+	f.stageFile(t, "a")
+	if _, err := f.deps.GitCommit(bg(), f.sess, CommitInput{RepoPath: "/workspace", Message: "feat: a"}); err != nil {
+		t.Fatal(err)
+	}
+	if calls, _ := f.facts.state(); calls != 0 {
+		t.Fatalf("git_commit asked the forge %d times", calls)
+	}
+	// A push decided by a fact-free rule does not either: facts are gathered
+	// lazily, only for a rule whose tool name and args already matched.
+	f.prependRules(t, "  - tier: 0\n    match:\n      tools:\n        git_push:\n          args: {branch: 'feature/.*'}\n")
+	sh(t, f.hostDir, "switch", "-q", "-c", "feature/a")
+	if _, err := f.deps.GitPush(bg(), f.sess, PushInput{RepoPath: "/workspace", Remote: "fork", Branch: "feature/a"}); err != nil {
+		t.Fatal(err)
+	}
+	if calls, _ := f.facts.state(); calls != 0 {
+		t.Fatalf("a push decided by a fact-free rule asked the forge %d times", calls)
 	}
 }
 
@@ -1165,7 +1477,7 @@ func TestAgentErrorKeepsOnlySentinels(t *testing.T) {
 func tier2For(f *fixture, tools ...string) {
 	var rules []policy.Rule
 	for _, tool := range tools {
-		rules = append(rules, policy.Rule{Tool: tool, Tier: policy.TierPtr(policy.Tier2)})
+		rules = append(rules, policy.ToolRule(tool, policy.Tier2))
 	}
 	f.cfg.Rules = append(rules, f.cfg.Rules...)
 }
@@ -1189,8 +1501,12 @@ func TestRepoSwappedWhileWaitingIsRefused(t *testing.T) {
 			sh(t, other, "add", "staged2")
 			sh(t, f.hostDir, "push", "-q", f.bare, "main")
 			if op == "push" {
-				// upstream push without a fork on that host: tier 2
-				f.cfg.Remotes = slices.DeleteFunc(f.cfg.Remotes, func(r policy.Remote) bool { return r.Role == "fork" })
+				// upstream push without a fork of ours: tier 2
+				f.facts.set(func(ff *fakeFacts) {
+					up := ff.repos[upstreamRepo]
+					up.HasOwnFork = false
+					ff.repos[upstreamRepo] = up
+				})
 			}
 
 			done := make(chan error, 1)
@@ -1499,7 +1815,7 @@ func TestRejectsAuditBoundedInputs(t *testing.T) {
 // from, not with a fresh (possibly reloaded) one.
 func TestGateUsesTheHandlersPolicySnapshot(t *testing.T) {
 	f := newFixture(t)
-	denyAll := &policy.Config{Remotes: f.cfg.Remotes}
+	denyAll := &policy.Config{}
 	f.deps.Gate.Policy = func() *policy.Config { return denyAll }
 	f.stageFile(t, "a")
 	if _, err := f.deps.GitCommit(bg(), f.sess, CommitInput{RepoPath: "/workspace", Message: "feat: a"}); err != nil {

@@ -188,6 +188,35 @@ func TestRepoFactsCacheTTLAndForget(t *testing.T) {
 	}
 }
 
+// Reset (config reload) drops every cache: repository and branch facts and the
+// forge detection.
+func TestResetDropsEveryCache(t *testing.T) {
+	r := gitlabRunner(glProject, `[]`)
+	r.out["glab api --hostname=git.example.com projects/example-group%2Fexample-repo/repository/branches/main"] = `{"name":"main","protected":true}`
+	g := newTestGatherer(r)
+	info := remote.Info{Host: "git.example.com", Path: "example-group/example-repo"}
+	lookup := func() {
+		t.Helper()
+		if _, err := g.Repo(context.Background(), info); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := g.Protected(context.Background(), info, "main"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lookup()
+	lookup()
+	const project, branch, probe = "glab api --hostname=git.example.com projects/example-group%2Fexample-repo", "glab api --hostname=git.example.com projects/example-group%2Fexample-repo/repository", "glab auth status"
+	if r.count(project) != 2 || r.count(branch) != 1 || r.count(probe) != 1 {
+		t.Fatalf("cached lookups asked again: project %d (2: repo and branch), branch %d, probe %d", r.count(project), r.count(branch), r.count(probe))
+	}
+	g.Reset()
+	lookup()
+	if r.count(project) != 4 || r.count(branch) != 2 || r.count(probe) != 2 {
+		t.Fatalf("after Reset: project %d, branch %d, probe %d, want 4, 2, 2", r.count(project), r.count(branch), r.count(probe))
+	}
+}
+
 func TestGitHubProtected(t *testing.T) {
 	r := &scriptRunner{out: map[string]string{
 		"gh api --hostname github.com repos/example-user/example-repo/branches/main":        `{"name":"main","protected":true}`,

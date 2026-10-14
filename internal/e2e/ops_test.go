@@ -145,7 +145,8 @@ func TestReloadAppliesRulesAndKeepsConfigOnError(t *testing.T) {
 	mustSucceed(t, call(t, cs, "git_push", pushArgs("fork", "feat/r")))
 
 	denyPush := func(m map[string]any) {
-		m["rules"] = append([]any{map[string]any{"tool": "git_push", "tier": "deny"}}, m["rules"].([]any)...)
+		deny := map[string]any{"tier": "deny", "match": map[string]any{"tools": map[string]any{"git_push": map[string]any{}}}}
+		m["rules"] = append([]any{deny}, m["rules"].([]any)...)
 	}
 	w.writeConfig(t, denyPush)
 	if err := s.triggerReload(t); err != nil {
