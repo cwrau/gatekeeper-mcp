@@ -204,6 +204,7 @@ func (g *Gate) write(rec audit.Record) error {
 		return fmt.Errorf("%w: no audit log configured", ErrAudit)
 	}
 	rec.Facts = auditFacts(rec.Facts)
+	rec.PolicyFacts = auditFacts(rec.PolicyFacts)
 	if err := g.Audit.Write(rec); err != nil {
 		return fmt.Errorf("%w: %w", ErrAudit, err)
 	}
@@ -382,6 +383,7 @@ func (g *Gate) Do(ctx context.Context, r Request) (Output, error) {
 	dec := g.decide(r)
 	tier := dec.Tier.String()
 	rec := record(r, id, tier, "decision")
+	rec.Rule, rec.PolicyFacts = dec.Rule, dec.Facts
 
 	if dec.Tier == policy.Deny {
 		rec.Decision, rec.Error = "denied", dec.Reason

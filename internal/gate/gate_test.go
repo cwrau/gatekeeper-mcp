@@ -1198,3 +1198,42 @@ func TestRecordTamperDoesNotAlert(t *testing.T) {
 		t.Fatalf("alerts = %+v", a)
 	}
 }
+
+func TestDecisionRecordNamesTheRuleAndFacts(t *testing.T) {
+	r := policy.ToolRule("t", policy.Tier0)
+	r.Name = "the rule"
+	e := newEnv(t, policy.Tier0, time.Second)
+	e.g.Policy = func() *policy.Config { return &policy.Config{Rules: []policy.Rule{r}} }
+	if _, err := e.g.Do(context.Background(), req(ok)); err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for _, rec := range e.records(t) {
+		if rec.Phase == "decision" && rec.Decision == "allowed" {
+			found = true
+			if rec.Rule != "the rule" {
+				t.Errorf("rule = %q", rec.Rule)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("no decision record")
+	}
+}
+
+func TestDeniedDecisionRecordNamesTheDefault(t *testing.T) {
+	e := newEnv(t, policy.Deny, time.Second)
+	_, _ = e.g.Do(context.Background(), req(ok))
+	var found bool
+	for _, rec := range e.records(t) {
+		if rec.Decision == "denied" {
+			found = true
+			if rec.Rule == "" {
+				t.Errorf("denied record without a rule: %+v", rec)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("no denied record")
+	}
+}

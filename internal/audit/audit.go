@@ -24,6 +24,8 @@ type Record struct {
 	Tool         string            `json:"tool,omitempty"`
 	Facts        map[string]string `json:"facts,omitempty"`
 	Tier         string            `json:"tier,omitempty"`
+	Rule         string            `json:"rule,omitempty"`
+	PolicyFacts  map[string]string `json:"policy_facts,omitempty"`
 	Decision     string            `json:"decision,omitempty"`
 	Channel      string            `json:"channel,omitempty"`
 	ApprovalID   string            `json:"approval_id,omitempty"`
