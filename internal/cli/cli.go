@@ -18,6 +18,7 @@ import (
 
 	"github.com/cwrau/gatekeeper-mcp/internal/admin"
 	"github.com/cwrau/gatekeeper-mcp/internal/approval"
+	"github.com/cwrau/gatekeeper-mcp/internal/forge"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
 )
 
@@ -56,6 +57,8 @@ type Env struct {
 	Dial func(socket string) Client
 	// Serve runs the server until it is stopped.
 	Serve func(configPath string) error
+	// Facts returns the fact source for policy test -live (nil: gh and glab).
+	Facts func() forge.FactSource
 }
 
 const usageText = `usage:
@@ -68,6 +71,8 @@ const usageText = `usage:
   gatekeeper pending [-socket S]
   gatekeeper approve [-socket S] [-yes] ID
   gatekeeper deny [-socket S] [-yes] ID
+  gatekeeper policy test [-config FILE] -tool T [-profile P] [-arg k=v ...] [-fact k=v ...] [-live URL [-branch B]]
+  gatekeeper policy list [-config FILE]
 
 The admin socket is -socket, else $GATEKEEPER_SOCKET, else
 $XDG_RUNTIME_DIR/gatekeeper/admin.sock. approve and deny print the pending
@@ -129,6 +134,8 @@ func run(args []string, env Env) error {
 			return upstreamList(rest[1:], env)
 		}
 		return usageErr("upstream: unknown subcommand %q", rest[0])
+	case "policy":
+		return policyCmd(rest, env)
 	case "pending":
 		return pending(rest, env)
 	case "approve":

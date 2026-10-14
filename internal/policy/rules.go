@@ -316,3 +316,12 @@ func (c *Config) MCPHidden(server, tool string) bool {
 	}
 	return c.mcpDefault() == Deny
 }
+
+// ToolPatterns returns the rule's tool-name patterns in a stable order.
+func (r Rule) ToolPatterns() []Pattern {
+	out := make([]Pattern, len(r.tools))
+	for i, t := range r.tools {
+		out[i] = t.name
+	}
+	return out
+}
