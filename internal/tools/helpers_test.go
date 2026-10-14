@@ -459,11 +459,9 @@ func (f *fakeFacts) Protected(_ context.Context, i remote.Info, b string) (bool,
 	if f.protErr != nil {
 		return false, f.protErr
 	}
-	p, ok := f.protected[i.Host+"/"+i.Path+"#"+b]
-	if !ok {
-		return false, errors.New("unknown branch")
-	}
-	return p, nil
+	// A branch without an entry is one the forge reports unprotected; protErr
+	// makes every lookup fail.
+	return f.protected[i.Host+"/"+i.Path+"#"+b], nil
 }
 
 func (f *fakeFacts) Forget(i remote.Info) {

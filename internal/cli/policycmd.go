@@ -93,14 +93,15 @@ func policyTest(args []string, env Env) error {
 		})
 		if *branch != "" {
 			// As the tools gather it: a protected_fallback name is always
-			// protected, otherwise the forge decides (an error leaves the names).
-			p := cfg.ProtectedByName(*branch)
-			if !p {
-				if v, perr := src.Protected(context.Background(), info, *branch); perr == nil {
-					p = v
-				}
+			// protected, otherwise the forge decides, and a failed lookup leaves
+			// the fact unknown (not set).
+			if cfg.ProtectedByName(*branch) {
+				facts["protected"] = "true"
+			} else if v, perr := src.Protected(context.Background(), info, *branch); perr == nil {
+				facts["protected"] = fmt.Sprint(v)
+			} else {
+				fmt.Fprintf(env.Stderr, "protected unknown: %v\n", perr)
 			}
-			facts["protected"] = fmt.Sprint(p)
 		}
 	}
 	d := cfg.Evaluate(policy.Action{

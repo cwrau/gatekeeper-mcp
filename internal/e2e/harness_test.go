@@ -173,7 +173,7 @@ const (
 )
 
 // e2eFacts is the forge.FactSource of the world: fixed repository facts, and
-// no branch protection answer (the protected_fallback decides).
+// no branch protected on the forge (protected_fallback still covers main).
 type e2eFacts struct {
 	mu    sync.Mutex
 	repos map[string]forge.RepoFacts
@@ -205,8 +205,10 @@ func (f *e2eFacts) Repo(_ context.Context, i remote.Info) (forge.RepoFacts, erro
 	return rf, nil
 }
 
+// Protected reports every branch unprotected; main and master are protected by
+// the example's protected_fallback anyway.
 func (f *e2eFacts) Protected(context.Context, remote.Info, string) (bool, error) {
-	return false, errors.New("branch protection unknown")
+	return false, nil
 }
 
 func (f *e2eFacts) Forget(remote.Info) {}

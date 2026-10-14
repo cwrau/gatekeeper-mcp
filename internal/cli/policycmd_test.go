@@ -38,6 +38,7 @@ type fakeFacts struct {
 	repo      forge.RepoFacts
 	repoErr   error
 	protected bool
+	protErr   error
 	asked     []string
 }
 
@@ -48,7 +49,7 @@ func (f *fakeFacts) Repo(_ context.Context, info remote.Info) (forge.RepoFacts, 
 }
 func (f *fakeFacts) Protected(_ context.Context, _ remote.Info, branch string) (bool, error) {
 	f.asked = append(f.asked, "protected "+branch)
-	return f.protected, nil
+	return f.protected, f.protErr
 }
 func (f *fakeFacts) Forget(remote.Info) {}
 
@@ -140,6 +141,17 @@ rules:
 	if !strings.Contains(out, "deny") || strings.Contains(out, "own repo feature pushes") || slices.Contains(fake.asked, "protected main") {
 		t.Fatalf("main must stay protected although the API says not (asked %v):\n%s", fake.asked, out)
 	}
+
+	// A failing branch lookup leaves protected unknown (not false) for a
+	// branch outside protected_fallback, as the tools gather it: the rule that
+	// needs protected: false does not match.
+	fake.protected, fake.protErr = false, errors.New("forge lookup budget exhausted, try again later")
+	out, _ = runCLIWith(t, facts, "policy", "test", "-config", cfg, "-tool", "git_push",
+		"-arg", "branch=feature/a", "-live", "https://github.com/example-user/x.git", "-branch", "feature/a")
+	if !strings.Contains(out, "deny") || strings.Contains(out, "own repo feature pushes") || strings.Contains(out, "fact protected") {
+		t.Fatalf("a failed branch lookup must leave protected unknown:\n%s", out)
+	}
+	fake.protErr = nil
 
 	// A failing repo lookup is an error, not a silent offline run.
 	fake.repoErr = errors.New("gh: not logged in")

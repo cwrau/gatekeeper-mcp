@@ -363,8 +363,8 @@ func (c *call) forgeUnlessDenied(ctx context.Context, t target, dec policy.Decis
 
 // factsFor returns the lookup of the facts a rule may ask for. host needs no
 // API; protected is true when the branch name matches protected_fallback or
-// the forge says the branch is protected (an API error leaves the name list;
-// unknown without a branch); everything else comes from one
+// the forge says the branch is protected (unknown when that lookup fails for a
+// branch outside the list, and without a branch); everything else comes from one
 // cached forge lookup of the repository and is unknown when that fails. Each
 // lookup happens at most once per returned function, so the handler's and the
 // gate's evaluation of the same action see the same facts.
@@ -391,19 +391,24 @@ func (d *Deps) factsFor(ctx context.Context, cfg *policy.Config, info remote.Inf
 		return *rf, true
 	}
 	var prot *bool
-	protected := func() bool {
+	var protKnown bool
+	protected := func() (bool, bool) {
 		if prot == nil {
 			// A name in protected_fallback is always protected; otherwise the
-			// forge decides (an API error leaves only the name list).
-			p := cfg.ProtectedByName(branch)
-			if !p && d.Facts != nil {
-				if v, err := d.Facts.Protected(ctx, info, branch); err == nil {
-					p = v
+			// forge decides, and a failed lookup (API error, exhausted lookup
+			// budget) leaves the fact unknown, never false.
+			p, known := cfg.ProtectedByName(branch), true
+			if !p {
+				known = false
+				if d.Facts != nil {
+					if v, err := d.Facts.Protected(ctx, info, branch); err == nil {
+						p, known = v, true
+					}
 				}
 			}
-			prot = &p
+			prot, protKnown = &p, known
 		}
-		return *prot
+		return *prot, protKnown
 	}
 	return func(name string) (string, bool) {
 		switch name {
@@ -413,7 +418,11 @@ func (d *Deps) factsFor(ctx context.Context, cfg *policy.Config, info remote.Inf
 			if branch == "" {
 				return "", false
 			}
-			return strconv.FormatBool(protected()), true
+			p, ok := protected()
+			if !ok {
+				return "", false
+			}
+			return strconv.FormatBool(p), true
 		}
 		f, ok := repo()
 		if !ok {

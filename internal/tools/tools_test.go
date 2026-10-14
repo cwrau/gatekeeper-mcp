@@ -1117,9 +1117,18 @@ func TestUnreachableForgeFallsThroughToDeny(t *testing.T) {
 
 // TestProtectedFallsBackToTheBranchName: when the forge cannot say whether a
 // branch is protected, protected_fallback (default main, master) decides.
+//
+// For any other branch a failed lookup (API error, exhausted lookup budget, a
+// remembered failure) leaves protected UNKNOWN, never false: an agent that
+// drains the budget must not turn an API-protected branch into an unprotected
+// one. Rules relying on protected: false then do not match and the push falls
+// to the default deny.
 func TestProtectedFallsBackToTheBranchName(t *testing.T) {
 	f := newFixture(t)
-	f.facts.set(func(ff *fakeFacts) { ff.protErr = errors.New("HTTP 502") })
+	f.facts.set(func(ff *fakeFacts) {
+		ff.protErr = errors.New("forge lookup budget exhausted, try again later")
+		ff.protected[forkRepo+"#feature/x"] = true // what the forge would say
+	})
 	head := f.commitOnBranch(t, "main")
 	done := pushAsync(f, PushInput{RepoPath: "/workspace", Remote: "fork", Branch: "main"})
 	id := f.approvalID(t)
@@ -1135,18 +1144,19 @@ func TestProtectedFallsBackToTheBranchName(t *testing.T) {
 	}
 
 	sh(t, f.hostDir, "switch", "-q", "-c", "feature/x")
-	if _, err := f.deps.GitPush(bg(), f.sess, PushInput{RepoPath: "/workspace", Remote: "fork", Branch: "feature/x"}); err != nil {
-		t.Fatalf("feature/x: %v", err)
+	_, err := f.deps.GitPush(bg(), f.sess, PushInput{RepoPath: "/workspace", Remote: "fork", Branch: "feature/x"})
+	if !errors.Is(err, gate.ErrDenied) {
+		t.Fatalf("feature/x with the lookup failing: err = %v", err)
 	}
-	if r := f.lastRecord(t, "git_push"); r.Decision != "executed" || r.Tier != "1" || r.Facts["policy.fact.protected"] != "false" {
+	if r := f.assertDeniedAudit(t, "git_push", "default"); r.Tier != "deny" || !slices.Contains(r.PolicyUnknown, "protected") {
 		t.Fatalf("feature/x audit = %+v", r)
 	}
+	if execGit(f.bare, "rev-parse", "--verify", "refs/heads/feature/x") != "" {
+		t.Fatal("pushed feature/x without knowing whether it is protected")
+	}
 
-	// The forge's answer, when there is one, wins over the branch name.
-	f.facts.set(func(ff *fakeFacts) {
-		ff.protErr = nil
-		ff.protected[forkRepo+"#feature/x"] = true
-	})
+	// With the forge answering, the API-protected branch needs a human.
+	f.facts.set(func(ff *fakeFacts) { ff.protErr = nil })
 	done = pushAsync(f, PushInput{RepoPath: "/workspace", Remote: "fork", Branch: "feature/x"})
 	ids := f.approvalIDs(t, 2)
 	if err := f.mgr.DecideID(ids[1], false, "admin-cli"); err != nil {

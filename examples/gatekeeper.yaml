@@ -84,6 +84,9 @@ rules:
         git_push:
           facts:
             repo: 'github\.com/cwrau/[^/]+'
+            # Named positively: if the forge cannot say (API error, lookup
+            # budget), protected is unknown and the push is denied.
+            protected: false
   - name: upstream without a fork of ours
     tier: 1
     match:
@@ -92,6 +95,7 @@ rules:
           facts:
             repo: ['github\.com/example-upstream-org/[^/]+', 'gitlab\.example\.com/[^/]+/[^/]+']
             has_own_fork: false
+            protected: false
   - name: comment and open PRs
     tier: 1
     match:

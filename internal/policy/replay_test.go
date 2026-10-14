@@ -46,6 +46,12 @@ func TestMigratedExampleReplaysTodaysDecisions(t *testing.T) {
 		{"pr merge", Action{Tool: "pr_merge", Facts: f(own, "false", "false")}, Tier2},
 		{"gitlab subgroup is not allowlisted (old */* matched two segments)", Action{Tool: "git_push", Args: map[string]string{"force": "false"}, Facts: f("gitlab.example.com/a/b/c", "false", "false")}, Deny},
 		{"unknown repo fact (forge down) is denied", Action{Tool: "git_push", Args: map[string]string{"force": "false"}}, Deny},
+		// A failed branch lookup (API error, exhausted lookup budget) leaves protected unknown: the
+		// push rules name protected: false, so the push is denied, never run without a human.
+		{"push own, protected unknown", Action{Tool: "git_push", Args: map[string]string{"force": "false"},
+			Facts: facts(map[string]string{"repo": own, "has_own_fork": "false"})}, Deny},
+		{"push upstream without a fork, protected unknown", Action{Tool: "git_push", Args: map[string]string{"force": "false"},
+			Facts: facts(map[string]string{"repo": upstream, "has_own_fork": "false"})}, Deny},
 	}
 	for _, r := range rows {
 		if d := cfg.Evaluate(r.a); d.Tier != r.want {
