@@ -383,7 +383,7 @@ func (g *Gate) Do(ctx context.Context, r Request) (Output, error) {
 	dec := g.decide(r)
 	tier := dec.Tier.String()
 	rec := record(r, id, tier, "decision")
-	rec.Rule, rec.PolicyFacts = dec.Rule, dec.Facts
+	rec.Rule, rec.PolicyFacts, rec.PolicyUnknown = dec.Rule, dec.Facts, dec.Unknown
 
 	if dec.Tier == policy.Deny {
 		rec.Decision, rec.Error = "denied", dec.Reason

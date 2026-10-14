@@ -1079,6 +1079,7 @@ func TestFactChangeAfterApprovalIsStateChangedForEveryTier2Tool(t *testing.T) {
 // the push ends at the default.
 func TestUnreachableForgeFallsThroughToDeny(t *testing.T) {
 	f := newFixture(t)
+	logs := captureLog(t)
 	// An unknown fact read as its zero value would make this rule allow the push.
 	f.prependRules(t, "  - name: not archived\n    tier: 0\n    match:\n      tools:\n        git_(push|fetch):\n          facts: {archived: false}\n")
 	f.facts.set(func(ff *fakeFacts) { ff.repoErr = errors.New("HTTP 403: API rate limit exceeded") })
@@ -1088,13 +1089,23 @@ func TestUnreachableForgeFallsThroughToDeny(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 	f.assertErrPathFree(t, err)
-	if r := f.assertDeniedAudit(t, "git_push", "default"); r.Facts["policy.rule"] != "default" {
+	// policy_unknown names the facts the candidate rules needed (facts are
+	// consulted in name order and a rule stops at its first unknown one).
+	if r := f.assertDeniedAudit(t, "git_push", "default"); r.Facts["policy.rule"] != "default" || r.Rule != "default" ||
+		!slices.Equal(r.PolicyUnknown, []string{"archived", "has_own_fork", "own_fork"}) {
 		t.Fatalf("audit = %+v", r)
+	}
+	// The operator sees why: one warning per call naming the repository and the
+	// gather error.
+	if logs := logs.String(); !strings.Contains(logs, "example.test/me/proj") || !strings.Contains(logs, "API rate limit exceeded") {
+		t.Fatalf("no warning about the failed lookup:\n%s", logs)
 	}
 	if _, err := f.deps.GitFetch(bg(), f.sess, FetchInput{RepoPath: "/workspace", Remote: "fork"}); !errors.Is(err, gate.ErrDenied) {
 		t.Fatalf("fetch: err = %v", err)
 	}
-	f.assertDeniedAudit(t, "git_fetch", "default")
+	if r := f.assertDeniedAudit(t, "git_fetch", "default"); !slices.Equal(r.PolicyUnknown, []string{"archived", "repo"}) {
+		t.Fatalf("fetch audit = %+v", r)
+	}
 	if f.runner.n.Load() != 0 || execGit(f.bare, "for-each-ref") != "" {
 		t.Fatalf("git ran although the policy denied: %v", f.runner.subcommands())
 	}

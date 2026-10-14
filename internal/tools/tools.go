@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -376,6 +377,10 @@ func (d *Deps) factsFor(ctx context.Context, cfg *policy.Config, info remote.Inf
 				rfErr = errors.New("no fact source")
 			} else if v, err := d.Facts.Repo(ctx, info); err != nil {
 				rfErr = err
+				// Once per call: the facts are unknown and every rule naming them
+				// falls through; the operator needs to see why.
+				slog.Warn("forge facts unavailable, rules naming them do not match",
+					"repo", info.Host+"/"+info.Path, "error", err.Error())
 			} else {
 				rf = &v
 			}

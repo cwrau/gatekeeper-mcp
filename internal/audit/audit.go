@@ -26,12 +26,14 @@ type Record struct {
 	Tier         string            `json:"tier,omitempty"`
 	Rule         string            `json:"rule,omitempty"`
 	PolicyFacts  map[string]string `json:"policy_facts,omitempty"`
-	Decision     string            `json:"decision,omitempty"`
-	Channel      string            `json:"channel,omitempty"`
-	ApprovalID   string            `json:"approval_id,omitempty"`
-	ExitCode     *int              `json:"exit_code,omitempty"`
-	DurationMS   *int64            `json:"duration_ms,omitempty"`
-	Error        string            `json:"error,omitempty"`
+	// PolicyUnknown names the facts the policy needed but could not gather.
+	PolicyUnknown []string `json:"policy_unknown,omitempty"`
+	Decision      string   `json:"decision,omitempty"`
+	Channel       string   `json:"channel,omitempty"`
+	ApprovalID    string   `json:"approval_id,omitempty"`
+	ExitCode      *int     `json:"exit_code,omitempty"`
+	DurationMS    *int64   `json:"duration_ms,omitempty"`
+	Error         string   `json:"error,omitempty"`
 }
 
 // writer is a seam for file operations, allowing tests to inject write failures.

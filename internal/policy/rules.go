@@ -36,6 +36,9 @@ type Decision struct {
 	Rule     string
 	FourEyes bool
 	Facts    map[string]string
+	// Unknown lists, sorted and once each, the facts that a candidate rule
+	// (tool name and args matched) consulted and that could not be gathered.
+	Unknown []string
 }
 
 // ToolMatch is the condition of one tool entry: every arg and every fact must
@@ -191,8 +194,8 @@ func (a Action) fact(name string) (string, bool) {
 
 // matches checks the tool name, then the args, then the facts, so a fact is
 // only gathered when everything cheaper already matched. It returns the facts
-// it consulted.
-func (t compiledTool) matches(a Action) (map[string]string, bool) {
+// it consulted; an unknown fact it consulted is passed to unknown.
+func (t compiledTool) matches(a Action, unknown func(string)) (map[string]string, bool) {
 	if !t.name.Match(a.Tool) {
 		return nil, false
 	}
@@ -205,7 +208,11 @@ func (t compiledTool) matches(a Action) (map[string]string, bool) {
 	var used map[string]string
 	for _, s := range t.facts {
 		v, ok := a.fact(s.name)
-		if !ok || !s.set.Match(v) {
+		if !ok {
+			unknown(s.name)
+			return nil, false
+		}
+		if !s.set.Match(v) {
 			return nil, false
 		}
 		if used == nil {
@@ -273,13 +280,25 @@ func (c *Config) ProtectedByName(branch string) bool {
 // name differs only in case from a policy argument name is denied before any
 // rule can match.
 func (c *Config) Evaluate(a Action) Decision {
+	var unknown []string
+	d := c.evaluate(a, func(name string) {
+		if !slices.Contains(unknown, name) {
+			unknown = append(unknown, name)
+		}
+	})
+	slices.Sort(unknown)
+	d.Unknown = unknown
+	return d
+}
+
+func (c *Config) evaluate(a Action, unknown func(string)) Decision {
 	mcp := IsMCPTool(a.Tool)
 	if mcp && hasCaseVariantArg(c.Rules, a.Args) {
 		return Decision{Tier: Deny, Rule: "case-variant argument", Reason: "argument key differs in case from a policy argument name"}
 	}
 	for i, r := range c.Rules {
 		for _, t := range r.tools {
-			used, ok := t.matches(a)
+			used, ok := t.matches(a, unknown)
 			if !ok {
 				continue
 			}

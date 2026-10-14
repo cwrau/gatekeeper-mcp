@@ -3,6 +3,7 @@ package policy
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -303,4 +304,32 @@ func TestExampleConfigLoadsV2(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = cfg
+}
+
+// Decision.Unknown names the facts a candidate rule (tool name and args
+// matched) consulted that could not be gathered, sorted and deduplicated, for
+// every decision including the defaults.
+func TestDecisionReportsUnknownFacts(t *testing.T) {
+	cfg := loadV2(t, sampleV2)
+	none := facts(map[string]string{})
+	d := cfg.Evaluate(Action{Tool: "git_push", Args: map[string]string{"branch": "feature/a", "force": "false"}, Facts: none})
+	if d.Rule != "default" || !slices.Equal(d.Unknown, []string{"own_fork", "protected", "repo"}) {
+		t.Errorf("forge down: rule %q unknown %q", d.Rule, d.Unknown)
+	}
+	// A rule whose args did not match is no candidate: its facts are not listed.
+	d = cfg.Evaluate(Action{Tool: "git_push", Args: map[string]string{"branch": "chore/a", "force": "false"},
+		Facts: facts(map[string]string{"protected": "false"})})
+	if !slices.Equal(d.Unknown, []string{"own_fork"}) {
+		t.Errorf("unknown %q, want [own_fork]", d.Unknown)
+	}
+	// The same fact asked by two rules is listed once; a matched decision
+	// reports what was unknown on the way to it.
+	d = cfg.Evaluate(Action{Tool: "git_push", Args: map[string]string{"branch": "main", "force": "false"},
+		Facts: facts(map[string]string{"own_fork": "true"})})
+	if d.Rule != "fork push is info" || !slices.Equal(d.Unknown, []string{"protected"}) {
+		t.Errorf("rule %q unknown %q", d.Rule, d.Unknown)
+	}
+	if d := cfg.Evaluate(Action{Tool: "pr_comment"}); d.Unknown != nil {
+		t.Errorf("no fact consulted, unknown %q", d.Unknown)
+	}
 }

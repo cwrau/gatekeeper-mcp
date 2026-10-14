@@ -440,11 +440,11 @@ func TestScalarArgsDuplicateKeysAfterNested(t *testing.T) {
 func TestMCPRuleMatchesExactCase(t *testing.T) {
 	r := mcpCfg(t, "", mcpRule("mcp:m/x", "0", "{mode: ro}")).Rules[0].tools[0]
 	for _, args := range []map[string]string{{"MODE": "ro"}, {"Mode": "ro"}, {"mode ": "ro"}} {
-		if _, ok := r.matches(Action{Tool: "mcp:m/x", Args: args}); ok {
+		if _, ok := r.matches(Action{Tool: "mcp:m/x", Args: args}, func(string) {}); ok {
 			t.Errorf("rule naming mode matched %v", args)
 		}
 	}
-	if _, ok := r.matches(Action{Tool: "mcp:m/x", Args: map[string]string{"mode": "ro"}}); !ok {
+	if _, ok := r.matches(Action{Tool: "mcp:m/x", Args: map[string]string{"mode": "ro"}}, func(string) {}); !ok {
 		t.Error("rule naming mode did not match mode")
 	}
 }
