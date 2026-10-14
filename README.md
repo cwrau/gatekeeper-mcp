@@ -8,21 +8,22 @@ One static Go binary. Three listeners: MCP over streamable HTTP for the sandbox,
 
 ## Tools and default tiers
 
-Tiers: 0 runs and is logged, 1 runs, is logged and sends an info notification, 2 waits for human approval, deny refuses. The first matching rule wins. Profile rules are checked before global rules, and anything no rule matches is denied. With `examples/gatekeeper.yaml`:
+Tiers: 0 runs and is logged, 1 runs, is logged and sends an info notification, 2 waits for human approval, deny refuses. The first matching rule wins, and a git or PR call that no rule matches is denied (`default: deny`). There is no separate allowlist: a rule that names a repository is both the permission and the tier (see [Policy](#policy)). With `examples/gatekeeper.yaml`:
 
 | Tool | Tier |
 |---|---|
 | `git_commit` (staged changes, signed on the host) | 0 |
-| `git_fetch` (allowlisted remote, into `refs/remotes/<remote>/`) | 0 |
+| `git_fetch` (a repository a rule names, into `refs/remotes/<remote>/`) | 0 |
 | `git_push` force, or to a protected branch | 2 |
-| `git_push` to an upstream on a host where the policy lists a fork remote | 2 |
-| `git_push` to a fork, or to an upstream on a host without a fork entry | 1 |
+| `git_push` to an upstream repository when the authenticated forge login owns a fork of it | 2 |
+| `git_push` to our own namespace, or to an upstream without a fork of ours | 1 |
 | `pr_create`, `pr_comment` | 1 |
 | `pr_merge` | 2, and only after the four-eyes check passed |
+| any call to a repository no rule names | deny |
 
-A push sends the commit that the branch pointed to when the request was checked, and a forced push uses a lease on the remote tip that was shown. Both are re-checked after approval. If anything changed, the push is refused with "state changed since approval was granted". `pr_merge` pins the PR head commit in the same way. Remotes are named by the agent, but git always gets the remote's validated URL, never the name. A remote must match an allowlisted `host` and `path` in the policy.
+A push sends the commit that the branch pointed to when the request was checked, and a forced push uses a lease on the remote tip that was shown. Both are re-checked after approval. If anything changed, the push is refused with "state changed since approval was granted". `pr_merge` pins the PR head commit in the same way. Remotes are named by the agent, but git always gets the remote's validated URL, never the name. Whether that destination is allowed is decided by the rules, on facts the forge reports about the repository behind the URL.
 
-These tools are served at `/mcp`. Registered upstream MCP servers are served at `/mcp/<name>`, and their calls are tiered by the `mcp:` policy section instead of `rules`.
+These tools are served at `/mcp`. Registered upstream MCP servers are served at `/mcp/<name>`, and their calls are tiered by the same `rules`, under the tool name `mcp:<server>/<tool>`.
 
 ## Integration contract
 
@@ -49,9 +50,98 @@ A tier 1 action sends an `info` notification after it ran. Detected repository t
 
 At most 8 approval notifications run at once. Beyond that a notification is dropped and logged; the approval stays pending and `gatekeeper pending` still lists it.
 
+## Policy
+
+One rule list decides every tool: the git and PR tools and the proxied MCP tools. There is no `remotes` block and no separate allowlist: a rule that names a repository is both the permission to touch it and its tier, and a call that no rule matches gets `default`. Copy `examples/gatekeeper.yaml` as a starting point. A config without `version: 2` is refused with an explanation, so an old file fails at load (and a `SIGHUP` reload keeps the running config).
+
+```yaml
+version: 2
+default: deny              # tier of a git or PR call no rule matches (default: deny)
+mcp_default: 2             # tier of a proxied MCP call no rule matches (default: 2)
+four_eyes: true            # pr_merge needs an approval from a third person (default: true)
+protected_fallback: [main, master]   # see "Failure semantics"
+rules:
+  - name: own repositories     # optional, shown in audit and approvals; "rule N" if absent
+    tier: 1                    # deny | 0 | 1 | 2 (plain scalars)
+    match:
+      tools:                   # tool-name regex -> conditions; any entry matching is enough
+        git_push:
+          args:
+            force: false
+          facts:
+            repo: 'github\.com/example-org/[^/]+'
+  - name: merge without four eyes on the scratch repo
+    tier: 2
+    four_eyes: false           # only allowed on a rule that can match pr_merge
+    match:
+      tools:
+        pr_merge:
+          facts:
+            repo: github\.com/example-org/scratch
+```
+
+- `version: 2` is required. `default` and `mcp_default` take `deny`, `0`, `1` or `2`. `four_eyes` is the default for `pr_merge`; a rule's own `four_eyes` overrides it, and the key is refused on a rule that no `pr_merge` tool pattern can match. `protected_fallback` is a list of branch-name globs. Unknown keys, duplicate keys and rules without a `tier` or without a `match.tools` entry are load errors.
+- Rules are tried in order and the first match wins. A rule matches when any entry of `match.tools` matches. An entry matches when its tool-name pattern matches the tool name and every `args` and `facts` condition matches (AND). Tool names are `git_commit`, `git_fetch`, `git_push`, `pr_create`, `pr_comment`, `pr_merge` and, for a proxied call, `mcp:<server>/<tool>`.
+- Every pattern is an RE2 regular expression compiled as `(?s)^(?:pattern)$`: it must match the whole value, `.` also matches a newline, there is no backtracking, and patterns are case-sensitive. A pattern is at most 512 bytes and a list at most 32 entries. A list of patterns means OR. A plain `true`, `false` or integer in YAML is taken literally (`force: true`); any other regular expression must be a string, and floats and null are refused. Write regular expressions in single quotes so that `\.` survives YAML.
+- `args` conditions look at what the agent sent. They are not trusted: the agent chooses them. They see the top-level arguments of the call as text: strings raw, booleans as `true`/`false`, numbers as their exact decimal value (`1e3` and `1000.0` are `1000`). A missing argument, an object, an array or null never matches. The git tools' arguments are `repo_path`, `remote`, `branch` and `force` (`git_push`), `message` (`git_commit`), `base`, `head`, `title`, `body` and `draft` (`pr_create`), `number` and `body` (`pr_comment`), and `number` and `method` (`pr_merge`). Proxied calls have the upstream's own argument names.
+- `facts` conditions look at what gatekeeper gathered itself from the forge with its own credentials. They are trusted: the agent cannot influence them, except by choosing which repository it points at. A rule that names a fact only for a call that has it can match: proxied MCP calls have no repository, so every fact except `profile` is unknown for them.
+
+### Facts
+
+| Fact | Meaning |
+|---|---|
+| `host` | Host of the remote URL, with a non-default port (`git.example.com:2222`). Needs no forge call. |
+| `repo` | Canonical `host/owner/name` as the forge reports it, with renames and redirects resolved (not the URL the agent used). On GitLab the owner is the full namespace path, so a project in a subgroup has more than three segments. |
+| `owner`, `forge` | Owner as the forge reports it, and `github` or `gitlab`. |
+| `is_fork`, `parent` | The repository is a fork, and of which `host/owner/name`. |
+| `own_fork` | The repository is a fork owned by the authenticated login on that host. A fork of someone else's, owned by them, is `false`. |
+| `has_own_fork` | The authenticated login on that host owns a fork of this repository. |
+| `protected` | The target branch is protected: the pushed branch for `git_push`, the base branch for `pr_create`. Falls back to `protected_fallback`. Unknown for tools without a branch. |
+| `default_branch`, `archived` | As named. |
+| `profile` | The session's `-profile`, empty if it has none. Always known. |
+
+"Ours" means only the login that `gh` or `glab` is authenticated as on that host. Facts are gathered lazily, only when a rule being evaluated needs them, so `git_commit` and rules without facts never call the forge. A result is cached per repository (and branch) for 5 minutes, and the login per host for an hour. A `SIGHUP` reload clears the cache.
+
+Because `repo` is the forge's canonical name, patterns are matched in the case the forge reports (`github.com/Example-Org/Repo` is not `github.com/example-org/repo`), not the case of the URL in the checkout. Check the spelling with `policy test -live`.
+
+### Failure semantics
+
+- Rules that name `repo` or any other forge-gathered fact need `gh` or `glab` and the network. Gathering uses the host's logins, so a host where neither CLI is authenticated can never match such a rule. That is the credential floor, and no rule can widen it.
+- A fact that cannot be gathered (API error, timeout, missing login, rate limit) is unknown. A rule that needs it never matches, not even for a condition like `has_own_fork: false`. The call falls through to the later rules and finally to `default: deny`. This includes `git_fetch`: with the forge unreachable a fetch that is allowed by a `repo` rule is denied.
+- `protected` is the exception. If the forge cannot say whether a branch is protected, the branch name is checked against `protected_fallback` (default `main` and `master`; `path.Match` globs). An invalid fallback pattern counts the branch as protected.
+- `pr_create`, `pr_comment` and `pr_merge` also detect the forge for the host, by probing `gh` and `glab` (github.com is GitHub). A host with neither authenticated gives a "rejected" error from the tool, not the default deny. A call that the policy denies makes no forge call at all.
+- A proxied call whose argument name differs only in case from any argument name that a rule uses (including the git-rule names such as `force` and `branch`) is denied before any rule is tried, because an upstream could read `Force` as `force`. For the same reason Load refuses two rule argument names that differ only in case.
+- Because a rule names the destination, a broad rule widens reach: a tier 0 rule with `repo: '.*'` allows every repository that `gh` or `glab` can reach, and `git_fetch` then reads all of them with the host's credentials. Keep `repo` patterns narrow and keep `default: deny`.
+
+### Approvals and audit
+
+A tier 2 approval (page, `gatekeeper pending` and the notification) shows `policy.rule`, the name of the deciding rule, and one `policy.fact.<name>` per fact that rule consulted. After the approval the facts are gathered again with the cache bypassed and the call is evaluated again. If the rule or a fact changed, the action is refused with "state changed since approval was granted". Audit records of git and PR calls carry `rule` and `policy_facts`. A call decided by a default carries `default` or `mcp_default` as its rule.
+
+### Testing a policy
+
+```
+gatekeeper policy test [-config FILE] -tool T [-profile P] [-arg k=v ...] [-fact k=v ...] [-live URL [-branch B]]
+gatekeeper policy list [-config FILE]
+```
+
+`policy test` evaluates one call against the config file and prints the tier, the winning rule and the facts it used, without running anything. `-fact` supplies a fact by hand, and a fact you do not give is unknown. `-live URL` gathers the real facts of a remote URL from the forge instead (with `-branch` for `protected`), which needs `gh` or `glab`, the network and the host's logins. `-tool` can be `mcp:<server>/<tool>`. For `pr_merge` it also prints the effective `four_eyes`.
+
+```
+$ gatekeeper policy test -tool git_push -arg force=false -fact repo=github.com/example-org/example-repo
+tier 1  rule "own repositories"
+matched own repositories
+  fact repo = github.com/example-org/example-repo
+
+$ gatekeeper policy test -tool git_push -arg force=false -fact repo=github.com/other/x
+tier deny  rule "default"
+no policy rule matches git_push; default
+```
+
+`policy list` prints, per rule, the tier and for each tool pattern which of the built-in tools it matches, so a pattern like `git_.*` that grows to cover a new tool is visible. It lists built-in tools only: proxied `mcp:<server>/<tool>` names are not listed.
+
 ## Upstream MCP servers
 
-Gatekeeper can connect to MCP servers on the host and offer their tools to a session, so the credentials those servers need stay on the host. Every call goes through the same gate as the git tools: a decision from the `mcp:` policy section, an audit record and, at tier 2, human approval.
+Gatekeeper can connect to MCP servers on the host and offer their tools to a session, so the credentials those servers need stay on the host. Every call goes through the same gate as the git tools: a decision from the policy rules (see [Policy](#policy)), an audit record and, at tier 2, human approval.
 
 ### Registration
 
@@ -97,35 +187,40 @@ Each registered upstream is served at `<listen.mcp>/mcp/<name>` with the same be
 
 Tool names and input schemas are the upstream's own. Tools whose names do not match `[A-Za-z0-9_.-]{1,128}`, or whose input schema is not an object, are skipped. Only tools are forwarded. Resources, prompts, sampling, elicitation and notifications are not. The endpoint is a stateless, POST-only server, so nothing is ever pushed to the agent. A `tools/list_changed` notification from the upstream only marks gatekeeper's cached tool list stale, and a changed list shows up on a later request. An unreachable upstream gives an empty tool list, not an error.
 
-Failures that originate in the upstream reach the agent as fixed texts: `upstream unavailable`, `upstream capacity reached` and `upstream rejected the call: code N`. Upstream-provided error text is not forwarded. The agent can also see `upstream call aborted: <context error>`, `result is larger than 4 MiB`, `result could not be encoded`, and the refusal texts of the gate and the policy, for example the `mcp:` rule reasons that name the server and the rule index.
+Failures that originate in the upstream reach the agent as fixed texts: `upstream unavailable`, `upstream capacity reached` and `upstream rejected the call: code N`. Upstream-provided error text is not forwarded. The agent can also see `upstream call aborted: <context error>`, `result is larger than 4 MiB`, `result could not be encoded`, and the refusal texts of the gate and the policy, for example the rule reasons, which name the deciding rule.
 
 Tool results, tool descriptions and annotations are the upstream's own and are passed on unmodified: gatekeeper does not filter prompt-injection content in them.
 
-### Policy
+### Policy for proxied tools
+
+Proxied calls are decided by the same `rules` (see [Policy](#policy)), under the tool name `mcp:<server>/<tool>`, with `mcp_default` (tier 2 if unset) for a call no rule matches:
 
 ```yaml
-mcp:
-  home-assistant:
-    default: 2             # optional, 2 if absent
-    rules:
-      - tool: ha_get_*
-        tier: 0
-      - tool: ha_call_service
-        args:
-          domain: [light, switch]
-        tier: 1
-      - tool: ha_restart
-        tier: deny
+mcp_default: 2
+rules:
+  - name: home assistant reads
+    tier: 0
+    match:
+      tools:
+        'mcp:home-assistant/ha_(get|list)_.*': {}
+  - name: home assistant lights
+    tier: 1
+    match:
+      tools:
+        'mcp:home-assistant/ha_call_service':
+          args:
+            domain: [light, switch]
+  - name: never restart
+    tier: deny
+    match:
+      tools:
+        'mcp:home-assistant/ha_restart': {}
 ```
 
-- The first matching rule wins. `tool` and the `args` patterns are globs: `*` matches any run of characters (including `/`, newline, comma and every other separator, so `light.*` matches `light.x\nlock.door`) and `?` matches one character. A pattern is printable ASCII without `[`, `]` and `\`, and it cannot be empty.
-- `args` maps a top-level argument name to a list of patterns. A rule matches when the tool matches and every named argument is present and matches one of its patterns.
-- A string argument is compared by its decoded text, a boolean as `true` or `false`, and a number by its exact decimal value, so `1e3`, `1000.0` and `1000` are the same, and the string `"1000"` matches the same patterns as the number. Objects, arrays and null are not scalars: a rule that names such an argument does not match, and neither does a rule that names an argument the call lacks. A deny rule keyed on an object, array or null argument can therefore never match.
-- A call with a top-level key that differs from a policy argument name only in case or Unicode folding is denied outright, and no rule is tried.
-- A call that no rule matches runs at the server's `default`, tier 2 if unset. A registered upstream without an `mcp:` entry runs everything at tier 2. An `mcp:` entry for a name nobody registered is allowed.
-- Tiers are the plain scalars `deny`, `0`, `1` and `2`. A malformed rule or glob is a config load error. There are no per-profile overrides for `mcp:`.
-- A tool that an unconditional rule (one without `args`) or the default sets to `deny` is left out of `tools/list`. That only hides the tool. The decision on every call is authoritative, so a rule with `args` can still allow a call to a hidden tool.
-- A rule keyed on an argument name sees only the exact spelling, and a call that uses a case-folded spelling is denied outright. An upstream that maps other spellings onto the same parameter, such as `dryRun` for `dry_run` or `-` and `_` folding, can skip a conditional deny rule. It can also defeat an allow rule: if the upstream folds `-` and `_` and the last value wins, `{"dry_run":"true","dry-run":"false"}` runs with `dry_run` false after an allow rule matched `dry_run=true`. For dangerous tools, prefer `default: deny` with explicit allow rules, and an upstream that rejects unknown or duplicate spellings of a parameter.
+- A rule matches only the arguments it names: every named argument must be present and match one of its patterns. Objects, arrays and null are not scalars, so a rule that names such an argument does not match. A deny rule keyed on an object, array or null argument can therefore never match.
+- A registered upstream that no rule names runs everything at `mcp_default`.
+- A tool that an unconditional entry (one without `args` or `facts`) or `mcp_default` sets to `deny` is left out of `tools/list`. That only hides the tool. The decision on every call is authoritative, so a rule with `args` can still allow a call to a hidden tool.
+- A rule keyed on an argument name sees only the exact spelling, and a call that uses a case-folded spelling is denied outright. An upstream that maps other spellings onto the same parameter, such as `dryRun` for `dry_run` or `-` and `_` folding, can skip a conditional deny rule. It can also defeat an allow rule: if the upstream folds `-` and `_` and the last value wins, `{"dry_run":"true","dry-run":"false"}` runs with `dry_run` false after an allow rule matched `dry_run=true`. For dangerous tools, prefer `mcp_default: deny` with explicit allow rules, and an upstream that rejects unknown or duplicate spellings of a parameter.
 
 ### Approval and audit
 
@@ -138,7 +233,7 @@ The arguments must be one JSON object. A call is refused before any decision if 
 - A top-level key with a control character (tab included), U+007F or U+FFFD. A top-level string value with a control character other than tab, newline and carriage return, or with U+007F or U+FFFD.
 - A top-level number literal over 64 bytes or with an exponent above 400.
 
-The value and number checks apply to top-level scalars only. Strings and numbers inside nested objects and arrays are passed on as they are, and the `mcp:` rules cannot match them.
+The value and number checks apply to top-level scalars only. Strings and numbers inside nested objects and arrays are passed on as they are, and rules cannot match them.
 
 The tier 1 info notification shows only `mcp:<server>/<tool>` and the argument names. The tier 2 approval notification summary includes the argument text, truncated, like the git tools do. The full text is on the approval page and in `gatekeeper pending`.
 
@@ -151,7 +246,7 @@ Audit records of a proxied call have the tool `mcp:<server>/<tool>` and the fact
 - When `upstream set` replaces a session's set, the upstreams that were removed (including by `{}`) or whose definition changed are stopped right after the response, in the background, and their stdio process groups are killed. Unchanged upstreams keep their connection and their process. A request that read the old set just before the replacement can still start the old upstream again; it then stops at the idle timeout, or when the session ends.
 - At most `upstreams.max_processes` stdio processes run at once; more calls fail with `upstream capacity reached`. Connecting times out after 30 s. A failing upstream is retried with exponential backoff from 500 ms up to 30 s.
 - http and sse upstreams connect from gatekeeper, so a URL that only the host can reach works from inside the sandbox. The stored headers go only to the definition URL's own scheme and host:port. An SSE `endpoint` event that names another origin is refused, and a default port written out explicitly counts as a different origin. Redirects are not followed. `HTTP_PROXY` and `HTTPS_PROXY` from gatekeeper's environment are honored, so such a proxy sees the headers of plain http upstreams.
-- A stdio server runs with the host user's `HOME` and full access to the host. Gatekeeper does not confine it. A server that takes file paths (a filesystem MCP, for example) sees host paths, not container paths, and the agent can pass it any host path, unless the server itself or an `mcp:` `args` rule restricts that. Keep such servers inside the sandbox instead.
+- A stdio server runs with the host user's `HOME` and full access to the host. Gatekeeper does not confine it. A server that takes file paths (a filesystem MCP, for example) sees host paths, not container paths, and the agent can pass it any host path, unless the server itself or an `args` rule on its `mcp:<server>/<tool>` name restricts that. Keep such servers inside the sandbox instead.
 
 ### Configuration
 
@@ -189,7 +284,7 @@ The unit deliberately has no `[Install]` section. Wiring it into boot (a `Wanted
 - If you set `approval.client_ip_header` (for example `CF-Connecting-IP`), the proxy must overwrite that header, otherwise a client can pick its own rate-limit key. Behind a tunnel without the header, every client shares the proxy's address and one client can use up the page's rate limit (`approval.rate_limit` requests per minute per client) for everyone.
 - `audit_path`, `sessions_path`, `state_db` and `listen.admin_socket` must be absolute and clean. Missing directories are created with mode 0700. An existing audit or socket directory must not be accessible to group or others, and the socket directory must be owned by the server's user. The audit log and the state database are mode 0600. Sessions and upstream definitions live in the state database (see [Configuration](#configuration)); `sessions_path` is only read once, to import an old session file.
 - The server sets its own HTTP timeouts. The MCP listener has no write timeout, because a call can wait for approval. Header read timeout is 10 s and idle timeout 60 s. The approval page has 10 s header, 15 s read, 30 s write and 60 s idle timeouts. Nothing logs requests or headers.
-- `SIGHUP` reloads the config file. Rules, remotes, profiles, `repo_config_allow` and the `mcp:` policy section (the proxy reads the policy on every call) apply to the next call. Listener addresses, the state paths (including `state_db`), `notify_command`, the `approval` settings, the `limits` and the `upstreams` settings need a restart; the server logs which of them changed. An invalid file keeps the running config.
+- `SIGHUP` reloads the config file. The rules, `default`, `mcp_default`, `four_eyes`, `protected_fallback` and `repo_config_allow` (the proxy reads the policy on every call) apply to the next call, and the reload clears the gathered-facts cache. Listener addresses, the state paths (including `state_db`), `notify_command`, the `approval` settings, the `limits` and the `upstreams` settings need a restart; the server logs which of them changed. An invalid file keeps the running config.
 - `SIGINT`/`SIGTERM` shut down: the listeners stop accepting, waiting approvals are canceled, running actions get a 10 s grace period and are then canceled, in-flight handlers and notifiers are awaited (bounded), then the upstream pool closes, then the audit log, and the session database last. The admin socket is removed. A shutdown takes up to about 17 s (10 s grace period, 2 s margin, 5 s wait for handlers), plus up to 30 s more if the upstream pool has to wait for an upstream that is still connecting (the connect limit).
 - At startup and then hourly, stale per-call shadow git directories older than one hour are removed.
 
@@ -211,21 +306,21 @@ Each session has two token buckets, both configured under `limits:`:
 - Errors and git output returned to the agent have every host path under a mapped root (or `~`) rewritten to its container path, and every other absolute path replaced by `<host path>`. A path token ends at whitespace, so the part after a space of an unmapped host path that contains spaces can still reach the agent. Audit records keep host paths. The audit log (JSON Lines) never contains tokens or approval URLs. Every action is recorded in two phases: a `decision` record before it runs, and if that record cannot be written the action is refused; then a `result` record afterwards.
 - Tier 2 approvals are capped at 3 pending per session and 20 overall. Approvals of a session that were denied, timed out or canceled within the last minute count against its cap.
 - Audit growth: a fact value longer than 512 bytes is stored in the audit log as its first 256 bytes (cut back to a character boundary) followed by `…[N bytes, sha256:<hex>]` of the whole value. Approval pages, `gatekeeper pending` and the approval hash always use the full text. With the rate limits this bounds what one session can add to the log per minute: at most `tool_calls_per_minute` calls, each with records of a few KB. The log is never rotated by the server: rotate it externally with copy and truncate, because the server keeps the file open.
-- `git_fetch` uses the host's credentials, so it gives the sandbox read access to every repository that matches an allowlisted `host` and `path` glob, not only to the repositories it was given. Keep the globs narrow.
+- `git_fetch` uses the host's credentials, so it gives the sandbox read access to every repository that a `git_fetch` rule's `repo` pattern matches, not only to the repositories it was given. Keep the patterns narrow.
 
 ## Residual risks
 
 - GitHub comment and PR text can trigger third-party bot commands, for example `@dependabot merge`. This is not blocked. GitLab quick actions are blocked: any line starting with `/` is refused.
 - Any process running as the same uid that can reach the admin socket has full admin rights: it can register sessions and approve actions. Never mount the socket's directory or any ancestor into a sandbox. Root (uid 0) is rejected by the socket's peer check, so run the CLI as the host user. Only the socket's own directory is checked for ownership and mode. Directories above it are not.
 - Repository swaps during commit and fetch are detected, not prevented. Identity is checked right before git starts and again after it exits. A detected change revokes the session. A symlink swap that exists only while git runs is missed, and can make host git commit or fetch in another repository the host user can reach. That never gives code execution or credential access, because git only sees the generated shadow config with hooks disabled. Pushes are bound to a commit id read through `os.Root` beneath the mapped root, so content from another repository can only be pushed if that repository already contains the approved commit.
-- Fork over-denial: `fork_exists` is derived from the policy, never from the repository. An upstream push counts as having a fork whenever the policy lists any `role: fork` remote on the same host, whether or not this repository has one. With the example rules, every upstream push to github.com is therefore tier 2. A policy that maps `fork_exists: true` to `deny` denies all of them. Put a more specific rule earlier if you need something else.
-- The default protected branches are only `main` and `master`. Setting `protected_branches` on a remote replaces that default instead of extending it.
+- Fail closed on the forge: rules that name `repo` (or any other gathered fact) need `gh` or `glab` and the network. With the forge unreachable, or no login on the host, they never match and the call falls through to `default: deny`, `git_fetch` included. That is intended, but it means a forge outage stops pushes and fetches too (see [Failure semantics](#failure-semantics)).
+- When the forge cannot say whether a branch is protected, only `protected_fallback` (default `main` and `master`) stands in for it. Other protected branches are not recognized then.
 - GitLab MR creation supports same-project branches only. GitLab's API does not tie approvals to a commit, so four-eyes merges on GitLab require the project setting `reset_approvals_on_push`. Without it the merge is denied. `pr_merge` approval facts do not include the PR's base branch or title, so the policy cannot tier merges by target branch.
 - Repositories with `objects/info/alternates` (clones made with `--shared` or `--reference`), symlinked refs or objects, or the reftable ref format are refused. Shallow repositories may fail to push or fetch, and reflogs are not written.
 - Filter drivers from the host's global git config (for example git-lfs) still run when the work tree's `.gitattributes` names them. Repo-defined filters and `info/attributes` stay inert.
 - The approval page's UUID is the only barrier on a public tunnel. Put access control in front of it.
-- Remote hosts are matched by name, as plain strings. IP literals and numeric host forms are not normalized, so allowlist hosts by name. IPv6 remote hosts are not supported.
-- A non-default port is part of the host. Write it in the policy as `host: gitlab.example.com:2222`. Default ports (22 for ssh, 443 for https) are dropped. Ports with leading zeros never match, which fails closed.
+- Remote hosts are taken by name, as plain strings. IP literals and numeric host forms are not normalized, so address forges by name in `host` and `repo` patterns. IPv6 remote hosts are not supported.
+- A non-default port is part of the host. Write it in the policy as `host: 'gitlab\.example\.com:2222'`. Default ports (22 for ssh, 443 for https) are dropped. Ports with leading zeros never match, which fails closed.
 - The MCP listener has no rate limit for failed authentication. Tokens are 256-bit random values. Limit connections with a firewall or connection cap if the listener is exposed beyond the sandbox bridge.
 - After approval, an action runs to completion even if the agent disconnects, bounded by 10 minutes. The result is then only in the audit log. Shutting down during a remote merge can record `failed` for a merge that did land. Killing the process mid-action leaves a `decision` record without a `result`. The audit log is not fsynced.
 - For a tier 2 force push, the remote tip is looked up with the host's credentials (`git ls-remote`, read only) before the human decides, and a tier 2 merge reads the PR's reviews from the forge. Both happen only when the tier 2 rate limit and the pending cap would let the request through.
