@@ -381,21 +381,33 @@ func fixtureRepos() map[string]forge.RepoFacts {
 // fakeFacts is a forge.FactSource with fixed answers; calls are counted so
 // tests can see what was (not) asked.
 type fakeFacts struct {
-	mu        sync.Mutex
-	forge     string
-	repos     map[string]forge.RepoFacts // key host/path
-	repoErr   error
-	protected map[string]bool // key host/path#branch
-	protErr   error
-	repoCalls int
-	forgot    []string
+	mu         sync.Mutex
+	forge      string
+	repos      map[string]forge.RepoFacts // key host/path
+	repoErr    error
+	protected  map[string]bool // key host/path#branch
+	protErr    error
+	repoCalls  int
+	forgeCalls int
+	forgot     []string
 }
 
 func newFakeFacts() *fakeFacts {
 	return &fakeFacts{forge: "github", repos: map[string]forge.RepoFacts{}, protected: map[string]bool{}}
 }
 
-func (f *fakeFacts) Forge(context.Context, string) (string, error) { return f.forge, nil }
+func (f *fakeFacts) Forge(context.Context, string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.forgeCalls++
+	return f.forge, nil
+}
+
+func (f *fakeFacts) forgeDetections() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.forgeCalls
+}
 
 func (f *fakeFacts) Repo(_ context.Context, i remote.Info) (forge.RepoFacts, error) {
 	f.mu.Lock()

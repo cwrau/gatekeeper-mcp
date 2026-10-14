@@ -342,6 +342,24 @@ func (d *Deps) forgeFor(ctx context.Context, t target) (forge.Forge, error) {
 	return f, nil
 }
 
+// errNoForge is the result of a Run that must never be reached: the call was
+// denied by the policy, so no forge client was looked up.
+var errNoForge = errors.New("no forge client for a denied call")
+
+// forgeUnlessDenied returns t's forge client, or nil without any forge call
+// when dec denies (the gate then denies and audits the call). A lookup failure
+// is rejected (audited).
+func (c *call) forgeUnlessDenied(ctx context.Context, t target, dec policy.Decision) (forge.Forge, error) {
+	if dec.Tier == policy.Deny {
+		return nil, nil
+	}
+	fg, err := c.d.forgeFor(ctx, t)
+	if err != nil {
+		return nil, c.reject(err)
+	}
+	return fg, nil
+}
+
 // factsFor returns the lookup of the facts a rule may ask for. host needs no
 // API; protected is the target branch's protection (API, else protected_fallback
 // by branch name; unknown without a branch); everything else comes from one
@@ -701,11 +719,20 @@ func (d *Deps) GitFetch(ctx context.Context, sess session.Session, in FetchInput
 	if err != nil {
 		return gate.Output{}, err
 	}
-	a := d.action(ctx, cfg, tool, sess, t, "", map[string]string{"repo_path": in.RepoPath, "remote": in.Remote})
-	dec := cfg.Evaluate(a)
+	newAction := func(ctx context.Context) policy.Action {
+		return d.action(ctx, cfg, tool, sess, t, "", map[string]string{"repo_path": in.RepoPath, "remote": in.Remote})
+	}
+	factsFor := func(dec policy.Decision) map[string]string {
+		return withPolicy(map[string]string{"repo": rc.repo.WorkTree, "remote": t.name, "url": t.url()}, dec)
+	}
+	a := newAction(ctx)
 	return c.do(ctx, cfg, gate.Request{
 		Action: a,
-		Desc:   approval.Desc{Tool: tool, Facts: withPolicy(map[string]string{"repo": rc.repo.WorkTree, "remote": t.name, "url": t.url()}, dec)},
+		Desc:   approval.Desc{Tool: tool, Facts: factsFor(cfg.Evaluate(a))},
+		Verify: func(ctx context.Context) (approval.Desc, error) {
+			fresh := d.recheck(cfg, t, func() policy.Action { return newAction(ctx) })
+			return approval.Desc{Tool: tool, Facts: factsFor(fresh)}, nil
+		},
 		Run: func(ctx context.Context) (gate.Output, error) {
 			res, err := gitexec.Fetch(ctx, d.Git, rc.repo, t.rawURL, t.name)
 			return toOutput(res), err
@@ -734,22 +761,35 @@ func (d *Deps) PRCreate(ctx context.Context, sess session.Session, in PRCreateIn
 	if err != nil {
 		return gate.Output{}, err
 	}
-	fg, err := d.forgeFor(ctx, t)
-	if err != nil {
-		return gate.Output{}, c.reject(err)
+	newAction := func(ctx context.Context) policy.Action {
+		return d.action(ctx, cfg, tool, sess, t, in.Base, map[string]string{
+			"repo_path": in.RepoPath, "remote": in.Remote, "title": in.Title, "body": in.Body,
+			"base": in.Base, "head": in.Head, "draft": strconv.FormatBool(in.Draft),
+		})
 	}
-	a := d.action(ctx, cfg, tool, sess, t, in.Base, map[string]string{
-		"repo_path": in.RepoPath, "remote": in.Remote, "title": in.Title, "body": in.Body,
-		"base": in.Base, "head": in.Head, "draft": strconv.FormatBool(in.Draft),
-	})
-	dec := cfg.Evaluate(a)
-	return c.do(ctx, cfg, gate.Request{
-		Action: a,
-		Desc: approval.Desc{Tool: tool, Facts: withPolicy(map[string]string{
+	factsFor := func(dec policy.Decision) map[string]string {
+		return withPolicy(map[string]string{
 			"repo": rc.repo.WorkTree, "remote": t.name, "url": t.url(), "base": in.Base, "head": in.Head,
 			"title": in.Title, "body": in.Body, "draft": strconv.FormatBool(in.Draft),
-		}, dec)},
+		}, dec)
+	}
+	a := newAction(ctx)
+	dec := cfg.Evaluate(a)
+	fg, err := c.forgeUnlessDenied(ctx, t, dec)
+	if err != nil {
+		return gate.Output{}, err
+	}
+	return c.do(ctx, cfg, gate.Request{
+		Action: a,
+		Desc:   approval.Desc{Tool: tool, Facts: factsFor(dec)},
+		Verify: func(ctx context.Context) (approval.Desc, error) {
+			fresh := d.recheck(cfg, t, func() policy.Action { return newAction(ctx) })
+			return approval.Desc{Tool: tool, Facts: factsFor(fresh)}, nil
+		},
 		Run: func(ctx context.Context) (gate.Output, error) {
+			if fg == nil {
+				return gate.Output{}, errNoForge
+			}
 			url, err := fg.Create(ctx, t.info, in.Title, in.Body, in.Base, in.Head, in.Draft)
 			return gate.Output{Stdout: url}, err
 		},
@@ -773,20 +813,33 @@ func (d *Deps) PRComment(ctx context.Context, sess session.Session, in PRComment
 	if err != nil {
 		return gate.Output{}, err
 	}
-	fg, err := d.forgeFor(ctx, t)
-	if err != nil {
-		return gate.Output{}, c.reject(err)
+	newAction := func(ctx context.Context) policy.Action {
+		return d.action(ctx, cfg, tool, sess, t, "", map[string]string{
+			"repo_path": in.RepoPath, "remote": in.Remote, "number": strconv.Itoa(in.Number), "body": in.Body,
+		})
 	}
-	a := d.action(ctx, cfg, tool, sess, t, "", map[string]string{
-		"repo_path": in.RepoPath, "remote": in.Remote, "number": strconv.Itoa(in.Number), "body": in.Body,
-	})
+	factsFor := func(dec policy.Decision) map[string]string {
+		return withPolicy(map[string]string{
+			"repo": rc.repo.WorkTree, "remote": t.name, "url": t.url(), "number": strconv.Itoa(in.Number), "body": in.Body,
+		}, dec)
+	}
+	a := newAction(ctx)
 	dec := cfg.Evaluate(a)
+	fg, err := c.forgeUnlessDenied(ctx, t, dec)
+	if err != nil {
+		return gate.Output{}, err
+	}
 	return c.do(ctx, cfg, gate.Request{
 		Action: a,
-		Desc: approval.Desc{Tool: tool, Facts: withPolicy(map[string]string{
-			"repo": rc.repo.WorkTree, "remote": t.name, "url": t.url(), "number": strconv.Itoa(in.Number), "body": in.Body,
-		}, dec)},
+		Desc:   approval.Desc{Tool: tool, Facts: factsFor(dec)},
+		Verify: func(ctx context.Context) (approval.Desc, error) {
+			fresh := d.recheck(cfg, t, func() policy.Action { return newAction(ctx) })
+			return approval.Desc{Tool: tool, Facts: factsFor(fresh)}, nil
+		},
 		Run: func(ctx context.Context) (gate.Output, error) {
+			if fg == nil {
+				return gate.Output{}, errNoForge
+			}
 			return gate.Output{}, fg.Comment(ctx, t.info, in.Number, in.Body)
 		},
 	})
@@ -810,10 +863,6 @@ func (d *Deps) PRMerge(ctx context.Context, sess session.Session, in PRMergeInpu
 	if err != nil {
 		return gate.Output{}, err
 	}
-	fg, err := d.forgeFor(ctx, t)
-	if err != nil {
-		return gate.Output{}, c.reject(err)
-	}
 	newAction := func(ctx context.Context) policy.Action {
 		return d.action(ctx, cfg, tool, sess, t, "", map[string]string{
 			"repo_path": in.RepoPath, "remote": in.Remote, "number": strconv.Itoa(in.Number), "method": in.Method,
@@ -821,6 +870,21 @@ func (d *Deps) PRMerge(ctx context.Context, sess session.Session, in PRMergeInpu
 	}
 	a := newAction(ctx)
 	dec := cfg.Evaluate(a)
+	if dec.Tier == policy.Deny {
+		// No forge call for a denied merge: the gate denies and audits it, and
+		// the agent learns nothing about the PR's review state.
+		return c.do(ctx, cfg, gate.Request{
+			Action: a,
+			Desc: approval.Desc{Tool: tool, Facts: withPolicy(map[string]string{
+				"repo": rc.repo.WorkTree, "remote": t.name, "url": t.url(), "number": strconv.Itoa(in.Number), "method": in.Method,
+			}, dec)},
+			Run: func(context.Context) (gate.Output, error) { return gate.Output{}, errNoForge },
+		})
+	}
+	fg, err := d.forgeFor(ctx, t)
+	if err != nil {
+		return gate.Output{}, c.reject(err)
+	}
 	// The forge lookup uses the host's credentials: a tier 2 merge that would be
 	// refused for the rate limit or the pending cap anyway must not make it.
 	if dec.Tier == policy.Tier2 {

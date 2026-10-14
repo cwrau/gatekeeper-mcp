@@ -971,6 +971,109 @@ func TestPushToAnUnlistedRepoIsDenied(t *testing.T) {
 	}
 }
 
+// TestDeniedPRToolsNeverAskTheForge: a PR tool call the policy denies (here a
+// repository no rule allows) makes no forge call with the host's credentials,
+// not even the forge detection, and the agent only learns the policy denial.
+func TestDeniedPRToolsNeverAskTheForge(t *testing.T) {
+	const stranger = "example.test/stranger/proj"
+	for name, call := range map[string]func(f *fixture) error{
+		"pr_merge": func(f *fixture) error {
+			_, err := f.deps.PRMerge(bg(), f.sess, PRMergeInput{RepoPath: "/workspace", Remote: "stranger", Number: 7, Method: "merge"})
+			return err
+		},
+		"pr_create": func(f *fixture) error {
+			_, err := f.deps.PRCreate(bg(), f.sess, PRCreateInput{RepoPath: "/workspace", Remote: "stranger", Title: "t", Base: "main", Head: "x"})
+			return err
+		},
+		"pr_comment": func(f *fixture) error {
+			_, err := f.deps.PRComment(bg(), f.sess, PRCommentInput{RepoPath: "/workspace", Remote: "stranger", Number: 7, Body: "b"})
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			// Four-eyes would fail too: the agent must not see that.
+			f.forge.review.Approvers = nil
+			sh(t, f.hostDir, "remote", "add", "stranger", "https://"+stranger+".git")
+			err := call(f)
+			if !errors.Is(err, gate.ErrDenied) || !strings.Contains(err.Error(), "no policy rule matches "+name+"; default") || strings.Contains(err.Error(), "four-eyes") {
+				t.Fatalf("err = %v", err)
+			}
+			f.assertErrPathFree(t, err)
+			if r := f.assertDeniedAudit(t, name, "default"); r.Facts["policy.rule"] != "default" || r.Facts["url"] != stranger {
+				t.Fatalf("audit = %+v", r)
+			}
+			merged, created, commented, approvals := f.forge.state()
+			if len(merged)+len(created)+len(commented)+approvals != 0 || f.facts.forgeDetections() != 0 {
+				t.Fatalf("forge asked for a denied call: merged %v created %v commented %v approvals %d detections %d",
+					merged, created, commented, approvals, f.facts.forgeDetections())
+			}
+		})
+	}
+}
+
+// TestFactChangeAfterApprovalIsStateChangedForEveryTier2Tool: fetch, PR
+// creation and comments re-check the facts after an approval like push and
+// merge do.
+func TestFactChangeAfterApprovalIsStateChangedForEveryTier2Tool(t *testing.T) {
+	for _, tc := range []struct {
+		tool, remote string
+		call         func(f *fixture) error
+	}{
+		{"git_fetch", "fork", func(f *fixture) error {
+			_, err := f.deps.GitFetch(bg(), f.sess, FetchInput{RepoPath: "/workspace", Remote: "fork"})
+			return err
+		}},
+		{"pr_create", "origin", func(f *fixture) error {
+			_, err := f.deps.PRCreate(bg(), f.sess, PRCreateInput{RepoPath: "/workspace", Remote: "origin", Title: "t", Base: "main", Head: "x"})
+			return err
+		}},
+		{"pr_comment", "origin", func(f *fixture) error {
+			_, err := f.deps.PRComment(bg(), f.sess, PRCommentInput{RepoPath: "/workspace", Remote: "origin", Number: 7, Body: "b"})
+			return err
+		}},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			f := newFixture(t)
+			f.commitOnBranch(t, "main")
+			f.prependRules(t, "  - name: active repos need a human\n    tier: 2\n    match:\n      tools:\n        "+tc.tool+":\n          facts: {archived: false}\n")
+			done := make(chan error, 1)
+			go func() { done <- tc.call(f) }()
+			id := f.approvalID(t)
+			repo := forkRepo
+			if tc.remote == "origin" {
+				repo = upstreamRepo
+			}
+			f.facts.set(func(ff *fakeFacts) {
+				rf := ff.repos[repo]
+				rf.Archived = true
+				ff.repos[repo] = rf
+			})
+			before := f.runner.subcommands()
+			if err := f.mgr.DecideID(id, true, "admin-cli"); err != nil {
+				t.Fatal(err)
+			}
+			err := <-done
+			if !errors.Is(err, gate.ErrStateChanged) {
+				t.Fatalf("err = %v", err)
+			}
+			f.assertErrPathFree(t, err)
+			if after := f.runner.subcommands(); slices.Contains(after[len(before):], "fetch") {
+				t.Fatal("fetched although the facts changed after the approval")
+			}
+			if _, created, commented, _ := f.forge.state(); len(created)+len(commented) != 0 {
+				t.Fatalf("forge acted although the facts changed: created %v commented %v", created, commented)
+			}
+			if r := f.lastRecord(t, tc.tool); r.Decision != "state-changed" {
+				t.Fatalf("audit = %+v", r)
+			}
+			if _, forgot := f.facts.state(); !slices.Contains(forgot, repo) {
+				t.Fatalf("the re-check did not bypass the cache: forgot = %q", forgot)
+			}
+		})
+	}
+}
+
 // TestUnreachableForgeFallsThroughToDeny: when the forge cannot be asked, every
 // rule naming a gathered fact fails to match (not even a `false` matches), so
 // the push ends at the default.
