@@ -1237,3 +1237,50 @@ func TestDeniedDecisionRecordNamesTheDefault(t *testing.T) {
 		t.Fatal("no denied record")
 	}
 }
+
+// loadPolicy loads a v2 policy (rules YAML) through policy.Load.
+func loadPolicy(t *testing.T, rules string) *policy.Config {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "c.yaml")
+	y := "listen:\n  mcp: 0.0.0.0:1\n  approval: 127.0.0.1:2\n  admin_socket: /x\napproval:\n  base_url: https://g\naudit_path: /a\nsessions_path: /s\nversion: 2\nrules:\n" + rules
+	if err := os.WriteFile(p, []byte(y), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := policy.Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// The facts the deciding rule used reach the audit record, bounded like the
+// other facts, and so do the facts that could not be gathered.
+func TestDecisionRecordCarriesBoundedPolicyFactsAndUnknown(t *testing.T) {
+	cfg := loadPolicy(t, "  - tier: 0\n    match:\n      tools:\n        t:\n          facts: {repo: x}\n"+
+		"  - name: by profile\n    tier: 0\n    match:\n      tools:\n        t:\n          facts: {profile: '.*'}\n")
+	e := newEnv(t, policy.Tier0, time.Second)
+	e.g.Policy = func() *policy.Config { return cfg }
+	long := strings.Repeat("p", 2000)
+	r := req(ok)
+	r.Action.Profile = long
+	if _, err := e.g.Do(context.Background(), r); err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for _, rec := range e.records(t) {
+		if rec.Phase != "decision" || rec.Decision != "allowed" {
+			continue
+		}
+		found = true
+		got := rec.PolicyFacts["profile"]
+		if rec.Rule != "by profile" || len(got) >= len(long) || !strings.HasPrefix(got, strings.Repeat("p", 256)) || !strings.Contains(got, "[2000 bytes, sha256:") {
+			t.Errorf("policy facts not bounded: rule %q profile %q", rec.Rule, got)
+		}
+		if len(rec.PolicyUnknown) != 1 || rec.PolicyUnknown[0] != "repo" {
+			t.Errorf("policy_unknown = %q, want [repo]", rec.PolicyUnknown)
+		}
+	}
+	if !found {
+		t.Fatal("no decision record")
+	}
+}

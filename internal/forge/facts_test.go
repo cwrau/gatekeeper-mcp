@@ -272,6 +272,14 @@ func TestGitLabRepoFacts(t *testing.T) {
 	}
 }
 
+// A `null` forks reply is malformed, not "no fork": the facts are unknown.
+func TestGitLabNullForksReplyIsAnError(t *testing.T) {
+	info := remote.Info{Host: "git.example.com", Path: "example-group/example-repo"}
+	if rf, err := newTestGatherer(gitlabRunner(glProject, `null`)).Repo(context.Background(), info); err == nil {
+		t.Fatalf("null forks reply accepted: %+v", rf)
+	}
+}
+
 func TestGitLabOwnFork(t *testing.T) {
 	info := remote.Info{Host: "git.example.com", Path: "example-user/example-repo"}
 	r := gitlabRunner(glFork, `[]`)

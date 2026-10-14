@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cwrau/gatekeeper-mcp/internal/approval"
 	"github.com/cwrau/gatekeeper-mcp/internal/forge"
 	"github.com/cwrau/gatekeeper-mcp/internal/gate"
 	"github.com/cwrau/gatekeeper-mcp/internal/gitexec"
@@ -1201,7 +1202,7 @@ func TestTierTwoApprovalCarriesPolicyFacts(t *testing.T) {
 		t.Fatalf("pending = %+v", v)
 	}
 	facts := v[0].Desc.Facts
-	if got, want := policyKeys(facts), []string{"policy.fact.protected", "policy.fact.repo", "policy.rule"}; !slices.Equal(got, want) {
+	if got, want := policyKeys(facts), []string{"policy.fact.protected", "policy.fact.repo", "policy.rule", "policy.tier"}; !slices.Equal(got, want) || facts["policy.tier"] != "2" {
 		t.Fatalf("policy facts = %q, want %q", got, want)
 	}
 	if facts["policy.rule"] != "protected branches need a human" || facts["policy.fact.repo"] != forkRepo || facts["policy.fact.protected"] != "true" {
@@ -1212,6 +1213,20 @@ func TestTierTwoApprovalCarriesPolicyFacts(t *testing.T) {
 	}
 	if err := <-done; !errors.Is(err, gate.ErrApprovalDenied) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// A re-check that lands on a rule with the same name but another tier must
+// change the approved description: two rules may share a name.
+func TestPolicyFactsCarryTheTier(t *testing.T) {
+	a := policyFacts(policy.Decision{Tier: policy.Tier2, Rule: "same"})
+	b := policyFacts(policy.Decision{Tier: policy.Tier1, Rule: "same"})
+	if a["policy.tier"] != "2" || b["policy.tier"] != "1" {
+		t.Fatalf("policy facts = %v / %v", a, b)
+	}
+	da, db := approval.Desc{Tool: "git_push", Facts: a}, approval.Desc{Tool: "git_push", Facts: b}
+	if da.Hash() == db.Hash() {
+		t.Fatal("same rule name, other tier: the approval hash did not change")
 	}
 }
 

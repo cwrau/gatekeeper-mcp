@@ -115,7 +115,7 @@ Because `repo` is the forge's canonical name, patterns are matched in the case t
 
 ### Approvals and audit
 
-A tier 2 approval (page, `gatekeeper pending` and the notification) shows `policy.rule`, the name of the deciding rule, and one `policy.fact.<name>` per fact that rule consulted. After the approval the facts are gathered again with the cache bypassed and the call is evaluated again. If the rule or a fact changed, the action is refused with "state changed since approval was granted". Audit records of git and PR calls carry `rule` and `policy_facts`, and `policy_unknown` lists the facts a candidate rule needed but that could not be gathered (the server also logs a warning naming the repository and the forge error). A call decided by a default carries `default` or `mcp_default` as its rule.
+A tier 2 approval (page, `gatekeeper pending` and the notification) shows `policy.rule`, the name of the deciding rule, `policy.tier`, its tier, and one `policy.fact.<name>` per fact that rule consulted. After the approval the facts are gathered again with the cache bypassed and the call is evaluated again. If the rule, its tier or a fact changed, the action is refused with "state changed since approval was granted". Audit records of git and PR calls carry `rule` and `policy_facts`, and `policy_unknown` lists the facts a candidate rule needed but that could not be gathered (the server also logs a warning naming the repository and the forge error). A call decided by a default carries `default` or `mcp_default` as its rule.
 
 ### Testing a policy
 

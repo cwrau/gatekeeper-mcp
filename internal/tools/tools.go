@@ -453,7 +453,8 @@ func (d *Deps) action(ctx context.Context, cfg *policy.Config, tool string, sess
 // policyFacts is what the approver sees and what a re-check compares: the rule
 // that decided and the facts it consulted.
 func policyFacts(dec policy.Decision) map[string]string {
-	out := map[string]string{"policy.rule": dec.Rule}
+	// The tier too: two rules may share a name.
+	out := map[string]string{"policy.rule": dec.Rule, "policy.tier": dec.Tier.String()}
 	for k, v := range dec.Facts {
 		out["policy.fact."+k] = v
 	}

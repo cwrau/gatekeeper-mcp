@@ -53,6 +53,10 @@ func (g *Gatherer) gitlabRepo(ctx context.Context, info remote.Info) (RepoFacts,
 	if err := g.glab(ctx, info.Host, "projects/"+strconv.Itoa(*p.ID)+"/forks?owned=true&per_page=1", &forks); err != nil {
 		return RepoFacts{}, err
 	}
+	if forks == nil {
+		// `null` decodes to a nil slice; only an array says "no fork".
+		return RepoFacts{}, errors.New("malformed forks reply")
+	}
 	rf := RepoFacts{
 		Host: info.Host, Repo: info.Host + "/" + p.PathWithNamespace, Owner: p.Namespace.FullPath, Forge: forgeGitLab,
 		IsFork: p.ForkedFrom != nil, Archived: *p.Archived, HasOwnFork: len(forks) > 0, DefaultBranch: p.DefaultBranch,
