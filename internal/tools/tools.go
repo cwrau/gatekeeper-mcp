@@ -361,8 +361,9 @@ func (c *call) forgeUnlessDenied(ctx context.Context, t target, dec policy.Decis
 }
 
 // factsFor returns the lookup of the facts a rule may ask for. host needs no
-// API; protected is the target branch's protection (API, else protected_fallback
-// by branch name; unknown without a branch); everything else comes from one
+// API; protected is true when the branch name matches protected_fallback or
+// the forge says the branch is protected (an API error leaves the name list;
+// unknown without a branch); everything else comes from one
 // cached forge lookup of the repository and is unknown when that fails. Each
 // lookup happens at most once per returned function, so the handler's and the
 // gate's evaluation of the same action see the same facts.
@@ -387,8 +388,10 @@ func (d *Deps) factsFor(ctx context.Context, cfg *policy.Config, info remote.Inf
 	var prot *bool
 	protected := func() bool {
 		if prot == nil {
+			// A name in protected_fallback is always protected; otherwise the
+			// forge decides (an API error leaves only the name list).
 			p := cfg.ProtectedByName(branch)
-			if d.Facts != nil {
+			if !p && d.Facts != nil {
 				if v, err := d.Facts.Protected(ctx, info, branch); err == nil {
 					p = v
 				}

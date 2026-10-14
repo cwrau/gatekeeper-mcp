@@ -1145,6 +1145,38 @@ func TestProtectedFallsBackToTheBranchName(t *testing.T) {
 	}
 }
 
+// TestProtectedNamesStayProtectedWhatEverTheAPISays: a branch named in
+// protected_fallback (default main, master) is always protected, even when the
+// forge reports it unprotected (rulesets are not queried); for any other
+// branch the API answer decides.
+func TestProtectedNamesStayProtectedWhatEverTheAPISays(t *testing.T) {
+	f := newFixture(t)
+	f.facts.set(func(ff *fakeFacts) {
+		ff.protected[forkRepo+"#main"] = false
+		ff.protected[forkRepo+"#feature/x"] = false
+	})
+	f.commitOnBranch(t, "main")
+	done := pushAsync(f, PushInput{RepoPath: "/workspace", Remote: "fork", Branch: "main"})
+	id := f.approvalID(t)
+	if v := f.mgr.PendingViews(); len(v) != 1 || v[0].Desc.Facts["policy.fact.protected"] != "true" ||
+		v[0].Desc.Facts["policy.rule"] != "protected branches need a human" {
+		t.Fatalf("pending = %+v", v)
+	}
+	if err := f.mgr.DecideID(id, false, "admin-cli"); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, gate.ErrApprovalDenied) {
+		t.Fatalf("main: err = %v", err)
+	}
+	sh(t, f.hostDir, "switch", "-q", "-c", "feature/x")
+	if _, err := f.deps.GitPush(bg(), f.sess, PushInput{RepoPath: "/workspace", Remote: "fork", Branch: "feature/x"}); err != nil {
+		t.Fatalf("feature/x: %v", err)
+	}
+	if r := f.lastRecord(t, "git_push"); r.Decision != "executed" || r.Tier != "1" || r.Facts["policy.fact.protected"] != "false" {
+		t.Fatalf("feature/x audit = %+v", r)
+	}
+}
+
 // TestTierTwoApprovalCarriesPolicyFacts: the approver sees the deciding rule
 // and every fact it consulted, and nothing else from the policy.
 func TestTierTwoApprovalCarriesPolicyFacts(t *testing.T) {
@@ -1177,11 +1209,12 @@ func TestTierTwoApprovalCarriesPolicyFacts(t *testing.T) {
 // the push.
 func TestFactChangeAfterApprovalIsStateChanged(t *testing.T) {
 	f := newFixture(t)
-	f.facts.set(func(ff *fakeFacts) { ff.protected[forkRepo+"#main"] = true })
-	f.commitOnBranch(t, "main")
-	done := pushAsync(f, PushInput{RepoPath: "/workspace", Remote: "fork", Branch: "main"})
+	// feature/x is not in protected_fallback, so only the API protects it.
+	f.facts.set(func(ff *fakeFacts) { ff.protected[forkRepo+"#feature/x"] = true })
+	f.commitOnBranch(t, "feature/x")
+	done := pushAsync(f, PushInput{RepoPath: "/workspace", Remote: "fork", Branch: "feature/x"})
 	id := f.approvalID(t)
-	f.facts.set(func(ff *fakeFacts) { ff.protected[forkRepo+"#main"] = false })
+	f.facts.set(func(ff *fakeFacts) { ff.protected[forkRepo+"#feature/x"] = false })
 	if err := f.mgr.DecideID(id, true, "admin-cli"); err != nil {
 		t.Fatal(err)
 	}

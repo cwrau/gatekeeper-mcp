@@ -7,6 +7,10 @@ import "testing"
 // gitlab */*), fork_exists derived from the policy listing any role: fork remote on the same host, so
 // every github.com upstream push was tier 2. New model: the real has_own_fork fact, so "push upstream,
 // no fork" is tier 1. All other rows are the same situations expressed as gathered facts.
+//
+// The rows feed `protected` directly. Name-based protection (main/master stay protected even when
+// the forge reports them unprotected, as the old protected_branches default did) lives in the tools'
+// factsFor and is pinned by tools.TestProtectedNamesStayProtectedWhatEverTheAPISays.
 func TestMigratedExampleReplaysTodaysDecisions(t *testing.T) {
 	cfg, err := Load("../../examples/gatekeeper.yaml")
 	if err != nil {

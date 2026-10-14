@@ -30,7 +30,7 @@ version: 2
 default: deny
 mcp_default: 2
 # four_eyes: true   # pr_merge needs an approval from a third person unless a rule says four_eyes: false
-# protected_fallback: [main, master]   # used when the forge cannot say whether a branch is protected
+# protected_fallback: [main, master]   # always protected; other branches as the forge reports them
 #
 # Rules: first match wins. match.tools maps a tool-name regex to conditions;
 # several tool entries are OR, args and facts inside one entry are AND. Values

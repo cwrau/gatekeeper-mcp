@@ -92,9 +92,13 @@ func policyTest(args []string, env Env) error {
 			"has_own_fork": fmt.Sprint(rf.HasOwnFork), "default_branch": rf.DefaultBranch, "archived": fmt.Sprint(rf.Archived),
 		})
 		if *branch != "" {
-			p, perr := src.Protected(context.Background(), info, *branch)
-			if perr != nil {
-				p = cfg.ProtectedByName(*branch)
+			// As the tools gather it: a protected_fallback name is always
+			// protected, otherwise the forge decides (an error leaves the names).
+			p := cfg.ProtectedByName(*branch)
+			if !p {
+				if v, perr := src.Protected(context.Background(), info, *branch); perr == nil {
+					p = v
+				}
 			}
 			facts["protected"] = fmt.Sprint(p)
 		}

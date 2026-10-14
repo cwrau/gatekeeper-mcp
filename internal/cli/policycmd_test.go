@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -129,6 +130,15 @@ rules:
 		"-arg", "branch=feature/a", "-live", "https://github.com/example-user/x.git", "-branch", "feature/a")
 	if !strings.Contains(out, "deny") || strings.Contains(out, "own repo feature pushes") {
 		t.Fatalf("protected branch must fall to the default:\n%s", out)
+	}
+
+	// A protected_fallback name (main) is protected whatever the API says, as
+	// the tools gather it, and the API is not asked for it.
+	fake.protected, fake.asked = false, nil
+	out, _ = runCLIWith(t, facts, "policy", "test", "-config", cfg, "-tool", "git_push",
+		"-arg", "branch=feature/a", "-live", "https://github.com/example-user/x.git", "-branch", "main")
+	if !strings.Contains(out, "deny") || strings.Contains(out, "own repo feature pushes") || slices.Contains(fake.asked, "protected main") {
+		t.Fatalf("main must stay protected although the API says not (asked %v):\n%s", fake.asked, out)
 	}
 
 	// A failing repo lookup is an error, not a silent offline run.
