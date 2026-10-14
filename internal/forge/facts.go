@@ -1,6 +1,7 @@
 package forge
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -14,10 +15,14 @@ import (
 const (
 	defaultRepoTTL   = 5 * time.Minute
 	defaultViewerTTL = time.Hour
-	gatherTimeout    = 20 * time.Second
-	forgeGitHub      = "github"
-	forgeGitLab      = "gitlab"
-	githubHost       = "github.com"
+	defaultFailTTL   = time.Minute
+
+	defaultLookupsPerMinute = 60
+	defaultLookupBurst      = 20
+	gatherTimeout           = 20 * time.Second
+	forgeGitHub             = "github"
+	forgeGitLab             = "gitlab"
+	githubHost              = "github.com"
 )
 
 // RepoFacts are the facts of one repository, as the forge reports them
@@ -52,12 +57,22 @@ type Gatherer struct {
 	// RepoTTL bounds repository and branch facts (zero: 5 minutes), ViewerTTL
 	// the host detection (zero: 1 hour).
 	RepoTTL, ViewerTTL time.Duration
-	Now                func() time.Time // tests
+	// FailTTL is how long a failed repository or branch lookup is remembered
+	// as failed (zero: 60 seconds).
+	FailTTL time.Duration
+	// LookupsPerMinute and LookupBurst size the token bucket every uncached
+	// lookup draws from (zero: 60 per minute, burst 20): an agent naming ever
+	// new remotes must not use up the host's API quota.
+	LookupsPerMinute, LookupBurst int
+	Now                           func() time.Time // tests
 
 	mu     sync.Mutex
 	repos  map[string]cached[RepoFacts]
 	prot   map[string]cached[bool]
 	forges map[string]cached[string]
+	fails  map[string]cached[error] // keys "repo:<key>" and "prot:<key>#<branch>"
+	tokens float64
+	filled time.Time // last refill; zero: the bucket is full
 }
 
 func NewGatherer(r Runner) *Gatherer {
@@ -66,7 +81,59 @@ func NewGatherer(r Runner) *Gatherer {
 		repos:  map[string]cached[RepoFacts]{},
 		prot:   map[string]cached[bool]{},
 		forges: map[string]cached[string]{},
+		fails:  map[string]cached[error]{},
 	}
+}
+
+func (g *Gatherer) failTTL() time.Duration {
+	if g.FailTTL > 0 {
+		return g.FailTTL
+	}
+	return defaultFailTTL
+}
+
+var errLookupBudget = errors.New("forge lookup budget exhausted, try again later")
+
+// take draws one token from the lookup bucket, refilling it for the time
+// passed since the last draw.
+func (g *Gatherer) take() error {
+	rate := float64(cmp.Or(g.LookupsPerMinute, defaultLookupsPerMinute)) / 60 // per second
+	burst := float64(cmp.Or(g.LookupBurst, defaultLookupBurst))
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := g.now()
+	if g.filled.IsZero() {
+		g.tokens = burst
+	} else {
+		g.tokens = min(burst, g.tokens+now.Sub(g.filled).Seconds()*rate)
+	}
+	g.filled = now
+	if g.tokens < 1 {
+		return errLookupBudget
+	}
+	g.tokens--
+	return nil
+}
+
+// lookup runs an uncached lookup for key: a failure remembered within FailTTL
+// is returned without calling the forge, then a token is drawn, then fetch
+// runs. A failure of fetch is remembered, unless the caller's context ended.
+func lookup[T any](g *Gatherer, ctx context.Context, key string, fetch func() (T, error)) (T, error) {
+	var zero T
+	if err, ok := get(g, g.fails, key, g.failTTL()); ok {
+		return zero, err
+	}
+	if err := g.take(); err != nil {
+		return zero, err
+	}
+	v, err := fetch()
+	if err != nil {
+		if ctx.Err() == nil {
+			put(g, g.fails, key, err)
+		}
+		return zero, err
+	}
+	return v, nil
 }
 
 func (g *Gatherer) now() time.Time {
@@ -122,6 +189,12 @@ func (g *Gatherer) Forget(info remote.Info) {
 			delete(g.prot, k)
 		}
 	}
+	delete(g.fails, "repo:"+key)
+	for k := range g.fails {
+		if strings.HasPrefix(k, "prot:"+key+"#") {
+			delete(g.fails, k)
+		}
+	}
 }
 
 // Reset drops every cached fact, including the forge detection. The app calls
@@ -132,6 +205,7 @@ func (g *Gatherer) Reset() {
 	clear(g.repos)
 	clear(g.prot)
 	clear(g.forges)
+	clear(g.fails)
 }
 
 // Forge reports which CLI serves host: github.com is GitHub, any other host is
@@ -170,21 +244,21 @@ func (g *Gatherer) Repo(ctx context.Context, info remote.Info) (RepoFacts, error
 	if rf, ok := get(g, g.repos, key, g.repoTTL()); ok {
 		return rf, nil
 	}
-	fg, err := g.Forge(ctx, info.Host)
-	if err != nil {
-		return RepoFacts{}, err
-	}
-	ctx, cancel := context.WithTimeout(ctx, gatherTimeout)
-	defer cancel()
-	var rf RepoFacts
-	switch fg {
-	case forgeGitHub:
-		rf, err = g.githubRepo(ctx, info)
-	case forgeGitLab:
-		rf, err = g.gitlabRepo(ctx, info)
-	default:
-		err = errors.New("unsupported forge " + fg)
-	}
+	rf, err := lookup(g, ctx, "repo:"+key, func() (RepoFacts, error) {
+		fg, err := g.Forge(ctx, info.Host)
+		if err != nil {
+			return RepoFacts{}, err
+		}
+		ctx, cancel := context.WithTimeout(ctx, gatherTimeout)
+		defer cancel()
+		switch fg {
+		case forgeGitHub:
+			return g.githubRepo(ctx, info)
+		case forgeGitLab:
+			return g.gitlabRepo(ctx, info)
+		}
+		return RepoFacts{}, errors.New("unsupported forge " + fg)
+	})
 	if err != nil {
 		return RepoFacts{}, err
 	}
@@ -203,21 +277,21 @@ func (g *Gatherer) Protected(ctx context.Context, info remote.Info, branch strin
 	if p, ok := get(g, g.prot, key, g.repoTTL()); ok {
 		return p, nil
 	}
-	fg, err := g.Forge(ctx, info.Host)
-	if err != nil {
-		return false, err
-	}
-	ctx, cancel := context.WithTimeout(ctx, gatherTimeout)
-	defer cancel()
-	var p bool
-	switch fg {
-	case forgeGitHub:
-		p, err = g.githubProtected(ctx, info, branch)
-	case forgeGitLab:
-		p, err = g.gitlabProtected(ctx, info, branch)
-	default:
-		err = errors.New("unsupported forge " + fg)
-	}
+	p, err := lookup(g, ctx, "prot:"+key, func() (bool, error) {
+		fg, err := g.Forge(ctx, info.Host)
+		if err != nil {
+			return false, err
+		}
+		ctx, cancel := context.WithTimeout(ctx, gatherTimeout)
+		defer cancel()
+		switch fg {
+		case forgeGitHub:
+			return g.githubProtected(ctx, info, branch)
+		case forgeGitLab:
+			return g.gitlabProtected(ctx, info, branch)
+		}
+		return false, errors.New("unsupported forge " + fg)
+	})
 	if err != nil {
 		return false, err
 	}

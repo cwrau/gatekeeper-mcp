@@ -3,6 +3,7 @@ package forge
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -328,4 +329,163 @@ func TestGatherSerializesConcurrentCallsSafely(t *testing.T) {
 		}()
 	}
 	wg.Wait() // run with -race
+}
+
+// A failed lookup is remembered as failed for FailTTL (default 60s): repeated
+// lookups within it return the error without calling the forge; after it, or
+// after Forget, the forge is asked again. A failure is never cached as success.
+func TestFailedLookupsAreCachedAsFailures(t *testing.T) {
+	const branchCall = "gh api --hostname github.com repos/example-user/example-repo/branches/main"
+	r := &scriptRunner{err: map[string]error{
+		graphqlPrefix: errors.New("gh: exit 1: HTTP 502"),
+		branchCall:    errors.New("gh: exit 1: HTTP 502"),
+	}}
+	now := time.Unix(1000, 0)
+	g := newTestGatherer(r)
+	g.Now = func() time.Time { return now }
+	info := remote.Info{Host: "github.com", Path: "example-user/example-repo"}
+	ctx := context.Background()
+	for i := 0; i < 3; i++ {
+		if _, err := g.Repo(ctx, info); err == nil || !strings.Contains(err.Error(), "502") {
+			t.Fatalf("repo lookup %d: %v", i, err)
+		}
+		if _, err := g.Protected(ctx, info, "main"); err == nil || !strings.Contains(err.Error(), "502") {
+			t.Fatalf("branch lookup %d: %v", i, err)
+		}
+	}
+	if r.count(graphqlPrefix) != 1 || r.count(branchCall) != 1 {
+		t.Fatalf("failures not cached: repo calls %d, branch calls %d", r.count(graphqlPrefix), r.count(branchCall))
+	}
+	// After the failure TTL the forge is asked again; now it answers, and the
+	// answer is what is returned (the failure was never a cached success).
+	now = now.Add(61 * time.Second)
+	r.mu.Lock()
+	r.err = nil
+	r.out = map[string]string{graphqlPrefix: ghOwnRepo, branchCall: `{"name":"main","protected":true}`}
+	r.mu.Unlock()
+	if rf, err := g.Repo(ctx, info); err != nil || rf.Repo != "github.com/example-user/example-repo" {
+		t.Fatalf("after the failure TTL: %+v, %v", rf, err)
+	}
+	if p, err := g.Protected(ctx, info, "main"); err != nil || !p {
+		t.Fatalf("branch after the failure TTL: %v, %v", p, err)
+	}
+	if r.count(graphqlPrefix) != 2 || r.count(branchCall) != 2 {
+		t.Fatalf("calls after TTL: repo %d, branch %d, want 2 and 2", r.count(graphqlPrefix), r.count(branchCall))
+	}
+
+	// Forget clears a remembered failure too.
+	g2 := newTestGatherer(&scriptRunner{err: map[string]error{graphqlPrefix: errors.New("gh: exit 1: HTTP 502")}})
+	r2 := g2.R.(*scriptRunner)
+	g2.Now = func() time.Time { return now }
+	_, _ = g2.Repo(ctx, info)
+	_, _ = g2.Repo(ctx, info)
+	g2.Forget(info)
+	_, _ = g2.Repo(ctx, info)
+	if n := r2.count(graphqlPrefix); n != 2 {
+		t.Fatalf("Forget did not clear the failure: %d calls, want 2", n)
+	}
+}
+
+// Uncached forge lookups draw from a token bucket (default 60 per minute,
+// burst 20); an empty bucket fails the lookup without a forge call, and it
+// refills with time. Cached hits are free.
+func TestUncachedLookupsAreRateLimited(t *testing.T) {
+	r := &scriptRunner{out: map[string]string{graphqlPrefix: ghOwnRepo}}
+	now := time.Unix(1000, 0)
+	g := newTestGatherer(r)
+	g.Now = func() time.Time { return now }
+	g.LookupsPerMinute, g.LookupBurst = 60, 3
+	ctx := context.Background()
+	info := func(i int) remote.Info {
+		return remote.Info{Host: "github.com", Path: fmt.Sprintf("example-user/repo-%d", i)}
+	}
+	for i := 0; i < 3; i++ {
+		if _, err := g.Repo(ctx, info(i)); err != nil {
+			t.Fatalf("lookup %d within the burst: %v", i, err)
+		}
+	}
+	// Cached hits do not consume tokens.
+	for i := 0; i < 10; i++ {
+		if _, err := g.Repo(ctx, info(0)); err != nil {
+			t.Fatalf("cached hit %d: %v", i, err)
+		}
+	}
+	if _, err := g.Repo(ctx, info(3)); err == nil || !strings.Contains(err.Error(), "budget") {
+		t.Fatalf("over the budget: %v", err)
+	}
+	if n := r.count(graphqlPrefix); n != 3 {
+		t.Fatalf("%d forge calls, want 3 (the refused lookup must not call the forge)", n)
+	}
+	// An exhausted budget is not a remembered failure: one second later one
+	// token is back and the same repository is looked up.
+	now = now.Add(time.Second)
+	if _, err := g.Repo(ctx, info(3)); err != nil {
+		t.Fatalf("after refill: %v", err)
+	}
+	if _, err := g.Repo(ctx, info(4)); err == nil {
+		t.Fatal("the bucket refilled more than one token in one second")
+	}
+}
+
+func TestDefaultLookupBudget(t *testing.T) {
+	r := &scriptRunner{out: map[string]string{graphqlPrefix: ghOwnRepo}}
+	now := time.Unix(1000, 0)
+	g := newTestGatherer(r)
+	g.Now = func() time.Time { return now }
+	n := 0
+	for i := 0; i < 100; i++ {
+		if _, err := g.Repo(context.Background(), remote.Info{Host: "github.com", Path: fmt.Sprintf("example-user/r%d", i)}); err == nil {
+			n++
+		}
+	}
+	if n != 20 {
+		t.Fatalf("%d lookups allowed at once, want the default burst 20", n)
+	}
+}
+
+// Protected cache TTL expiry and Forget, with the real Gatherer.
+func TestProtectedCacheTTLAndForget(t *testing.T) {
+	const branchCall = "gh api --hostname github.com repos/example-user/example-repo/branches/main"
+	r := &scriptRunner{out: map[string]string{branchCall: `{"name":"main","protected":true}`}}
+	now := time.Unix(1000, 0)
+	g := newTestGatherer(r)
+	g.Now = func() time.Time { return now }
+	info := remote.Info{Host: "github.com", Path: "example-user/example-repo"}
+	ask := func() {
+		t.Helper()
+		if p, err := g.Protected(context.Background(), info, "main"); err != nil || !p {
+			t.Fatalf("%v, %v", p, err)
+		}
+	}
+	ask()
+	ask()
+	if n := r.count(branchCall); n != 1 {
+		t.Fatalf("%d calls for a cached branch, want 1", n)
+	}
+	now = now.Add(5*time.Minute + time.Second)
+	ask()
+	if n := r.count(branchCall); n != 2 {
+		t.Fatalf("%d calls after the TTL, want 2", n)
+	}
+	g.Forget(info)
+	ask()
+	if n := r.count(branchCall); n != 3 {
+		t.Fatalf("%d calls after Forget, want 3", n)
+	}
+}
+
+// A failed forge detection is not cached as a success: the next lookup probes again.
+func TestFailedForgeDetectionIsNotCachedAsSuccess(t *testing.T) {
+	r := &scriptRunner{err: map[string]error{"gh auth": errors.New("no"), "glab auth": errors.New("no")}}
+	g := newTestGatherer(r)
+	if _, err := g.Forge(context.Background(), "git.example.com"); err == nil {
+		t.Fatal("no login accepted")
+	}
+	r.mu.Lock()
+	r.err = map[string]error{"gh auth": errors.New("no")}
+	r.out = map[string]string{"glab auth status --hostname git.example.com": ""}
+	r.mu.Unlock()
+	if f, err := g.Forge(context.Background(), "git.example.com"); err != nil || f != "gitlab" {
+		t.Fatalf("after login: %q, %v", f, err)
+	}
 }
