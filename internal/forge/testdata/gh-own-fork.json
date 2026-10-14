@@ -1,0 +1,24 @@
+{
+  "data": {
+    "viewer": {
+      "login": "example-user"
+    },
+    "repository": {
+      "nameWithOwner": "example-user/example-repo",
+      "isFork": true,
+      "isArchived": false,
+      "owner": {
+        "login": "example-user"
+      },
+      "parent": {
+        "nameWithOwner": "example-org/example-repo"
+      },
+      "defaultBranchRef": {
+        "name": "main"
+      },
+      "forks": {
+        "totalCount": 0
+      }
+    }
+  }
+}

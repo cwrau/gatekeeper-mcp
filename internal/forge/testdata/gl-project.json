@@ -1,0 +1,10 @@
+{
+  "id": 1,
+  "path_with_namespace": "example-group/example-repo",
+  "namespace": {
+    "full_path": "example-group"
+  },
+  "forked_from_project": null,
+  "default_branch": "main",
+  "archived": false
+}
