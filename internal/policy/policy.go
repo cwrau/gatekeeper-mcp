@@ -93,7 +93,15 @@ type Config struct {
 		ToolCallsPerMinute     Int `yaml:"tool_calls_per_minute"`
 		Tier2RequestsPerMinute Int `yaml:"tier2_requests_per_minute"`
 	} `yaml:"limits"`
-	RepoConfigAllow   []string         `yaml:"repo_config_allow"`
+	RepoConfigAllow []string `yaml:"repo_config_allow"`
+	// GitHooks is host or none (default none). host lets git_commit and git_push run the host
+	// user's own global and system git hooks. WARNING: git runs a hook with the sandbox-controlled
+	// work tree as its working directory, so a host hook that dispatches to anything repo-local
+	// (pre-commit framework, husky, .githooks, lefthook, ./scripts, make, linters or formatters
+	// reading repo config) runs sandbox code as the host user; gatekeeper cannot make that safe,
+	// use none for such setups. none keeps the old behaviour: gatekeeper adds no hook, but real
+	// git still reads the host global config natively (see GitHooksNone).
+	GitHooks          string           `yaml:"git_hooks"`
 	Upstreams         UpstreamSettings `yaml:"upstreams"`
 	Version           Int              `yaml:"version"`
 	Default           *Tier            `yaml:"default"`
@@ -177,6 +185,9 @@ func Load(file string) (*Config, error) {
 	if c.Limits.Tier2RequestsPerMinute == 0 {
 		c.Limits.Tier2RequestsPerMinute = defaultTier2PerMinute
 	}
+	if c.GitHooks == "" {
+		c.GitHooks = GitHooksNone
+	}
 	if c.StateDB == "" && c.SessionsPath != "" {
 		c.StateDB = filepath.Join(filepath.Dir(c.SessionsPath), "gatekeeper.db")
 	}
@@ -235,7 +246,25 @@ func bindsOverlap(a, b string) bool {
 	return ipa != nil && ipb != nil && ipa.Equal(ipb)
 }
 
+// Values of the git_hooks setting.
+const (
+	// GitHooksHost lets git_commit and git_push run the host user's own global and system hooks
+	// (explicit opt-in). WARNING: git runs a hook with the sandbox-controlled work tree as its
+	// working directory, so a host hook that dispatches to anything repo-local (pre-commit
+	// framework, husky, .githooks, lefthook, ./scripts, make, linters reading repo config) runs
+	// sandbox code as the host user. Gatekeeper cannot make such a hook safe.
+	GitHooksHost = "host"
+	// GitHooksNone (the default) adds no hooks: core.hooksPath=/dev/null and --no-verify, the safe
+	// mode for dispatcher setups. Real git still reads the host's global config natively, so a
+	// global hook.* for another event (post-commit, reference-transaction, post-checkout, ...)
+	// can still run, and a hook defined in a global includeIf runs unchecked with --no-verify set.
+	GitHooksNone = "none"
+)
+
 func (c *Config) validate() error {
+	if c.GitHooks != GitHooksHost && c.GitHooks != GitHooksNone {
+		return fmt.Errorf("git_hooks must be host or none, got %q", c.GitHooks)
+	}
 	for name, v := range map[string]string{
 		"listen.mcp": c.Listen.MCP, "listen.approval": c.Listen.Approval,
 		"listen.admin_socket": c.Listen.AdminSocket, "approval.base_url": c.Approval.BaseURL,

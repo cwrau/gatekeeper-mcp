@@ -14,6 +14,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -95,6 +96,12 @@ type API struct {
 	// may be mapped either: a writable subdirectory would let a sandbox plant
 	// files (.npmrc, node_modules/.bin, ...) that host processes pick up.
 	ForbiddenTrees []string
+	// DynamicForbidden, if set, is called at every registration; its paths are forbidden trees
+	// (neither they, their ancestors nor their descendants may be mapped). The host's git hook
+	// setup (the directories hooks run code from) can change while gatekeeper runs, so it cannot
+	// be a fixed list. An error refuses the registration: a setup that cannot be verified is not
+	// allowed to be mapped around.
+	DynamicForbidden func() ([]string, error)
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -166,6 +173,14 @@ func (a *API) validateRegister(req RegisterRequest) (time.Duration, []session.Pa
 	case len(req.PathMap) > maxPathEntries:
 		return 0, nil, "path_map has too many entries"
 	}
+	var dynamic []string
+	if a.DynamicForbidden != nil {
+		var err error
+		if dynamic, err = a.DynamicForbidden(); err != nil {
+			slog.Warn("registration refused: the host git hooks setup cannot be verified", "error", err)
+			return 0, nil, "the host git hooks setup cannot be verified (see the gatekeeper log); fix it or set git_hooks: none"
+		}
+	}
 	seen := map[string]bool{}
 	resolved := make([]session.PathPair, 0, len(req.PathMap))
 	for i, p := range req.PathMap {
@@ -187,7 +202,7 @@ func (a *API) validateRegister(req RegisterRequest) (time.Duration, []session.Pa
 		if fi, err := os.Stat(host); err != nil || !fi.IsDir() {
 			return 0, nil, field + ".host is not an existing directory"
 		}
-		if a.hostForbidden(host) {
+		if a.hostForbidden(host, dynamic) {
 			return 0, nil, field + ".host must not be the filesystem root or contain gatekeeper state"
 		}
 		resolved = append(resolved, session.PathPair{Container: p.Container, Host: host})
@@ -211,7 +226,7 @@ func (a *API) validateRegister(req RegisterRequest) (time.Duration, []session.Pa
 // hostForbidden is true for the filesystem root, for any directory that equals
 // or contains a forbidden root, and for any directory that equals, contains or
 // lies inside a forbidden tree.
-func (a *API) hostForbidden(host string) bool {
+func (a *API) hostForbidden(host string, dynamic []string) bool {
 	if host == "/" {
 		return true
 	}
@@ -224,7 +239,7 @@ func (a *API) hostForbidden(host string) bool {
 			return true
 		}
 	}
-	for _, tree := range a.ForbiddenTrees {
+	for _, tree := range append(slices.Clone(a.ForbiddenTrees), dynamic...) {
 		tree = resolveLoose(filepath.Clean(tree))
 		if tree == host || strings.HasPrefix(tree, host+"/") || strings.HasPrefix(host, tree+"/") {
 			return true

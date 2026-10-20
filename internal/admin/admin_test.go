@@ -1003,3 +1003,48 @@ func TestPanickingUpstreamsSetHookStillAnswers200(t *testing.T) {
 	// The recover must be the wrapper's own: calling it directly must not panic.
 	(&API{OnUpstreamsSet: func(string, map[string]string) { panic("boom") }}).notifyUpstreamsSet("x", nil)
 }
+
+// DynamicForbidden is evaluated at every registration (the host's hook setup can change while
+// gatekeeper runs): the directories it names are forbidden trees, so neither they, their
+// ancestors nor their descendants can be mapped; an error refuses the registration.
+func TestRegisterRefusesDynamicForbiddenTrees(t *testing.T) {
+	_, store, _, _ := newHandlerAt(t)
+	base := t.TempDir()
+	hooks := mkdirIn(t, base, "hooks")
+	inside := mkdirIn(t, hooks, "sub")
+	later := mkdirIn(t, base, "later")
+	sibling := mkdirIn(t, base, "sibling")
+	link := symlinkTo(t, filepath.Join(t.TempDir(), "link"), hooks)
+	dyn := []string{hooks}
+	var dynErr error
+	h := (&API{Sessions: store, Approvals: approval.NewManager(time.Second, "https://g", nil), DynamicForbidden: func() ([]string, error) { return dyn, dynErr }}).Handler()
+	register := func(host string) *httptest.ResponseRecorder {
+		req := validReq(t)
+		req.PathMap[0].Host = host
+		return do(h, "POST", "/sessions", "application/json", mustJSON(t, req))
+	}
+	for name, host := range map[string]string{"the dir": hooks, "its parent": base, "a symlink to it": link, "a descendant": inside} {
+		if code := register(host).Code; code != 400 {
+			t.Errorf("%s: status %d, want 400", name, code)
+		}
+	}
+	if code := register(sibling).Code; code != 200 {
+		t.Errorf("sibling: status %d, want 200", code)
+	}
+	if code := register(later).Code; code != 200 {
+		t.Fatalf("later before it is listed: status %d, want 200", code)
+	}
+	dyn = append(dyn, later)
+	if code := register(later).Code; code != 400 {
+		t.Errorf("later after it is listed: status %d, want 400", code)
+	}
+	// a setup that cannot be verified refuses the registration with a clear message
+	dynErr = errors.New("boom")
+	rec := register(sibling)
+	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "git hooks") {
+		t.Errorf("discovery error: status %d body %q, want 400 naming the git hooks", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "boom") {
+		t.Errorf("the fixed message leaked the cause: %q", rec.Body.String())
+	}
+}

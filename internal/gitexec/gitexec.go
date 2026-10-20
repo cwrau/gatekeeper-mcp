@@ -3,8 +3,35 @@
 // git never runs against the sandbox-controlled git dir. Every call builds a fresh private
 // shadow GIT_DIR under Repo.ShadowBase holding only: a config generated from a few verified
 // values, a validated copy of HEAD, and symlinks to the real objects, refs and packed-refs.
-// Repo config, config.worktree, hooks, info/, logs and worktrees are never visible to git; a repo
-// with objects/info/alternates is refused. Commit uses the real index via GIT_INDEX_FILE.
+// Repo config, config.worktree, the repo's hooks dir, info/, logs and worktrees are never visible
+// to git; a repo with objects/info/alternates is refused. Commit uses the real index via
+// GIT_INDEX_FILE.
+//
+// Hooks. Nothing the repository controls is ever given to git as a hook: repo-level hook.* and
+// core.hooksPath never reach git (hook.* is hard-denied by gitsafe, core.hooksPath ignored), and
+// git always gets -c core.hooksPath=<dir> from the host side only. By default (Repo.HostHooks
+// false, policy git_hooks: none) that is /dev/null and Commit and Push pass --no-verify. That does
+// not mean no hook can run: the git that runs the operation reads the host's global config itself
+// (identity, signing, url rewrites; only the process that writes the shadow config runs with
+// GIT_CONFIG_GLOBAL=/dev/null), so a global hook.* for an event other than pre-commit, commit-msg
+// and pre-push (post-commit, reference-transaction, post-checkout, ...) is run by git in both
+// modes, and a hook defined in a global includeIf is seen by git but not by discovery, so it runs
+// unchecked. With Repo.HostHooks (explicit opt-in, git_hooks: host), Commit and Push instead honour
+// the host user's own global and system git config: its core.hooksPath (when not /dev/null) and
+// its runnable hook.* entries (carried into the generated shadow config, since the system config
+// is otherwise disabled) run, and --no-verify is dropped exactly when at least one of them
+// exists. Those hooks are host-trusted code, so they must be out of the sandbox's reach: see
+// hooks.go for the checks that fail closed (ErrHooks), for the environment a hook gets, and for
+// the warning that a hook which dispatches to anything repo-local runs sandbox code (git runs
+// hooks with the work tree as cwd). Fetch, ResolveBranchTip and RemoteTip never look at hooks.
+// Pushes. Without active host hooks Push gives git the verified URL itself. With them, PushRemote
+// gives git the remote NAME, because a standard pre-push hook expects $1 to be a remote name
+// (it looks up refs/remotes/<name>/* to find the new commits; with a URL there it sees the whole
+// history as new). The name resolves only to a generated remote.<name>.url holding the verified
+// URL: no fetch refspec (git never updates tracking refs, which would be host writes into the
+// sandbox-shared refs), no pushurl/push/mirror/proxy keys, and a host config that defines any
+// remote.<name>.* for that name is refused. The refspec stays sha:refs/heads/<branch>.
+//
 // Only the https and ssh transports are allowed. Before git starts, the whole refs/ tree and the
 // top level of objects/ must contain only real directories and regular files.
 //
@@ -29,8 +56,10 @@
 // git runs (between the two checks) is not detected. For Commit and Fetch, concurrent replacement
 // of repository paths can therefore make host git operate on another repository the host user can
 // reach (the integrity of that repository is at risk, and parts of its ref names or error text can
-// appear in git output, which is scrubbed of host paths). It never gives code execution or exposes
-// credentials, because git only ever sees the generated shadow config with hooks disabled. Pushes
+// appear in git output, which is scrubbed of host paths). It never gives the sandbox code
+// execution or credentials, because git only ever sees the generated shadow config and gets no
+// hook from the repository; the hooks that can run are the host user's own (see Hooks above, and
+// the dispatcher warning in hooks.go). Pushes
 // are bound to a commit id: ResolveBranchTip reads the branch ref in pure Go through os.Root
 // beneath the mapped host root (Repo.Root), never following a symlink out of it, and Push sends
 // exactly that id, so content from another repository cannot be pushed unless that repository
@@ -98,6 +127,18 @@ type Repo struct {
 	Entries    []gitsafe.Entry
 	ShadowBase string
 	Root       string
+	// HostHooks lets Commit and Push run the host user's global and system git hooks (see
+	// hooks.go). The zero value keeps every hook off.
+	HostHooks bool
+	// RepoConfigAllow is the policy's repo_config_allow: the repo keys it allows (and that no
+	// generated value covers) are copied into the shadow config while host hooks are active.
+	RepoConfigAllow []string
+	// MappedRoots are the resolved host roots of the session's mapped paths; a hook executable or
+	// hooks directory inside (or above) any of them is refused. Root is checked as well.
+	MappedRoots []string
+	// BareEntries, if set, is parallel to Entries: true marks a key written without `=` (a
+	// boolean true), which is copied as `true` rather than as an empty string.
+	BareEntries []bool
 }
 
 type Result struct {
@@ -142,6 +183,11 @@ func (OSRunner) Run(ctx context.Context, dir string, env []string, name string, 
 	cmd.Dir = dir
 	cmd.Env = env
 	cmd.WaitDelay = waitDelay
+	if ctx.Value(killGroupKey{}) != nil {
+		// a host hook may start children: they share the group and die with git
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	}
 	var stdout, stderr capped
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err := cmd.Run()
@@ -169,6 +215,11 @@ var passEnv = map[string]bool{
 // SafeEnv keeps only an allowlist of variables (no tokens, no GIT_*) and disables the system
 // config and terminal prompts.
 func SafeEnv(environ []string) []string {
+	return append(passthrough(environ), "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0")
+}
+
+// passthrough keeps the allowlisted variables of environ.
+func passthrough(environ []string) []string {
 	var out []string
 	for _, kv := range environ {
 		k, _, ok := strings.Cut(kv, "=")
@@ -176,7 +227,7 @@ func SafeEnv(environ []string) []string {
 			out = append(out, kv)
 		}
 	}
-	return append(out, "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0")
+	return out
 }
 
 var (
@@ -252,13 +303,14 @@ func Commit(ctx context.Context, r Runner, repo Repo, message string, sign bool)
 	case len(message) > maxMessage:
 		argErr = fmt.Errorf("%w: commit message too large (%d bytes, max %d)", ErrInvalidArgument, len(message), maxMessage)
 	}
-	args := []string{"commit", "--no-verify"}
+	// run adds --no-verify after the subcommand unless host hooks are active.
+	args := []string{"commit"}
 	if sign {
 		args = append(args, "-S")
 	} else {
 		args = append(args, "--no-gpg-sign")
 	}
-	return run(ctx, r, repo, true, append(args, "-m", message), argErr)
+	return run(ctx, r, repo, true, true, append(args, "-m", message), argErr)
 }
 
 func checkURL(url string) error {
@@ -284,11 +336,37 @@ func checkSHA(what, s string) error {
 // Push sends exactly commit sha to refs/heads/<branch> at url. A nil lease is a normal
 // (fast-forward only) push; a non-nil lease is a --force-with-lease push.
 func Push(ctx context.Context, r Runner, repo Repo, url, branch, sha string, lease *Lease) (Result, error) {
+	return push(ctx, r, repo, false, "", url, branch, sha, lease)
+}
+
+// PushRemote is Push for the remote called name, whose verified URL is url. Without active host
+// hooks it is exactly Push: git gets the explicit url. With active host hooks git is given the
+// remote NAME instead, so a hook sees what git intends (`$1` the remote name, `$2` the URL, and
+// the remote's tracking refs `refs/remotes/<name>/*` resolve for it): the shadow config gets a
+// generated remote.<name>.url = url and nothing else for that remote, in particular no fetch
+// refspec, so git never updates tracking refs (the shadow's refs are the sandbox-shared real
+// ones), no pushurl, push, mirror or proxy keys. The push still goes to exactly url, because the
+// name resolves only to that generated entry; the host's own global or system config must not
+// define any remote.<name>.* for it (that would add URLs, refspecs or tracking updates): ErrHooks.
+// name must pass gitsafe.ValidRemoteName and not end in a dot; the refspec stays sha:refs/heads/<branch>.
+func PushRemote(ctx context.Context, r Runner, repo Repo, name, url, branch, sha string, lease *Lease) (Result, error) {
+	return push(ctx, r, repo, true, name, url, branch, sha, lease)
+}
+
+func push(ctx context.Context, r Runner, repo Repo, byName bool, name, url, branch, sha string, lease *Lease) (Result, error) {
 	argErr := errors.Join(checkURL(url), checkSHA("commit", sha))
 	if err := gitsafe.ValidRef(branch); err != nil {
 		argErr = errors.Join(argErr, fmt.Errorf("%w: %w", ErrInvalidArgument, err))
 	}
-	args := []string{"push", "--no-verify", "--no-recurse-submodules"}
+	var named *namedRemote
+	if byName {
+		if err := gitsafe.ValidRemoteName(name); err != nil || strings.HasSuffix(name, ".") {
+			argErr = errors.Join(argErr, fmt.Errorf("%w: invalid remote name %q", ErrInvalidArgument, name))
+		}
+		named = &namedRemote{name: name, url: url}
+	}
+	// run adds --no-verify after the subcommand unless host hooks are active.
+	args := []string{"push", "--no-recurse-submodules"}
 	if lease != nil {
 		if lease.Expected != "" {
 			argErr = errors.Join(argErr, checkSHA("lease", lease.Expected))
@@ -296,8 +374,12 @@ func Push(ctx context.Context, r Runner, repo Repo, url, branch, sha string, lea
 		args = append(args, "--force-with-lease=refs/heads/"+branch+":"+lease.Expected)
 	}
 	spec := sha + ":refs/heads/" + branch
-	return run(ctx, r, repo, false, append(args, "--", url, spec), argErr)
+	return runNamed(ctx, r, repo, false, true, named, append(args, "--", url, spec), argErr)
 }
+
+// namedRemote asks run to push by remote name when host hooks are active; the url is the last
+// but one argument of args.
+type namedRemote struct{ name, url string }
 
 // ResolveBranchTip returns the commit refs/heads/<branch> points to in repo. The ref is read in
 // pure Go beneath repo.Root (see readBranchTip), never by name through git; git only confirms in
@@ -311,7 +393,7 @@ func ResolveBranchTip(ctx context.Context, r Runner, repo Repo, branch string) (
 	if err != nil {
 		return "", sc.err(err)
 	}
-	res, err := run(ctx, r, repo, false, []string{"rev-parse", "--verify", "--quiet", "--end-of-options", sha + "^{commit}"}, nil)
+	res, err := run(ctx, r, repo, false, false, []string{"rev-parse", "--verify", "--quiet", "--end-of-options", sha + "^{commit}"}, nil)
 	if err != nil {
 		return "", err
 	}
@@ -470,7 +552,7 @@ func RemoteTip(ctx context.Context, r Runner, repo Repo, url, branch string) (st
 		argErr = errors.Join(argErr, fmt.Errorf("%w: %w", ErrInvalidArgument, err))
 	}
 	ref := "refs/heads/" + branch
-	res, err := run(ctx, r, repo, false, []string{"ls-remote", "--exit-code", "--", url, ref}, argErr)
+	res, err := run(ctx, r, repo, false, false, []string{"ls-remote", "--exit-code", "--", url, ref}, argErr)
 	if err != nil {
 		return "", err
 	}
@@ -501,24 +583,54 @@ func Fetch(ctx context.Context, r Runner, repo Repo, url, remoteName string) (Re
 		argErr = fmt.Errorf("%w: %w", ErrInvalidArgument, err)
 	}
 	spec := "+refs/heads/*:refs/remotes/" + remoteName + "/*"
-	return run(ctx, r, repo, false, []string{"fetch", "--no-recurse-submodules", "--no-tags", "--", url, spec}, argErr)
+	return run(ctx, r, repo, false, false, []string{"fetch", "--no-recurse-submodules", "--no-tags", "--", url, spec}, argErr)
 }
 
-// run never execs when argErr is set; output and errors are scrubbed of host paths.
-func run(ctx context.Context, r Runner, repo Repo, commit bool, args []string, argErr error) (Result, error) {
+// run never execs when argErr is set; output and errors (hook output included) are scrubbed of
+// host paths. hooks marks the operations (commit, push) that give host hooks a chance to run.
+func run(ctx context.Context, r Runner, repo Repo, commit, hooks bool, args []string, argErr error) (Result, error) {
+	return runNamed(ctx, r, repo, commit, hooks, nil, args, argErr)
+}
+
+func runNamed(ctx context.Context, r Runner, repo Repo, commit, hooks bool, named *namedRemote, args []string, argErr error) (Result, error) {
 	if argErr != nil {
 		return Result{}, newScrubber(repo, "").err(argErr)
 	}
 	var shadow string
-	res, err := runShadow(ctx, r, repo, commit, args, &shadow)
+	res, err := runShadow(ctx, r, repo, commit, hooks, named, args, &shadow)
 	sc := newScrubber(repo, shadow)
 	res.Stdout, res.Stderr = sc.scrub(res.Stdout), sc.scrub(res.Stderr)
 	return res, sc.err(err)
 }
 
-func runShadow(ctx context.Context, r Runner, repo Repo, commit bool, args []string, shadowOut *string) (res Result, err error) {
+func runShadow(ctx context.Context, r Runner, repo Repo, commit, hooks bool, named *namedRemote, args []string, shadowOut *string) (res Result, err error) {
 	if err := repo.checkPaths(); err != nil {
 		return Result{}, err
+	}
+	// Host hooks (commit and push only): without any, git runs exactly as it always did, with
+	// --no-verify and core.hooksPath=/dev/null.
+	var hk hostHooks
+	var extra [][2]string
+	if hooks && repo.HostHooks {
+		remoteName := ""
+		if named != nil {
+			remoteName = named.name
+		}
+		if hk, err = discoverHooks(ctx, repo, remoteName); err != nil {
+			return Result{}, err
+		}
+		if extra, err = hk.shadowExtra(repo); err != nil {
+			return Result{}, err
+		}
+		if named != nil && hk.active() {
+			// push by name: git resolves it only to this generated entry (no fetch refspec)
+			args = slices.Clone(args)
+			args[len(args)-2] = named.name
+			extra = append(extra, [2]string{"remote." + named.name + ".url", named.url})
+		}
+	}
+	if hooks && !hk.active() {
+		args = slices.Insert(slices.Clone(args), 1, "--no-verify")
 	}
 	kv, hexLen := shadowConfig(repo.Entries)
 	base, err := prepareBase(repo)
@@ -537,7 +649,7 @@ func runShadow(ctx context.Context, r Runner, repo Repo, commit bool, args []str
 		}
 	}()
 	// The config does not depend on the repo's current state: write it before taking the lock.
-	if err := prepareShadow(ctx, shadow, base, kv); err != nil {
+	if err := prepareShadow(ctx, shadow, base, kv, extra); err != nil {
 		return Result{}, err
 	}
 
@@ -577,14 +689,20 @@ func runShadow(ctx context.Context, r Runner, repo Repo, commit bool, args []str
 	if commit {
 		env = append(env, "GIT_INDEX_FILE="+filepath.Join(repo.GitDir, "index"))
 	}
-	argv := slices.Concat(safeArgs, testProtocolArgs, args)
+	argv := slices.Concat(hk.argsFor(), testProtocolArgs, args)
 	if testCheckHook != nil {
 		testCheckHook(checkBeforeExec)
 	}
 	if err := repo.checkIdentity(snap); err != nil {
 		return Result{}, err
 	}
-	res, err = r.Run(ctx, repo.WorkTree, env, "git", argv...)
+	runCtx := ctx
+	if hk.active() {
+		var cancel context.CancelFunc
+		runCtx, cancel = context.WithTimeout(context.WithValue(ctx, killGroupKey{}, true), hookTimeout)
+		defer cancel()
+	}
+	res, err = r.Run(runCtx, repo.WorkTree, env, "git", argv...)
 	if testCheckHook != nil {
 		testCheckHook(checkAfterExit)
 	}
@@ -982,12 +1100,12 @@ func readHead(gitDir string, hexLen int) (string, bool, error) {
 	return "", false, fmt.Errorf("%w: %q is neither a local branch ref nor an object id", ErrInvalidHead, s)
 }
 
-func prepareShadow(ctx context.Context, shadow, base string, kv [][2]string) error {
+func prepareShadow(ctx context.Context, shadow, base string, kv, extra [][2]string) error {
 	// MkdirTemp honours umask; make the mode exact.
 	if err := os.Chmod(shadow, 0o700); err != nil {
 		return fmt.Errorf("chmod shadow git dir: %w", osCause(err))
 	}
-	return writeConfig(ctx, shadow, base, kv)
+	return writeConfig(ctx, shadow, base, kv, extra)
 }
 
 // linkShadow writes the validated HEAD and links the real objects, refs and packed-refs.
@@ -1012,12 +1130,18 @@ func linkShadow(shadow string, repo Repo, head string, packed bool) error {
 	return nil
 }
 
-// writeConfig lets git write (and quote) every value; nothing from the repo is copied verbatim.
-func writeConfig(ctx context.Context, shadow, base string, kv [][2]string) error {
+// writeConfig lets git write (and quote) every value, passed as arguments; no config text is ever
+// formatted by hand, so nothing from the repo can inject a key. kv are set; extra (host hook
+// entries and copied repo keys, possibly multi-valued) are added.
+func writeConfig(ctx context.Context, shadow, base string, kv, extra [][2]string) error {
 	path := filepath.Join(shadow, "config")
 	env := append(SafeEnv(osEnviron()), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CEILING_DIRECTORIES="+base)
-	for _, e := range kv {
-		cmd := exec.CommandContext(ctx, "git", "config", "--file", path, "--", e[0], e[1])
+	write := func(add bool, e [2]string) error {
+		args := []string{"config", "--file", path}
+		if add {
+			args = append(args, "--add")
+		}
+		cmd := exec.CommandContext(ctx, "git", append(args, "--", e[0], e[1])...)
 		cmd.Dir = shadow
 		cmd.Env = env
 		var out capped
@@ -1027,6 +1151,17 @@ func writeConfig(ctx context.Context, shadow, base string, kv [][2]string) error
 				return fmt.Errorf("write shadow config %s: %w (%w)", e[0], cerr, err)
 			}
 			return fmt.Errorf("write shadow config %s: %w: %s", e[0], err, strings.TrimSpace(out.String()))
+		}
+		return nil
+	}
+	for _, e := range kv {
+		if err := write(false, e); err != nil {
+			return err
+		}
+	}
+	for _, e := range extra {
+		if err := write(true, e); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -1168,7 +1303,7 @@ func (e *scrubbedError) Unwrap() []error { return e.causes }
 
 var sentinels = []error{
 	ErrInvalidArgument, ErrInvalidRepo, ErrInvalidHead, ErrDetachedHead, ErrShadowBase, ErrUnknownBranch, ErrRemote,
-	ErrTampered, context.Canceled, context.DeadlineExceeded, exec.ErrNotFound,
+	ErrTampered, ErrHooks, context.Canceled, context.DeadlineExceeded, exec.ErrNotFound,
 }
 
 func (sc scrubber) err(err error) error {

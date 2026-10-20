@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -627,5 +628,76 @@ func TestValidHeadRejectsDotDotOwner(t *testing.T) {
 	}
 	if err := ValidHead("a.b:x"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCopyableEntries(t *testing.T) {
+	entries := []Entry{
+		{"pushrules.x", "1"}, {"pushrules.x", "2"}, {"PushRules.Sub.y", "v"}, {"pushrules.branchtypes", "feat,fix"},
+		{"custom.key", "o"},
+		// covered by the defaults or the shadow: never copied, whatever extraAllow says
+		{"user.name", "evil"}, {"user.email", "e@x"}, {"commit.gpgsign", "true"}, {"core.bare", "true"},
+		{"core.filemode", "false"}, {"extensions.objectformat", "sha256"}, {"remote.origin.url", "u"},
+		{"branch.main.remote", "origin"}, {"push.default", "current"},
+		// reserved git sections
+		{"push.followTags", "true"}, {"author.name", "a"}, {"AUTHOR.name", "a"}, {"committer.email", "c@x"},
+		{"lfs.customtransfer.x.path", "/evil"}, {"tag.gpgsign", "true"}, {"fetch.prune", "true"},
+		{"rebase.autosquash", "true"}, {"merge.ff", "false"}, {"diff.external", "x"}, {"color.ui", "never"},
+		{"worktree.guessremote", "true"}, {"index.version", "4"}, {"pack.threads", "1"}, {"init.templatedir", "/x"},
+		{"sparse.expectfilesoutsideofpatterns", "true"}, {"sendemail.smtpserver", "x"}, {"web.browser", "x"},
+		// the hard denylist and the ignored keys always win
+		{"hook.evil.command", "touch x"}, {"core.hookspath", "/evil"}, {"credential.helper", "x"},
+		{"alias.x", "!x"}, {"include.path", "/x"}, {"url.x.insteadof", "y"}, {"gpg.program", "x"},
+		{"pushrules.bad\n", "ctl"},
+	}
+	custom := []string{"pushrules.x", "pushrules.x", "PushRules.Sub.y", "pushrules.branchtypes"}
+	for _, tc := range []struct {
+		name  string
+		allow []string
+		want  []string
+	}{
+		{"no extra allow copies nothing", nil, nil},
+		{"custom section", []string{"pushrules.*"}, custom},
+		{"section case-insensitive", []string{"PUSHRULES.*"}, custom},
+		{"exact keys", []string{"pushrules.x", "custom.key"}, []string{"pushrules.x", "pushrules.x", "custom.key"}},
+		{"bare star copies nothing", []string{"*"}, nil},
+		{"wildcard section copies nothing", []string{"p*.x", "*.x", "push*"}, nil},
+		{"empty section copies nothing", []string{".x", ""}, nil},
+		{"push.* is reserved", []string{"push.*"}, nil},
+		{"author.* is reserved", []string{"author.*", "AUTHOR.name"}, nil},
+		{"committer.* is reserved", []string{"committer.*"}, nil},
+		{"lfs.* is reserved", []string{"lfs.*"}, nil},
+		{"tag, fetch, pull are reserved", []string{"tag.*", "fetch.*", "pull.*"}, nil},
+		{"git sections stay out next to a good pattern", []string{"*", "push.*", "pushrules.*"}, custom},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got []string
+			for _, e := range CopyableEntries(entries, tc.allow) {
+				got = append(got, e.Key)
+				if err := CheckConfig([]Entry{e}, tc.allow); err != nil {
+					t.Errorf("copied %q, which CheckConfig refuses: %v", e.Key, err)
+				}
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("copied %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoadRepoConfigFullMarksBareKeys(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "config"), []byte("[pushrules]\n\tflag\n\tempty =\n\tval = v\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	entries, bare, err := LoadRepoConfigFull(context.Background(), dir, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []Entry{{"pushrules.flag", ""}, {"pushrules.empty", ""}, {"pushrules.val", "v"}}; !reflect.DeepEqual(entries, want) {
+		t.Fatalf("entries = %q", entries)
+	}
+	if want := []bool{true, false, false}; !slices.Equal(bare, want) {
+		t.Fatalf("bare = %v, want %v", bare, want)
 	}
 }

@@ -292,7 +292,7 @@ func (d *Deps) prepare(ctx context.Context, sess session.Session, cfg *policy.Co
 	if err != nil {
 		return nil, err
 	}
-	entries, err := gitsafe.LoadRepoConfig(ctx, gitDir, commonDir)
+	entries, bare, err := gitsafe.LoadRepoConfigFull(ctx, gitDir, commonDir)
 	if err != nil {
 		return nil, err
 	}
@@ -303,8 +303,16 @@ func (d *Deps) prepare(ctx context.Context, sess session.Session, cfg *policy.Co
 	if err != nil {
 		return nil, err
 	}
+	// Every root of this session and of any other session: the host's hooks must run from none.
+	mapped := slices.Clone(others)
+	for _, p := range sess.PathMap {
+		mapped = append(mapped, p.Host)
+	}
 	return &repoCtx{
-		repo: gitexec.Repo{WorkTree: hostRepo, GitDir: gitDir, CommonDir: commonDir, Entries: entries, ShadowBase: base, Root: root},
+		repo: gitexec.Repo{
+			WorkTree: hostRepo, GitDir: gitDir, CommonDir: commonDir, Entries: entries, ShadowBase: base, Root: root,
+			HostHooks: cfg.GitHooks == policy.GitHooksHost, RepoConfigAllow: cfg.RepoConfigAllow, MappedRoots: mapped, BareEntries: bare,
+		},
 		urls: gitsafe.RemoteURLs(entries),
 	}, nil
 }
@@ -721,7 +729,7 @@ func (d *Deps) GitPush(ctx context.Context, sess session.Session, in PushInput) 
 			return approval.Desc{Tool: tool, Facts: factsFor(s, rt, fresh)}, nil
 		},
 		Run: func(ctx context.Context) (gate.Output, error) {
-			res, err := gitexec.Push(ctx, d.Git, rc.repo, t.rawURL, in.Branch, sha, lease)
+			res, err := gitexec.PushRemote(ctx, d.Git, rc.repo, t.name, t.rawURL, in.Branch, sha, lease)
 			return toOutput(res), err
 		},
 	})
@@ -972,6 +980,7 @@ var agentSentinels = []error{
 	gate.ErrApprovalCancel, gate.ErrStateChanged, gate.ErrAudit, gate.ErrExitCode,
 	gate.ErrBadConfig, gate.ErrInactive, gate.ErrRateLimited, gitexec.ErrInvalidArgument, gitexec.ErrInvalidRepo, gitexec.ErrInvalidHead, gitexec.ErrDetachedHead,
 	gitexec.ErrShadowBase, gitexec.ErrUnknownBranch, gitexec.ErrRemote, gitexec.ErrTampered,
+	gitexec.ErrHooks,
 }
 
 func toAgent(sess session.Session, err error, also ...error) error {

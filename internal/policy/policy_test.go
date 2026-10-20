@@ -502,3 +502,17 @@ func TestUpstreamSettingsDefaultsAndValidation(t *testing.T) {
 		loadErr(t, baseWith(yaml), want)
 	}
 }
+
+func TestGitHooksDefaultsToNoneAndAcceptsOnlyHostOrNone(t *testing.T) {
+	if got := load(t, header+v2).GitHooks; got != "none" {
+		t.Fatalf("default git_hooks = %q, want none", got)
+	}
+	for _, v := range []string{"host", "none"} {
+		if got := load(t, header+v2+"git_hooks: "+v+"\n").GitHooks; got != v {
+			t.Errorf("git_hooks: %s loaded as %q", v, got)
+		}
+	}
+	for _, v := range []string{"all", "repo", "Host", "true", "0"} {
+		loadErr(t, header+v2+"git_hooks: "+v+"\n", "git_hooks must be host or none")
+	}
+}

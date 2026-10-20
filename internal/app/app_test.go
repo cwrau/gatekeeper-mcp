@@ -25,6 +25,7 @@ import (
 	"github.com/cwrau/gatekeeper-mcp/internal/admin"
 	"github.com/cwrau/gatekeeper-mcp/internal/approval"
 	"github.com/cwrau/gatekeeper-mcp/internal/forge"
+	"github.com/cwrau/gatekeeper-mcp/internal/gitexec"
 	"github.com/cwrau/gatekeeper-mcp/internal/policy"
 	"github.com/cwrau/gatekeeper-mcp/internal/remote"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
@@ -800,4 +801,54 @@ func TestUpstreamSetThroughAdminStopsRemovedAndChangedUpstreams(t *testing.T) {
 	}
 	putUpstreams(t, srv.URL, sess.ID, `{}`)
 	waitSessionEntries(t, a, sess.ID, 0)
+}
+
+func hookGuardApp(t *testing.T, hooks string) (*app, string) {
+	t.Helper()
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg"))
+	hookDir := filepath.Join(home, "hookbin")
+	if err := os.MkdirAll(hookDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := "[hook \"gk\"]\n\tevent = pre-push\n\tcommand = " + filepath.Join(hookDir, "hook.sh") + "\n"
+	if err := os.WriteFile(filepath.Join(home, ".gitconfig"), []byte(cfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a := &app{}
+	a.cfg.Store(&policy.Config{GitHooks: hooks})
+	return a, hookDir
+}
+
+func TestAdminForbidsTheHostHookDirectories(t *testing.T) {
+	a, hookDir := hookGuardApp(t, "host")
+	api := a.adminAPI(nil, nil)
+	if api.DynamicForbidden == nil {
+		t.Fatal("no dynamic forbidden paths")
+	}
+	if got, err := api.DynamicForbidden(); err != nil || !slices.Contains(got, hookDir) {
+		t.Fatalf("forbidden = %q (%v), want %q among them", got, err, hookDir)
+	}
+}
+
+func TestAdminDoesNotGuardHookDirectoriesWithGitHooksNone(t *testing.T) {
+	a, _ := hookGuardApp(t, "none")
+	if got, err := a.adminAPI(nil, nil).DynamicForbidden(); err != nil || len(got) != 0 {
+		t.Fatalf("forbidden with git_hooks: none = %q (%v)", got, err)
+	}
+}
+
+func TestAdminHookGuardFailsOnADispatchingCommand(t *testing.T) {
+	a, _ := hookGuardApp(t, "host")
+	home := os.Getenv("HOME")
+	if err := os.WriteFile(filepath.Join(home, ".gitconfig"), []byte("[hook \"d\"]\n\tevent = pre-push\n\tcommand = pre-commit run\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.adminAPI(nil, nil).DynamicForbidden(); !errors.Is(err, gitexec.ErrHooks) {
+		t.Fatalf("err = %v, want ErrHooks", err)
+	}
 }

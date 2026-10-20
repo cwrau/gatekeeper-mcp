@@ -23,6 +23,21 @@ sessions_path: /home/me/.local/state/gatekeeper/sessions.json
 #   idle_timeout: 30m   # 0s disables stopping idle stdio upstreams
 #   max_processes: 32
 #   path: /home/me/.local/bin:/usr/bin   # PATH for stdio upstreams
+# git_hooks: none (the default) or host.
+#   none: gatekeeper adds no hook (core.hooksPath=/dev/null, --no-verify). Real git still
+#     reads the host's global config natively, so a global hook.* for another event
+#     (post-commit, reference-transaction, ...) can still run, and a hook in a global
+#     includeIf runs unchecked (seen by git, not by gatekeeper's discovery).
+#   host: opt-in, git_commit and git_push run the host user's own global/system hooks,
+#     never the repository's. WARNING: git runs a hook with the sandbox-controlled work
+#     tree as cwd. A host hook that dispatches to anything repo-local (pre-commit framework,
+#     .pre-commit-config.yaml, husky, .githooks, lefthook, ./scripts, make, linters reading
+#     repo config) runs sandbox code as the host user, and gatekeeper cannot make that
+#     safe: use none for such setups. A hook must be a plain absolute path; see README
+#     "Git hooks: what must not be in a host hook".
+# git_hooks: host
+# repo_config_allow:   # repo-local git config keys beyond the built-in allowlist; allowed keys
+#   - pushrules.*      # of custom sections are also copied into the shadow config for host hooks
 notify_command:
   - agent-notification
 version: 2

@@ -346,7 +346,25 @@ func (a *app) poolOptions(cfg *policy.Config) upstream.Options {
 // adminAPI is the admin API as served: revoking a session closes its upstreams,
 // and replacing its upstream set stops the ones the new set no longer has.
 func (a *app) adminAPI(roots, trees []string) *admin.API {
-	return &admin.API{Sessions: a.sessions, Approvals: a.mgr, ForbiddenRoots: roots, ForbiddenTrees: trees, OnRevoke: a.onRevoke, OnUpstreamsSet: a.onUpstreamsSet}
+	return &admin.API{
+		Sessions: a.sessions, Approvals: a.mgr, ForbiddenRoots: roots, ForbiddenTrees: trees,
+		DynamicForbidden: a.hookRoots, OnRevoke: a.onRevoke, OnUpstreamsSet: a.onUpstreamsSet,
+	}
+}
+
+// hookGuardTimeout bounds the host config read of one registration.
+const hookGuardTimeout = 5 * time.Second
+
+// hookRoots are the directories the host's git hooks run code from. They are read at every
+// registration (the host config can change while gatekeeper runs) and only while git_hooks is
+// host, because with none gatekeeper adds no hooks. An error refuses the registration.
+func (a *app) hookRoots() ([]string, error) {
+	if cfg := a.policy(); cfg == nil || cfg.GitHooks != policy.GitHooksHost {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), hookGuardTimeout)
+	defer cancel()
+	return gitexec.HostHookGuardPaths(ctx)
 }
 
 // forbiddenRoots are the paths no session may map or contain: the
