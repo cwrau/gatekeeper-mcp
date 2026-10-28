@@ -73,6 +73,8 @@ type Result struct {
 	Outcome Outcome
 	Channel string
 	Hash    string
+	// Reason is the sanitized reason given with a denial, or empty.
+	Reason string
 }
 
 type View struct {
@@ -80,6 +82,11 @@ type View struct {
 	SessionID string
 	Desc      Desc
 	ExpiresAt time.Time
+	// Tier, Rule, SessionLabel and RequestedAt describe how the approval came to be; see Meta.
+	Tier         int
+	Rule         string
+	SessionLabel string
+	RequestedAt  time.Time
 }
 
 var ErrNotPending = errors.New("approval not pending")
@@ -91,6 +98,9 @@ type pending struct {
 	expires               time.Time
 	tier                  int
 	decided               bool
+	registered            bool
+	rule, label, reason   string
+	requested             time.Time
 	announced             bool
 	outcome               Outcome
 	channel               string
@@ -108,6 +118,11 @@ type Manager struct {
 	// revoked holds every session id passed to CancelSession (one entry per
 	// revoked session for the process lifetime).
 	revoked map[string]bool
+
+	// events is the replay buffer (the last maxEvents events), lastID the id of the newest one.
+	events []Event
+	lastID uint64
+	subs   map[*Stream]struct{}
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -129,7 +144,8 @@ func NewManager(timeout time.Duration, baseURL string, n Notifier) *Manager {
 	return &Manager{
 		timeout: timeout, baseURL: strings.TrimRight(baseURL, "/"), notifier: n, now: time.Now,
 		byID: map[string]*pending{}, bySecret: map[string]*pending{}, revoked: map[string]bool{},
-		ctx: ctx, cancel: cancel, sem: make(chan struct{}, maxNotifyInFlight),
+		subs:   map[*Stream]struct{}{},
+		lastID: uint64(time.Now().UnixMilli()), ctx: ctx, cancel: cancel, sem: make(chan struct{}, maxNotifyInFlight),
 	}
 }
 
@@ -178,22 +194,30 @@ func (m *Manager) Create(sessionID string, tier int, desc Desc) *Handle {
 // For a session passed to CancelSession before, the handle is already canceled
 // (channel "session-revoked") and never registered.
 func (m *Manager) Reserve(sessionID string, tier int, desc Desc) *Handle {
+	return m.ReserveMeta(sessionID, tier, desc, Meta{})
+}
+
+// ReserveMeta is Reserve with the metadata the admin API shows.
+func (m *Manager) ReserveMeta(sessionID string, tier int, desc Desc, meta Meta) *Handle {
 	desc.Facts = cloneFacts(desc.Facts)
 	p := &pending{
 		id: randHex(6), secret: newUUID(), sessionID: sessionID, desc: desc, hash: desc.Hash(), tier: tier,
-		done: make(chan struct{}),
+		rule: meta.Rule, label: meta.SessionLabel, done: make(chan struct{}),
 	}
 	m.mu.Lock()
 	now := m.now()
 	p.expires = now.Add(m.timeout)
+	p.requested = now
 	if m.revoked[sessionID] {
-		m.finishLocked(p, Canceled, revokedChannel)
+		m.finishLocked(p, Canceled, revokedChannel, "")
 		m.mu.Unlock()
 		return &Handle{ID: p.id, m: m, p: p}
 	}
 	m.sweepLocked(now)
 	m.byID[p.id] = p
 	m.bySecret[p.secret] = p
+	p.registered = true
+	m.emitLocked(Event{Kind: "pending", View: m.view(p)})
 	m.mu.Unlock()
 	return &Handle{ID: p.id, m: m, p: p}
 }
@@ -272,7 +296,7 @@ func (m *Manager) notify(n Notification, secret string) {
 func (m *Manager) sweepLocked(now time.Time) {
 	for _, p := range m.byID {
 		if !p.decided && !now.Before(p.expires) {
-			m.finishLocked(p, TimedOut, "")
+			m.finishLocked(p, TimedOut, "", "")
 			m.forgetLocked(p)
 		}
 	}
@@ -283,11 +307,17 @@ func (m *Manager) forgetLocked(p *pending) {
 	delete(m.bySecret, p.secret)
 }
 
-func (m *Manager) finishLocked(p *pending, o Outcome, channel string) {
+func (m *Manager) finishLocked(p *pending, o Outcome, channel, reason string) {
 	p.decided = true
 	p.outcome = o
 	p.channel = channel
+	p.reason = reason
 	close(p.done)
+	if p.registered {
+		m.emitLocked(Event{Kind: "decided", Decided: Decided{
+			ID: p.id, SessionID: p.sessionID, Outcome: outcomeName(o), Channel: channel, Reason: reason,
+		}})
+	}
 }
 
 func cleanText(s string) string {
@@ -362,18 +392,18 @@ func (m *Manager) settle(p *pending, fallback Outcome) Result {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if !p.decided {
-		m.finishLocked(p, fallback, "")
+		m.finishLocked(p, fallback, "", "")
 	}
 	m.forgetLocked(p)
-	return Result{Outcome: p.outcome, Channel: p.channel, Hash: p.hash}
+	return Result{Outcome: p.outcome, Channel: p.channel, Hash: p.hash, Reason: p.reason}
 }
 
-func (m *Manager) decideLocked(p *pending, approve bool, channel string) error {
+func (m *Manager) decideLocked(p *pending, approve bool, channel, reason string) error {
 	if p == nil || p.decided {
 		return ErrNotPending
 	}
 	if !m.now().Before(p.expires) {
-		m.finishLocked(p, TimedOut, "")
+		m.finishLocked(p, TimedOut, "", "")
 		m.forgetLocked(p)
 		return ErrNotPending
 	}
@@ -381,7 +411,7 @@ func (m *Manager) decideLocked(p *pending, approve bool, channel string) error {
 	if approve {
 		o = Approved
 	}
-	m.finishLocked(p, o, channel)
+	m.finishLocked(p, o, channel, reason)
 	m.forgetLocked(p)
 	return nil
 }
@@ -389,13 +419,19 @@ func (m *Manager) decideLocked(p *pending, approve bool, channel string) error {
 func (m *Manager) DecideSecret(secret string, approve bool, channel string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.decideLocked(m.bySecret[secret], approve, channel)
+	return m.decideLocked(m.bySecret[secret], approve, channel, "")
 }
 
 func (m *Manager) DecideID(id string, approve bool, channel string) error {
+	return m.DecideIDWith(id, approve, channel, "")
+}
+
+// DecideIDWith is DecideID with a reason that is passed on to the waiting caller of a denial. The caller
+// sanitizes it.
+func (m *Manager) DecideIDWith(id string, approve bool, channel, reason string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.decideLocked(m.byID[id], approve, channel)
+	return m.decideLocked(m.byID[id], approve, channel, reason)
 }
 
 const revokedChannel = "session-revoked"
@@ -411,7 +447,7 @@ func (m *Manager) CancelSession(sessionID string) int {
 	n := 0
 	for _, p := range m.byID {
 		if p.sessionID == sessionID && !p.decided {
-			m.finishLocked(p, Canceled, revokedChannel)
+			m.finishLocked(p, Canceled, revokedChannel, "")
 			m.forgetLocked(p)
 			n++
 		}
@@ -422,7 +458,10 @@ func (m *Manager) CancelSession(sessionID string) int {
 func (m *Manager) view(p *pending) View {
 	d := p.desc
 	d.Facts = cloneFacts(d.Facts)
-	return View{ID: p.id, SessionID: p.sessionID, Desc: d, ExpiresAt: p.expires}
+	return View{
+		ID: p.id, SessionID: p.sessionID, Desc: d, ExpiresAt: p.expires,
+		Tier: p.tier, Rule: p.rule, SessionLabel: p.label, RequestedAt: p.requested,
+	}
 }
 
 func (m *Manager) LookupSecret(secret string) (View, bool) {
@@ -438,6 +477,10 @@ func (m *Manager) LookupSecret(secret string) (View, bool) {
 func (m *Manager) PendingViews() []View {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.pendingLocked()
+}
+
+func (m *Manager) pendingLocked() []View {
 	var out []View
 	for _, p := range m.byID {
 		if !p.decided && m.now().Before(p.expires) {
