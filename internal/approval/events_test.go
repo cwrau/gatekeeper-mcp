@@ -2,6 +2,7 @@ package approval
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 )
@@ -234,4 +235,26 @@ func (m *Manager) bufLen() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return len(m.events)
+}
+
+func TestSanitizeReason(t *testing.T) {
+	long := strings.Repeat("ä", 200)
+	for _, tc := range []struct {
+		in, want string
+		ok       bool
+	}{
+		{"", "", true},
+		{"  plain  ", "plain", true},
+		{"a\nb\x00c‮d", "a b c d", true},
+		{"zero​width", "zero width", true},
+		{long, long, true},
+		{long + "x", "", false},
+		{"bad \xff utf8", "", false},
+		{"‮\n ", "", true},
+	} {
+		got, err := SanitizeReason(tc.in)
+		if (err == nil) != tc.ok || got != tc.want {
+			t.Errorf("SanitizeReason(%q) = %q, %v; want %q ok=%v", tc.in, got, err, tc.want, tc.ok)
+		}
+	}
 }

@@ -1320,3 +1320,43 @@ func TestPendingViewCarriesRuleAndLabel(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestDenyReasonReachesAgentAndAudit(t *testing.T) {
+	for _, tc := range []struct{ reason, wantErr string }{
+		{"", "approval denied"},
+		{"not on a friday", "approval denied: not on a friday"},
+	} {
+		e := newEnv(t, policy.Tier2, time.Minute)
+		done := make(chan error, 1)
+		go func() {
+			_, err := e.g.Do(context.Background(), reqFor("s1", func(context.Context) (Output, error) { return Output{}, nil }))
+			done <- err
+		}()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if v := e.mgr.PendingViews(); len(v) == 1 {
+				if err := e.mgr.DecideIDWith(v[0].ID, false, "ext:ui", tc.reason); err != nil {
+					t.Fatal(err)
+				}
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("never pending")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		err := <-done
+		if !errors.Is(err, ErrApprovalDenied) || err.Error() != tc.wantErr {
+			t.Fatalf("err = %q, want %q", err, tc.wantErr)
+		}
+		var last audit.Record
+		for _, r := range e.records(t) {
+			if r.Decision == "approval-denied" {
+				last = r
+			}
+		}
+		if last.Channel != "ext:ui" || last.Error != tc.reason {
+			t.Fatalf("audit record %+v", last)
+		}
+	}
+}

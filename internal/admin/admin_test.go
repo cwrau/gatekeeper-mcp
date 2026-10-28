@@ -1068,3 +1068,94 @@ func TestPendingEntryHasMetadata(t *testing.T) {
 		t.Fatalf("entry = %v", e)
 	}
 }
+
+func pendingOne(t *testing.T, mgr *approval.Manager) (*approval.Handle, <-chan approval.Result) {
+	t.Helper()
+	hd := mgr.Create("s1", 2, approval.Desc{Tool: "git_push"})
+	res := make(chan approval.Result, 1)
+	go func() { res <- hd.Wait(context.Background()) }()
+	return hd, res
+}
+
+func TestDecideOptions(t *testing.T) {
+	h, _, mgr := newHandler(t)
+	hd, res := pendingOne(t, mgr)
+	rec := do(h, "POST", "/pending/"+hd.ID+"/approve", "application/json", `{"channel":"ext:aoe-ui"}`)
+	if rec.Code != 200 {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	if r := <-res; r.Outcome != approval.Approved || r.Channel != "ext:aoe-ui" {
+		t.Fatalf("%+v", r)
+	}
+
+	hd, res = pendingOne(t, mgr)
+	body := `{"channel":"ext:aoe-ui","reason":"  not‮ now\n"}`
+	if rec := do(h, "POST", "/pending/"+hd.ID+"/deny", "application/json; charset=utf-8", body); rec.Code != 200 {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	if r := <-res; r.Outcome != approval.Denied || r.Channel != "ext:aoe-ui" || r.Reason != "not  now" {
+		t.Fatalf("%+v", r)
+	}
+
+	// An empty body, also with a content type, and an empty object keep today's behavior.
+	for _, tc := range []struct{ ctype, body string }{{"", ""}, {"application/json", ""}, {"application/json", "{}"}, {"application/json", "\n"}} {
+		hd, res = pendingOne(t, mgr)
+		if rec := do(h, "POST", "/pending/"+hd.ID+"/deny", tc.ctype, tc.body); rec.Code != 200 {
+			t.Fatalf("%q: %d %s", tc.body, rec.Code, rec.Body)
+		}
+		if r := <-res; r.Channel != "admin-cli" || r.Reason != "" || r.Outcome != approval.Denied {
+			t.Fatalf("%q: %+v", tc.body, r)
+		}
+	}
+}
+
+func TestDecideRejectsBadOptionsWithoutDeciding(t *testing.T) {
+	h, _, mgr := newHandler(t)
+	hd, _ := pendingOne(t, mgr)
+	long := strings.Repeat("x", 201)
+	for _, tc := range []struct {
+		verb, ctype, body string
+		code              int
+	}{
+		{"approve", "application/json", `{"channel":"web"}`, 400},
+		{"approve", "application/json", `{"channel":"session-revoked"}`, 400},
+		{"approve", "application/json", `{"channel":"admin-cli"}`, 400},
+		{"approve", "application/json", `{"channel":"approval-page"}`, 400},
+		{"approve", "application/json", `{"channel":"EXT:x"}`, 400},
+		{"approve", "application/json", `{"channel":"ext:"}`, 400},
+		{"approve", "application/json", `{"channel":"ext:A"}`, 400},
+		{"approve", "application/json", `{"channel":"ext:a b"}`, 400},
+		{"approve", "application/json", `{"channel":"ext:a\nb"}`, 400},
+		{"approve", "application/json", `{"channel":"ext:‮x"}`, 400},
+		{"approve", "application/json", `{"channel":"ext:é"}`, 400},
+		{"approve", "application/json", `{"channel":"ext:-x"}`, 400},
+		{"approve", "application/json", `{"channel":"ext:` + strings.Repeat("a", 49) + `"}`, 400},
+		{"approve", "application/json", `{"reason":"x"}`, 400},
+		{"deny", "application/json", `{"reason":"` + long + `"}`, 400},
+		{"deny", "application/json", `{"other":1}`, 400},
+		{"deny", "application/json", `{} {}`, 400},
+		{"deny", "application/json", `not json`, 400},
+		{"deny", "text/plain", `{"reason":"x"}`, 415},
+		{"deny", "", `{"reason":"x"}`, 415},
+	} {
+		rec := do(h, "POST", "/pending/"+hd.ID+"/"+tc.verb, tc.ctype, tc.body)
+		if rec.Code != tc.code {
+			t.Errorf("%s %q %q: %d, want %d (%s)", tc.verb, tc.ctype, tc.body, rec.Code, tc.code, rec.Body)
+		}
+		if len(mgr.PendingViews()) != 1 {
+			t.Fatalf("%s %q decided the approval despite the error", tc.verb, tc.body)
+		}
+		if tc.code == 400 {
+			if msg := errText(t, rec); strings.Contains(msg, "xxx") || strings.Contains(msg, "web") {
+				t.Errorf("error echoes input: %q", msg)
+			}
+		}
+	}
+	// The longest valid reason is accepted.
+	if rec := do(h, "POST", "/pending/"+hd.ID+"/deny", "application/json", `{"reason":"`+strings.Repeat("x", 200)+`"}`); rec.Code != 200 {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	if rec := do(h, "POST", "/pending/deadbeef/deny", "application/json", `{"reason":"x"}`); rec.Code != 404 {
+		t.Fatalf("unknown id with valid body: %d", rec.Code)
+	}
+}

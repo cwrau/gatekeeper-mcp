@@ -330,6 +330,21 @@ func cleanText(s string) string {
 	}, s)
 }
 
+// MaxReasonRunes bounds the reason of a denial.
+const MaxReasonRunes = 200
+
+// SanitizeReason returns reason with every non-printable rune (control, bidi and other format runes, line
+// breaks) replaced by a space and the ends trimmed. Invalid UTF-8 and more than MaxReasonRunes runes are errors.
+func SanitizeReason(reason string) (string, error) {
+	if !utf8.ValidString(reason) {
+		return "", errors.New("reason is not valid UTF-8")
+	}
+	if utf8.RuneCountInString(reason) > MaxReasonRunes {
+		return "", errors.New("reason is too long")
+	}
+	return strings.TrimSpace(cleanText(reason)), nil
+}
+
 func truncRunes(s string, n int) string {
 	if utf8.RuneCountInString(s) <= n {
 		return s

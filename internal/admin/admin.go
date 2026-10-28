@@ -476,9 +476,88 @@ func (a *API) pending(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+// DecideRequest is the optional body of an approve or deny call.
+type DecideRequest struct {
+	// Channel names who decided in the audit log; it must carry the "ext:" prefix. Empty means "admin-cli".
+	Channel string `json:"channel,omitempty"`
+	// Reason is passed to the agent with a denial; denials only.
+	Reason string `json:"reason,omitempty"`
+}
+
+const (
+	extChannelPrefix = "ext:"
+	maxExtChannel    = 48
+)
+
+// validExtChannel accepts "ext:" followed by 1 to 48 of [a-z0-9._-], starting with a letter or digit. Anything
+// else is refused, so a caller cannot pose as the approval page, a session revocation or the CLI.
+func validExtChannel(c string) bool {
+	name, ok := strings.CutPrefix(c, extChannelPrefix)
+	if !ok || name == "" || len(name) > maxExtChannel {
+		return false
+	}
+	for i, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+		case (r == '.' || r == '_' || r == '-') && i > 0:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// parseDecide reads the optional body. No body (nothing or only whitespace) means today's behavior. It returns
+// the channel and sanitized reason, or the status and fixed message to refuse with.
+func parseDecide(r *http.Request, approve bool) (channel, reason string, status int, msg string) {
+	var req DecideRequest
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	err := dec.Decode(&req)
+	if errors.Is(err, io.EOF) {
+		return adminChannel, "", 0, ""
+	}
+	if !isJSON(r) {
+		return "", "", http.StatusUnsupportedMediaType, "content type must be application/json"
+	}
+	if err == nil {
+		if _, err2 := dec.Token(); err2 != io.EOF {
+			err = errors.New("trailing data")
+		}
+	}
+	if err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			return "", "", http.StatusRequestEntityTooLarge, "request body too large"
+		}
+		return "", "", http.StatusBadRequest, "invalid request body"
+	}
+	channel = adminChannel
+	if req.Channel != "" {
+		if !validExtChannel(req.Channel) {
+			return "", "", http.StatusBadRequest, "channel must be ext: followed by 1 to 48 of a-z, 0-9, '.', '_' and '-'"
+		}
+		channel = req.Channel
+	}
+	if req.Reason != "" {
+		if approve {
+			return "", "", http.StatusBadRequest, "reason is only allowed when denying"
+		}
+		if reason, err = approval.SanitizeReason(req.Reason); err != nil {
+			return "", "", http.StatusBadRequest, "reason must be valid text of at most 200 characters"
+		}
+	}
+	return channel, reason, 0, ""
+}
+
 func (a *API) decide(approve bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		err := a.Approvals.DecideID(r.PathValue("id"), approve, adminChannel)
+		channel, reason, status, msg := parseDecide(r, approve)
+		if status != 0 {
+			fail(w, status, msg)
+			return
+		}
+		err := a.Approvals.DecideIDWith(r.PathValue("id"), approve, channel, reason)
 		switch {
 		case errors.Is(err, approval.ErrNotPending):
 			fail(w, http.StatusNotFound, "no such pending approval")

@@ -441,6 +441,10 @@ func (g *Gate) awaitApproval(ctx context.Context, r Request, id, tier string, h 
 		done.Decision = "approved"
 	case approval.Denied:
 		done.Decision, refuse = "approval-denied", ErrApprovalDenied
+		if res.Reason != "" {
+			done.Error = res.Reason
+			refuse = fmt.Errorf("%w: %s", ErrApprovalDenied, res.Reason)
+		}
 	case approval.TimedOut:
 		done.Decision, refuse = "approval-timeout", ErrApprovalTimeout
 	default:
