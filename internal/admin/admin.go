@@ -503,6 +503,7 @@ func (a *API) Handler() http.Handler {
 		{"PUT", "/sessions/{id}/upstreams", a.setUpstreams},
 		{"GET", "/sessions/{id}/upstreams", a.listUpstreams},
 		{"GET", "/pending", a.pending},
+		{"GET", "/pending/events", a.events},
 		{"POST", "/pending/{id}/approve", a.decide(true)},
 		{"POST", "/pending/{id}/deny", a.decide(false)},
 	}
