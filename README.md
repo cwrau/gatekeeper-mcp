@@ -44,6 +44,20 @@ For a tier 2 action the server runs `notify_command`. The command gets no argume
 - Approval page: `GATEKEEPER_URL` is `<approval.base_url>/a/<uuid>`. The URL works once and expires with the approval. `GET` shows the complete action, with every invisible, bidi or control character rendered as a visible marker such as `⟦U+202E⟧`. Only `POST` decides. Unknown, used and expired URLs return the same 404.
 - Admin CLI: `gatekeeper pending` lists every pending action in full. `gatekeeper approve ID` and `gatekeeper deny ID` first print the complete pending action to stderr, then ask `Approve? [y/N]` (or `Deny? [y/N]`). The prompt needs both stdin and stderr to be terminals (checked with the `TCGETS` ioctl on Linux; elsewhere any character device counts); otherwise they refuse unless `-yes` is given. The answer is at most 16 bytes. All CLI output is pretty-printed JSON. Untrusted invisible and bidi characters appear as `\u` escapes.
 
+`GATEKEEPER_URL` can point somewhere else than the approval page. Set `approval.notify_url_template` to a URL with these placeholders:
+
+- `{id}`: the approval id, the same value as `GATEKEEPER_APPROVAL_ID`.
+- `{secret}`: the one-time page secret, so the template can still link the approval page.
+- `{base}`: `approval.base_url` without a trailing slash.
+
+```yaml
+approval:
+  base_url: https://gate.example.com
+  notify_url_template: https://agent.example.com/plugins/gatekeeper/approvals/{id}
+```
+
+Unset, it is `{base}/a/{secret}`. The values are path-escaped. The config is rejected unless the result is an absolute http(s) URL with no whitespace or control characters and no unknown placeholder; `{id}` and `{secret}` must come after the host. A template without `{secret}` does not carry the page capability: the page it points to has to authenticate the user itself (for example behind AoE's login), because anyone who knows the id could open it. A template with `{secret}` is as sensitive as the default URL and is redacted from notifier errors in the same way. Changing the key needs a restart, like `approval.base_url`.
+
 The admin socket defaults to `-socket`, then `$GATEKEEPER_SOCKET`, then `$XDG_RUNTIME_DIR/gatekeeper/admin.sock`. It is never a relative path.
 
 A tier 1 action sends an `info` notification after it ran. Detected repository tampering revokes the session, cancels its pending approvals and sends one `alert` notification (no approval id) naming the revoked session.

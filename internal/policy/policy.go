@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cwrau/gatekeeper-mcp/internal/approval"
 	"gopkg.in/yaml.v3"
 )
 
@@ -84,10 +85,11 @@ type Config struct {
 		AdminSocket string `yaml:"admin_socket"`
 	} `yaml:"listen"`
 	Approval struct {
-		Timeout        time.Duration `yaml:"timeout"`
-		BaseURL        string        `yaml:"base_url"`
-		ClientIPHeader string        `yaml:"client_ip_header"`
-		RateLimit      Int           `yaml:"rate_limit"`
+		Timeout           time.Duration `yaml:"timeout"`
+		BaseURL           string        `yaml:"base_url"`
+		NotifyURLTemplate string        `yaml:"notify_url_template"`
+		ClientIPHeader    string        `yaml:"client_ip_header"`
+		RateLimit         Int           `yaml:"rate_limit"`
 	} `yaml:"approval"`
 	Limits struct {
 		ToolCallsPerMinute     Int `yaml:"tool_calls_per_minute"`
@@ -320,6 +322,9 @@ func (c *Config) validate() error {
 	u, err := url.Parse(c.Approval.BaseURL)
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
 		return fmt.Errorf("approval.base_url must be an absolute http(s) URL, got %q", c.Approval.BaseURL)
+	}
+	if err := approval.ValidateNotifyURLTemplate(c.Approval.NotifyURLTemplate, c.Approval.BaseURL); err != nil {
+		return err
 	}
 	mcpHost, mcpPort, err := splitListen("listen.mcp", c.Listen.MCP)
 	if err != nil {

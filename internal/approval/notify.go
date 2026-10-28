@@ -8,8 +8,10 @@ import (
 	"strconv"
 )
 
-// Notification is what a Notifier delivers to the human. URL carries the
-// single-use approval secret and must never be logged or shown to the agent.
+// Notification is what a Notifier delivers to the human. URL may carry the
+// single-use approval secret (always does by default; only when the
+// approval.notify_url_template has {secret} otherwise) and must never be logged
+// or shown to the agent.
 type Notification struct {
 	Kind, ID, Summary, URL string
 	Tier                   int

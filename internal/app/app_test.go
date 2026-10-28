@@ -280,6 +280,7 @@ func TestRestartOnlyNamesEverySettingThatNeedsARestart(t *testing.T) {
 		{"upstreams.idle_timeout", "version: 2", "upstreams:\n  idle_timeout: 0s\nversion: 2"},
 		{"upstreams.path", "version: 2", "upstreams:\n  path: /usr/bin\nversion: 2"},
 		{"approval.base_url", "base_url: https://g", "base_url: https://h"},
+		{"approval.notify_url_template", "base_url: https://g", "base_url: https://g\n  notify_url_template: https://a.example.com/{id}"},
 		{"approval.timeout", "base_url: https://g", "base_url: https://g\n  timeout: 5m"},
 		{"approval.client_ip_header", "base_url: https://g", "base_url: https://g\n  client_ip_header: X-Real-IP"},
 		{"approval.rate_limit", "base_url: https://g", "base_url: https://g\n  rate_limit: 5"},

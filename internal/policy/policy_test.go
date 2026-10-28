@@ -516,3 +516,24 @@ func TestGitHooksDefaultsToNoneAndAcceptsOnlyHostOrNone(t *testing.T) {
 		loadErr(t, header+v2+"git_hooks: "+v+"\n", "git_hooks must be host or none")
 	}
 }
+
+func TestNotifyURLTemplateValidation(t *testing.T) {
+	withTpl := func(tpl string) string {
+		return strings.Replace(sample, "base_url: https://gate.example.com", "base_url: https://gate.example.com\n  notify_url_template: '"+tpl+"'", 1)
+	}
+	if c := load(t, sample); c.Approval.NotifyURLTemplate != "" {
+		t.Fatalf("unset template = %q", c.Approval.NotifyURLTemplate)
+	}
+	tpl := "https://agent.example.com/plugins/gatekeeper/approvals/{id}"
+	if c := load(t, withTpl(tpl)); c.Approval.NotifyURLTemplate != tpl {
+		t.Fatalf("template = %q", c.Approval.NotifyURLTemplate)
+	}
+	load(t, withTpl("{base}/a/{secret}"))
+	for _, bad := range []string{
+		"https://agent.example.com/{nope}", "https://agent.example.com/{id", "agent.example.com/{id}",
+		"ftp://agent.example.com/{id}", "https://agent.example.com/a b", "https://{id}.example.com/",
+	} {
+		loadErr(t, withTpl(bad), "approval.notify_url_template")
+	}
+	loadErr(t, strings.Replace(sample, "base_url: https://gate.example.com", "base_url: https://gate.example.com\n  notify_url_template: \"https://a.example.com/\\x01{id}\"", 1), "approval.notify_url_template")
+}

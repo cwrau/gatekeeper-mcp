@@ -163,6 +163,12 @@ func RunWith(ctx context.Context, o Options) (err error) {
 		a.notifier = approval.ExecNotifier{Argv: slices.Clone(cfg.NotifyCommand)}
 	}
 	a.mgr = approval.NewManager(cfg.Approval.Timeout, cfg.Approval.BaseURL, a.notifier)
+	if err := a.mgr.SetNotifyURLTemplate(cfg.Approval.NotifyURLTemplate); err != nil {
+		// policy.Load validated it already; refuse to start rather than notify with a wrong URL.
+		_ = a.mgr.Close()
+		_ = al.Close()
+		return err
+	}
 	g := &gate.Gate{
 		Policy: a.policy, Approval: a.mgr, Notifier: a.notifier, Audit: al, Active: a.sessions.Active,
 		ToolCallsPerMinute: int(cfg.Limits.ToolCallsPerMinute), Tier2PerMinute: int(cfg.Limits.Tier2RequestsPerMinute),
@@ -503,6 +509,7 @@ func restartOnly(prev, next *policy.Config) []string {
 		{"notify_command", !slices.Equal(prev.NotifyCommand, next.NotifyCommand)},
 		{"approval.timeout", prev.Approval.Timeout != next.Approval.Timeout},
 		{"approval.base_url", prev.Approval.BaseURL != next.Approval.BaseURL},
+		{"approval.notify_url_template", prev.Approval.NotifyURLTemplate != next.Approval.NotifyURLTemplate},
 		{"approval.client_ip_header", prev.Approval.ClientIPHeader != next.Approval.ClientIPHeader},
 		{"approval.rate_limit", prev.Approval.RateLimit != next.Approval.RateLimit},
 		{"limits.tool_calls_per_minute", prev.Limits.ToolCallsPerMinute != next.Limits.ToolCallsPerMinute},

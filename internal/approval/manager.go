@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -108,13 +109,15 @@ type pending struct {
 }
 
 type Manager struct {
-	mu       sync.Mutex
-	timeout  time.Duration
-	baseURL  string
-	notifier Notifier
-	now      func() time.Time
-	byID     map[string]*pending
-	bySecret map[string]*pending
+	mu      sync.Mutex
+	timeout time.Duration
+	baseURL string
+	// notifyURLTpl is approval.notify_url_template ("" = the default page URL); guarded by mu.
+	notifyURLTpl string
+	notifier     Notifier
+	now          func() time.Time
+	byID         map[string]*pending
+	bySecret     map[string]*pending
 	// revoked holds every session id passed to CancelSession (one entry per
 	// revoked session for the process lifetime).
 	revoked map[string]bool
@@ -251,8 +254,9 @@ func (h *Handle) Announce() {
 		return
 	}
 	m.wg.Add(1)
+	tpl := m.notifyURLTpl
 	m.mu.Unlock()
-	n := Notification{Kind: "approval", ID: p.id, Summary: Summarize(p.desc), URL: m.baseURL + "/a/" + p.secret, Tier: p.tier}
+	n := Notification{Kind: "approval", ID: p.id, Summary: Summarize(p.desc), URL: ExpandNotifyURL(tpl, m.baseURL, p.id, p.secret), Tier: p.tier}
 	go m.notify(n, p.secret)
 }
 
@@ -287,6 +291,8 @@ func (m *Manager) notify(n Notification, secret string) {
 	if err := m.notifier.Notify(ctx, n); err != nil {
 		msg := strings.ReplaceAll(err.Error(), n.URL, "[redacted]")
 		msg = strings.ReplaceAll(msg, secret, "[redacted]")
+		// A template can embed the secret path-escaped (never differs for uuid secrets, but cheap to cover).
+		msg = strings.ReplaceAll(msg, url.PathEscape(secret), "[redacted]")
 		slog.Warn("approval notification failed", "approval_id", n.ID, "error", msg)
 	}
 }
