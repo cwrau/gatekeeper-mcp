@@ -350,7 +350,7 @@ func (g *Gate) active(sessionID string) bool { return g.Active == nil || g.Activ
 // session is inactive, out of tier 2 requests (ErrRateLimited) or a pending cap
 // is hit; only then is the tier 2 limit charged. The checks and Reserve happen
 // under one lock, so concurrent requests cannot both see room for one more.
-func (g *Gate) reserveApproval(r Request, l limits) (*approval.Handle, error) {
+func (g *Gate) reserveApproval(r Request, l limits, rule string) (*approval.Handle, error) {
 	if g.Approval == nil {
 		return nil, errors.New("no approval manager configured")
 	}
@@ -372,7 +372,7 @@ func (g *Gate) reserveApproval(r Request, l limits) (*approval.Handle, error) {
 		return nil, err
 	}
 	s.tier2.take(now, l.tier2)
-	return g.Approval.Reserve(r.Session.ID, int(policy.Tier2), r.Desc), nil
+	return g.Approval.ReserveMeta(r.Session.ID, int(policy.Tier2), r.Desc, approval.Meta{Rule: rule, SessionLabel: r.Session.Label}), nil
 }
 
 func (g *Gate) Do(ctx context.Context, r Request) (Output, error) {
@@ -399,7 +399,7 @@ func (g *Gate) Do(ctx context.Context, r Request) (Output, error) {
 	rec.Decision = "allowed"
 	if dec.Tier == policy.Tier2 {
 		if l, err = g.limits(); err == nil {
-			h, err = g.reserveApproval(r, l)
+			h, err = g.reserveApproval(r, l, dec.Rule)
 		}
 		if errors.Is(err, ErrRateLimited) {
 			return Output{}, g.refuseRate(r.Session, r.Tool, r.auditFacts(), tier, limitTier2)

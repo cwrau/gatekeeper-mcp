@@ -1284,3 +1284,39 @@ func TestDecisionRecordCarriesBoundedPolicyFactsAndUnknown(t *testing.T) {
 		t.Fatal("no decision record")
 	}
 }
+
+func TestPendingViewCarriesRuleAndLabel(t *testing.T) {
+	e := newEnv(t, policy.Tier2, time.Minute)
+	done := make(chan error, 1)
+	go func() {
+		_, err := e.g.Do(context.Background(), reqFor("s1", func(context.Context) (Output, error) { return Output{}, nil }))
+		done <- err
+	}()
+	var v approval.View
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if p := e.mgr.PendingViews(); len(p) == 1 {
+			v = p[0]
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("approval never became pending")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	var rule string
+	for _, r := range e.records(t) {
+		if r.Decision == "pending-approval" {
+			rule = r.Rule
+		}
+	}
+	if rule == "" || v.Rule != rule || v.SessionLabel != "lab" || v.Tier != int(policy.Tier2) {
+		t.Fatalf("view = %+v, audited rule %q", v, rule)
+	}
+	if err := e.mgr.DecideID(v.ID, false, "admin-cli"); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, ErrApprovalDenied) {
+		t.Fatal(err)
+	}
+}

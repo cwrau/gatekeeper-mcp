@@ -1048,3 +1048,23 @@ func TestRegisterRefusesDynamicForbiddenTrees(t *testing.T) {
 		t.Errorf("the fixed message leaked the cause: %q", rec.Body.String())
 	}
 }
+
+func TestPendingEntryHasMetadata(t *testing.T) {
+	h, _, mgr := newHandler(t)
+	hd := mgr.ReserveMeta("s1", 2, approval.Desc{Tool: "git_push", Facts: map[string]string{"a": "b"}},
+		approval.Meta{Rule: "push to main", SessionLabel: "aoe:abc"})
+	rec := do(h, "GET", "/pending", "", "")
+	var got []map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || len(got) != 1 {
+		t.Fatalf("%v %s", err, rec.Body.String())
+	}
+	e := got[0]
+	at, err := time.Parse(time.RFC3339Nano, e["requested_at"].(string))
+	if err != nil || time.Since(at) > time.Minute {
+		t.Fatalf("requested_at = %v %v", e["requested_at"], err)
+	}
+	if e["id"] != hd.ID || e["session_label"] != "aoe:abc" || e["rule"] != "push to main" || e["tier"] != float64(2) ||
+		e["session_id"] != "s1" || e["tool"] != "git_push" || e["expires_at"] == nil {
+		t.Fatalf("entry = %v", e)
+	}
+}

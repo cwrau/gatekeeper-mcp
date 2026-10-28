@@ -68,6 +68,18 @@ type PendingView struct {
 	Tool      string            `json:"tool"`
 	Facts     map[string]string `json:"facts"`
 	ExpiresAt time.Time         `json:"expires_at"`
+	// SessionLabel is the label at request time, so an entry of a revoked session still maps to its owner.
+	SessionLabel string    `json:"session_label"`
+	Tier         int       `json:"tier"`
+	Rule         string    `json:"rule"`
+	RequestedAt  time.Time `json:"requested_at"`
+}
+
+func pendingView(v approval.View) PendingView {
+	return PendingView{
+		ID: v.ID, SessionID: v.SessionID, Tool: v.Desc.Tool, Facts: v.Desc.Facts, ExpiresAt: v.ExpiresAt,
+		SessionLabel: v.SessionLabel, Tier: v.Tier, Rule: v.Rule, RequestedAt: v.RequestedAt,
+	}
 }
 
 // UpstreamView describes a registered upstream without any of its values. Hash
@@ -459,7 +471,7 @@ func (a *API) notifyUpstreamsSet(id string, kept map[string]string) {
 func (a *API) pending(w http.ResponseWriter, _ *http.Request) {
 	out := []PendingView{}
 	for _, v := range a.Approvals.PendingViews() {
-		out = append(out, PendingView{ID: v.ID, SessionID: v.SessionID, Tool: v.Desc.Tool, Facts: v.Desc.Facts, ExpiresAt: v.ExpiresAt})
+		out = append(out, pendingView(v))
 	}
 	writeJSON(w, http.StatusOK, out)
 }
