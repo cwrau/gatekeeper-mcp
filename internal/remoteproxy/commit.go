@@ -1,6 +1,7 @@
 package remoteproxy
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -190,7 +191,7 @@ func originURL(entries []gitsafe.Entry) string {
 	if _, err := remote.Parse(u); err != nil {
 		return ""
 	}
-	return u
+	return remote.Display(u)
 }
 
 func (c *Committer) Commit(ctx context.Context, sess Session, in CommitInput) (string, error) {
@@ -261,11 +262,11 @@ func (c *Committer) commit(ctx context.Context, sess Session, in CommitInput) (s
 	return c.summary(ctx, repo, snap.Branch, sha, in.Message), repo, nil
 }
 
-type remoteFailure struct{ msg string }
+type remoteFailure struct{ msg, what string }
 
 func (e *remoteFailure) Error() string {
 	if strings.TrimSpace(e.msg) == "" {
-		return "main gatekeeper refused or failed the commit"
+		return "main gatekeeper refused or failed " + cmp.Or(e.what, "the commit")
 	}
 	return "main gatekeeper: " + e.msg
 }
@@ -289,25 +290,34 @@ func (c *Committer) summary(ctx context.Context, repo gitexec.Repo, branch, sha,
 	return text
 }
 
+const commitTimeoutText = "main gatekeeper did not finish in time; the commit may still complete there, check the branch before retrying"
+
 func (c *Committer) agentError(sess Session, repo gitexec.Repo, err error) error {
+	if errors.Is(err, remotegit.ErrNothingToCommit) {
+		return errors.New("nothing to commit: stage changes first")
+	}
+	return relayError(sess.PathMap, repo.WorkTree, err, commitTimeoutText)
+}
+
+func relayError(pm []session.PathPair, workTree string, err error, timeoutText string) error {
 	var se *StatusError
 	switch {
 	case errors.Is(err, ErrUnreachable):
 		return errors.New(ErrUnreachable.Error())
 	case errors.Is(err, ErrPollTimeout):
-		return errors.New("main gatekeeper did not finish in time; the commit may still complete there, check the branch before retrying")
+		return errors.New(timeoutText)
 	case errors.As(err, &se) && (se.Code == 401 || se.Code == 403):
 		return errors.New("main gatekeeper refused this host or session (authentication failed)")
+	case errors.As(err, &se) && se.Code == 404 && se.Message == hostproto.UnknownUpstreamText:
+		return errors.New("upstream no longer available")
 	case errors.As(err, &se) && se.Code == 404:
 		return errors.New("main gatekeeper does not know this session; register it again")
 	case errors.As(err, &se) && se.Message != "":
-		return errors.New("main gatekeeper: " + Scrub(sess.PathMap, repo.WorkTree, se.Message))
+		return errors.New("main gatekeeper: " + Scrub(pm, workTree, se.Message))
 	case errors.As(err, &se):
 		return fmt.Errorf("main gatekeeper answered HTTP %d", se.Code)
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return err
-	case errors.Is(err, remotegit.ErrNothingToCommit):
-		return errors.New("nothing to commit: stage changes first")
 	}
-	return errors.New(Scrub(sess.PathMap, repo.WorkTree, err.Error()))
+	return errors.New(Scrub(pm, workTree, err.Error()))
 }

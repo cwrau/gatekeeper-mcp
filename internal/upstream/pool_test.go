@@ -2,10 +2,12 @@ package upstream
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -873,5 +875,181 @@ func TestRetireExceptStopsTheProcessAndKeepsTheSessionDirectory(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(stateDir, "a1")); err != nil {
 		t.Fatalf("the session directory must stay while the session lives: %v", err)
+	}
+}
+
+func groupOf(m map[string]string) func(string) (string, bool) {
+	return func(s string) (string, bool) { return m[s], true }
+}
+
+func TestUnknownGroupRefusesTheDial(t *testing.T) {
+	var calls, dials atomic.Int32
+	p := newTestPool(t, Options{
+		Dial:       fakeDial(echoServer(&calls), &dials),
+		Group:      func(string) (string, bool) { return "", false },
+		GroupLimit: func(string) int { return 8 },
+	})
+	if err := callStdio(p, "a1", "u"); !errors.Is(err, ErrCapacity) {
+		t.Fatalf("err = %v, want ErrCapacity when the group cannot be determined", err)
+	}
+	if dials.Load() != 0 || p.procCount() != 0 {
+		t.Fatalf("dials = %d, procs = %d", dials.Load(), p.procCount())
+	}
+}
+
+func callStdio(p *Pool, session, name string) error {
+	_, err := p.Call(context.Background(), session, name, Def{Command: "c-" + name}, "echo", json.RawMessage(`{"text":"x"}`))
+	return err
+}
+
+func TestGroupQuotaKeepsLocalSessionsRunning(t *testing.T) {
+	var calls, dials atomic.Int32
+	p := newTestPool(t, Options{
+		MaxProcesses: 8,
+		Dial:         fakeDial(echoServer(&calls), &dials),
+		Group:        groupOf(map[string]string{"b1": "h1", "b2": "h1"}),
+		GroupLimit:   func(string) int { return 2 },
+	})
+	for _, n := range []string{"a", "b"} {
+		if err := callStdio(p, "b1", n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := callStdio(p, "b2", "c"); !errors.Is(err, ErrCapacity) {
+		t.Fatalf("remote host over its quota: err = %v, want ErrCapacity", err)
+	}
+	if err := callStdio(p, "a1", "c"); err != nil {
+		t.Fatalf("local session blocked by a remote host at quota: %v", err)
+	}
+}
+
+func TestRemoteGroupsStopBeforeTheLocalReserve(t *testing.T) {
+	var calls, dials atomic.Int32
+	p := newTestPool(t, Options{
+		MaxProcesses: 8,
+		Dial:         fakeDial(echoServer(&calls), &dials),
+		Group:        groupOf(map[string]string{"b1": "h1", "b2": "h2", "b3": "h3"}),
+		GroupLimit:   func(string) int { return 8 },
+	})
+	sessions := []string{"b1", "b2", "b3"}
+	n := 0
+	for i := range 6 {
+		if err := callStdio(p, sessions[i%3], "u"+strconv.Itoa(i)); err != nil {
+			t.Fatalf("remote process %d: %v", i, err)
+		}
+		n++
+	}
+	if err := callStdio(p, "b1", "extra"); !errors.Is(err, ErrCapacity) {
+		t.Fatalf("remote hosts took the local reserve: err = %v", err)
+	}
+	for i := range 2 {
+		if err := callStdio(p, "a1", "l"+strconv.Itoa(i)); err != nil {
+			t.Fatalf("local process %d inside the reserve: %v", i, err)
+		}
+	}
+	if err := callStdio(p, "a1", "l2"); !errors.Is(err, ErrCapacity) {
+		t.Fatalf("global cap not enforced: %v", err)
+	}
+}
+
+func TestGroupQuotaIsFreedByCloseSession(t *testing.T) {
+	var calls, dials atomic.Int32
+	p := newTestPool(t, Options{
+		MaxProcesses: 8,
+		Dial:         fakeDial(echoServer(&calls), &dials),
+		Group:        groupOf(map[string]string{"b1": "h1", "b2": "h1"}),
+		GroupLimit:   func(string) int { return 1 },
+	})
+	if err := callStdio(p, "b1", "a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := callStdio(p, "b2", "a"); !errors.Is(err, ErrCapacity) {
+		t.Fatalf("err = %v, want ErrCapacity", err)
+	}
+	p.CloseSession("b1")
+	if err := callStdio(p, "b2", "a"); err != nil {
+		t.Fatalf("quota not freed by CloseSession: %v", err)
+	}
+}
+
+func TestGroupQuotaIsFreedWhenTheDefinitionChanges(t *testing.T) {
+	var calls, dials atomic.Int32
+	p := newTestPool(t, Options{
+		MaxProcesses: 8,
+		Dial:         fakeDial(echoServer(&calls), &dials),
+		Group:        groupOf(map[string]string{"b1": "h1"}),
+		GroupLimit:   func(string) int { return 1 },
+	})
+	for _, c := range []string{"one", "two", "three"} {
+		if _, err := p.Call(context.Background(), "b1", "up", Def{Command: c}, "echo", echoArgs(t, "x")); err != nil {
+			t.Fatalf("replacing the definition with %s: %v", c, err)
+		}
+	}
+}
+
+func TestCallAfterRetireExceptRefusesAReplacedDefinition(t *testing.T) {
+	var calls, dials atomic.Int32
+	p := newTestPool(t, Options{Dial: fakeDial(echoServer(&calls), &dials)})
+	ctx := context.Background()
+	oldD, newD := Def{Command: "old"}, Def{Command: "new"}
+	if _, err := p.Call(ctx, "a1", "up", newD, "echo", echoArgs(t, "x")); err != nil {
+		t.Fatal(err)
+	}
+	p.RetireExcept("a1", map[string]string{"up": newD.Hash()})
+	if _, err := p.Call(ctx, "a1", "up", oldD, "echo", echoArgs(t, "x")); !errors.Is(err, ErrChanged) || err.Error() != "upstream changed" {
+		t.Fatalf("Call with the replaced definition = %v", err)
+	}
+	if _, err := p.Tools(ctx, "a1", "up", oldD); !errors.Is(err, ErrChanged) {
+		t.Fatalf("Tools with the replaced definition = %v", err)
+	}
+	if _, err := p.Call(ctx, "a1", "gone", oldD, "echo", echoArgs(t, "x")); !errors.Is(err, ErrChanged) {
+		t.Fatalf("Call of a removed upstream = %v", err)
+	}
+	if !p.connected("a1", "up") || dials.Load() != 1 {
+		t.Fatalf("the current entry was disturbed: connected %v, dials %d", p.connected("a1", "up"), dials.Load())
+	}
+	if _, err := p.Call(ctx, "a2", "up", oldD, "echo", echoArgs(t, "x")); err != nil {
+		t.Fatalf("another session without a RetireExcept must behave as before: %v", err)
+	}
+	if _, err := p.Call(ctx, "a1", "up", newD, "echo", echoArgs(t, "x")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReplacementRacingACallNeverStartsTheOldDefinition(t *testing.T) {
+	oldD, newD := Def{Command: "old"}, Def{Command: "new"}
+	for i := 0; i < 300; i++ {
+		var calls, dials, late atomic.Int32
+		var retired atomic.Bool
+		inner := fakeDial(echoServer(&calls), &dials)
+		p := newTestPool(t, Options{Dial: func(d Def, env []string, dir string) (mcp.Transport, *exec.Cmd, error) {
+			if d.Command == "old" && retired.Load() {
+				late.Add(1)
+			}
+			return inner(d, env, dir)
+		}})
+		ctx := context.Background()
+		if _, err := p.Call(ctx, "a1", "up", newD, "echo", echoArgs(t, "x")); err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			p.RetireExcept("a1", map[string]string{"up": newD.Hash()})
+			retired.Store(true)
+		}()
+		go func() {
+			defer wg.Done()
+			_, _ = p.Call(ctx, "a1", "up", oldD, "echo", echoArgs(t, "x"))
+		}()
+		wg.Wait()
+		_, err := p.Call(ctx, "a1", "up", oldD, "echo", echoArgs(t, "x"))
+		if !errors.Is(err, ErrChanged) {
+			t.Fatalf("iteration %d: a call with the old definition after the replacement = %v", i, err)
+		}
+		if late.Load() != 0 || p.find("a1", "up") != nil && p.find("a1", "up").def.Hash() != newD.Hash() {
+			t.Fatalf("iteration %d: the old definition was started after the replacement (late dials %d)", i, late.Load())
+		}
 	}
 }

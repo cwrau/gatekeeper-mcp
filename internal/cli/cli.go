@@ -46,6 +46,8 @@ type Client interface {
 	Decide(id string, approve bool) error
 	SetUpstreams(id string, defs map[string]json.RawMessage) ([]admin.UpstreamView, error)
 	Upstreams(id string) ([]admin.UpstreamView, error)
+	SetHostUpstreams(name string, defs map[string]json.RawMessage) ([]admin.UpstreamView, error)
+	HostUpstreams(name string) ([]admin.UpstreamView, error)
 }
 
 // Env is everything the CLI touches outside its arguments.
@@ -72,8 +74,10 @@ const usageText = `usage:
   gatekeeper host add [-socket S] NAME                       (prints the one-shot enrollment token as JSON, once)
   gatekeeper host list [-socket S]
   gatekeeper host revoke [-socket S] [-yes] NAME            (ends all sessions of the host; the name stays taken)
+  gatekeeper host upstreams set [-socket S] [-f FILE] NAME  (the host's upstream catalog as JSON on stdin or in FILE; remote sessions pick entries by name)
+  gatekeeper host upstreams list [-socket S] NAME
   gatekeeper remote enroll -url URL -token T -host NAME [-state-dir D]   (on a remote host: one-shot enrollment with the main gatekeeper)
-  gatekeeper remote session register [-state-dir D] [-label L] [-expires 24h] -map CONTAINER=HOST [-map ...]
+  gatekeeper remote session register [-state-dir D] [-label L] [-expires 24h] -map CONTAINER=HOST [-map ...] [-upstream NAME ...]
   gatekeeper remote session list [-state-dir D]
   gatekeeper remote session revoke [-state-dir D] ID
   gatekeeper remote serve -listen 127.0.0.1:PORT [-state-dir D] [-repo-config-allow GLOB ...]   (MCP endpoint for sandboxes on this host)
@@ -497,6 +501,30 @@ func displaySafe(s string) string {
 // the admin server's request body cap so oversized input fails here, clearly.
 const maxUpstreamInput = 64 << 10
 
+func readDefinitions(cmd, file string, env Env) (map[string]json.RawMessage, error) {
+	var src io.Reader = env.Stdin
+	if file != "-" {
+		f, err := os.Open(file)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		src = f
+	}
+	data, err := io.ReadAll(io.LimitReader(src, maxUpstreamInput+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxUpstreamInput {
+		return nil, usageErr("%s: input is larger than 64 KiB", cmd)
+	}
+	defs, err := parseDefinitions(data)
+	if err != nil {
+		return nil, usageErr("%s: %v", cmd, err)
+	}
+	return defs, nil
+}
+
 func upstreamSet(args []string, env Env) error {
 	fs := newFlags("upstream set")
 	dial := adminFlags(fs, env)
@@ -509,25 +537,9 @@ func upstreamSet(args []string, env Env) error {
 	if err != nil {
 		return err
 	}
-	var src io.Reader = env.Stdin
-	if *file != "-" {
-		f, err := os.Open(*file)
-		if err != nil {
-			return err
-		}
-		defer f.Close()
-		src = f
-	}
-	data, err := io.ReadAll(io.LimitReader(src, maxUpstreamInput+1))
+	defs, err := readDefinitions("upstream set", *file, env)
 	if err != nil {
 		return err
-	}
-	if len(data) > maxUpstreamInput {
-		return usageErr("upstream set: input is larger than 64 KiB")
-	}
-	defs, err := parseDefinitions(data)
-	if err != nil {
-		return usageErr("upstream set: %v", err)
 	}
 	c, err := dial()
 	if err != nil {
@@ -623,6 +635,8 @@ func hostCmd(args []string, env Env) error {
 		return hostList(args[1:], env)
 	case "revoke":
 		return hostRevoke(args[1:], env)
+	case "upstreams":
+		return hostUpstreamsCmd(args[1:], env)
 	}
 	return usageErr("host: unknown subcommand %q", args[0])
 }
@@ -712,4 +726,66 @@ func hostRevoke(args []string, env Env) error {
 		return err
 	}
 	return writeJSON(env.Stdout, map[string]string{"name": name, "status": "revoked"})
+}
+
+func hostUpstreamsCmd(args []string, env Env) error {
+	if len(args) == 0 {
+		return usageErr("host upstreams: missing subcommand")
+	}
+	switch args[0] {
+	case "set":
+		return hostUpstreamsSet(args[1:], env)
+	case "list":
+		return hostUpstreamsList(args[1:], env)
+	}
+	return usageErr("host upstreams: unknown subcommand %q", args[0])
+}
+
+func hostUpstreamsSet(args []string, env Env) error {
+	fs := newFlags("host upstreams set")
+	dial := adminFlags(fs, env)
+	file := fs.String("f", "-", "definitions JSON file (- for stdin)")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	name, err := oneHostName("host upstreams set", pos)
+	if err != nil {
+		return err
+	}
+	defs, err := readDefinitions("host upstreams set", *file, env)
+	if err != nil {
+		return err
+	}
+	c, err := dial()
+	if err != nil {
+		return err
+	}
+	views, err := c.SetHostUpstreams(name, defs)
+	if err != nil {
+		return err
+	}
+	return writeJSON(env.Stdout, views)
+}
+
+func hostUpstreamsList(args []string, env Env) error {
+	fs := newFlags("host upstreams list")
+	dial := adminFlags(fs, env)
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	name, err := oneHostName("host upstreams list", pos)
+	if err != nil {
+		return err
+	}
+	c, err := dial()
+	if err != nil {
+		return err
+	}
+	views, err := c.HostUpstreams(name)
+	if err != nil {
+		return err
+	}
+	return writeJSON(env.Stdout, views)
 }

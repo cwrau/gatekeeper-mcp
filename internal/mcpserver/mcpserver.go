@@ -52,7 +52,7 @@ func Handler(d *tools.Deps, sessions *session.Store, opts ...Option) http.Handle
 	if deps.AllRoots == nil {
 		deps.AllRoots = func() []string { return HostRoots(sessions) }
 	}
-	px := &proxy{deps: &deps, sessions: sessions, pool: o.pool}
+	px := &proxy{Upstreams: NewUpstreams(&deps, sessions, o.pool)}
 	sdk := mcp.NewStreamableHTTPHandler(serverFor(&deps, px), &mcp.StreamableHTTPOptions{
 		// The SDK's localhost check rejects a loopback connection carrying a
 		// non-localhost Host header, which is what the sandbox sends when it

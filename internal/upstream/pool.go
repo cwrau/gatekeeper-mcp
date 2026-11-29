@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -28,6 +29,8 @@ var (
 	ErrUnavailable = errors.New("upstream unavailable")
 	// ErrCapacity is returned when the stdio process cap is reached.
 	ErrCapacity = errors.New("upstream capacity reached")
+	// ErrChanged is returned for a definition the session's set no longer has.
+	ErrChanged = errors.New("upstream changed")
 )
 
 const (
@@ -57,8 +60,10 @@ type Options struct {
 	// session does. get and ensure refuse an inactive session, so a call that
 	// passed its own check just before a revoke cannot recreate an entry (and
 	// start a process) after CloseSession ran. Sweep keeps its own argument.
-	Active func(sessionID string) bool
-	Now    func() time.Time
+	Active     func(sessionID string) bool
+	Group      func(sessionID string) (group string, ok bool)
+	GroupLimit func(group string) int
+	Now        func() time.Time
 	// Dial builds the transport for d. nil means the production dial. dir is the
 	// session's working directory for a stdio upstream, empty otherwise. The
 	// returned *exec.Cmd (may be nil) lets the pool kill the process group.
@@ -75,6 +80,11 @@ type Pool struct {
 	procs   int
 	closed  bool
 
+	remoteProcs int
+	groupProcs  map[string]int
+
+	valid map[string]map[string]string
+
 	testHookBeforeCall  func()
 	testHookSweepRemove func()
 }
@@ -86,7 +96,24 @@ func NewPool(o Options) *Pool {
 	if o.MaxProcesses <= 0 {
 		o.MaxProcesses = 32
 	}
-	return &Pool{o: o, entries: map[key]*entry{}}
+	return &Pool{o: o, entries: map[key]*entry{}, groupProcs: map[string]int{}, valid: map[string]map[string]string{}}
+}
+
+// SetValid records the session's current (name, definition hash) set without
+// closing anything: from then on get refuses any other definition. RetireExcept
+// records it too; calling SetValid first closes the window before the
+// (possibly slow, backgrounded) retire runs.
+func (p *Pool) SetValid(sessionID string, kept map[string]string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.setValidLocked(sessionID, kept)
+}
+
+func (p *Pool) setValidLocked(sessionID string, kept map[string]string) {
+	p.valid[sessionID] = maps.Clone(kept)
+	if p.valid[sessionID] == nil {
+		p.valid[sessionID] = map[string]string{}
+	}
 }
 
 type entry struct {
@@ -97,6 +124,7 @@ type entry struct {
 	cs   *mcp.ClientSession
 	pid  int
 	live bool // counted against the process cap
+	grp  string
 	// tools is the cached tool list; stale is set by tools/list_changed.
 	tools    []*mcp.Tool
 	toolsOK  bool
@@ -120,6 +148,10 @@ func (p *Pool) get(session, name string, d Def) (*entry, error) {
 		p.mu.Unlock()
 		return nil, ErrUnavailable
 	}
+	if v, ok := p.valid[session]; ok && v[name] != k.hash {
+		p.mu.Unlock()
+		return nil, ErrChanged
+	}
 	e := p.entries[k]
 	var stale []*entry
 	if e == nil {
@@ -141,19 +173,43 @@ func (p *Pool) active(session string) bool {
 	return p.o.Active == nil || p.o.Active(session)
 }
 
-func (p *Pool) reserveProc() bool {
+func (p *Pool) reserveProc(session string) (string, bool) {
+	var group string
+	if p.o.Group != nil {
+		var ok bool
+		if group, ok = p.o.Group(session); !ok {
+			return "", false
+		}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.procs >= p.o.MaxProcesses {
-		return false
+		return "", false
+	}
+	if group != "" {
+		limit := 0
+		if p.o.GroupLimit != nil {
+			limit = p.o.GroupLimit(group)
+		}
+		if p.groupProcs[group] >= limit || p.remoteProcs >= p.o.MaxProcesses-max(1, p.o.MaxProcesses/4) {
+			return "", false
+		}
+		p.groupProcs[group]++
+		p.remoteProcs++
 	}
 	p.procs++
-	return true
+	return group, true
 }
 
-func (p *Pool) releaseProc() {
+func (p *Pool) releaseProc(group string) {
 	p.mu.Lock()
 	p.procs--
+	if group != "" {
+		p.remoteProcs--
+		if p.groupProcs[group]--; p.groupProcs[group] <= 0 {
+			delete(p.groupProcs, group)
+		}
+	}
 	p.mu.Unlock()
 }
 
@@ -327,13 +383,17 @@ func (e *entry) ensure(ctx context.Context) (cs *mcp.ClientSession, done func(),
 			return nil, nil, ErrUnavailable
 		}
 		stdio := e.def.Kind() == KindStdio
-		if stdio && !e.p.reserveProc() {
-			return nil, nil, ErrCapacity
+		var grp string
+		if stdio {
+			var ok bool
+			if grp, ok = e.p.reserveProc(e.k.session); !ok {
+				return nil, nil, ErrCapacity
+			}
 		}
 		tr, cmd, derr := e.p.dial(e.k.session, e.def)
 		if derr != nil {
 			if stdio {
-				e.p.releaseProc()
+				e.p.releaseProc(grp)
 			}
 			e.backoffLocked(now)
 			slog.Warn("upstream dial failed", "session_id", e.k.session, "upstream", e.k.name)
@@ -357,13 +417,13 @@ func (e *entry) ensure(ctx context.Context) (cs *mcp.ClientSession, done func(),
 				killGroup(cmd.Process.Pid)
 			}
 			if stdio {
-				e.p.releaseProc()
+				e.p.releaseProc(grp)
 			}
 			e.backoffLocked(now)
 			slog.Warn("upstream connect failed", "session_id", e.k.session, "upstream", e.k.name)
 			return nil, nil, ErrUnavailable
 		}
-		e.cs, e.live, e.fails = sess, stdio, 0
+		e.cs, e.live, e.fails, e.grp = sess, stdio, 0, grp
 		e.toolsOK = false
 		if cmd != nil && cmd.Process != nil {
 			e.pid = cmd.Process.Pid
@@ -414,7 +474,7 @@ func (e *entry) closeLocked() {
 	killGroup(e.pid)
 	_ = e.cs.Close()
 	if e.live {
-		e.p.releaseProc()
+		e.p.releaseProc(e.grp)
 	}
 	e.cs, e.pid, e.live, e.toolsOK, e.tools = nil, 0, false, false, nil
 }
@@ -528,6 +588,7 @@ func (p *Pool) SessionCount(sessionID string) int {
 // CloseSession closes and forgets every connection of a session.
 func (p *Pool) CloseSession(sessionID string) {
 	p.mu.Lock()
+	delete(p.valid, sessionID)
 	var drop []*entry
 	for k, e := range p.entries {
 		if k.session == sessionID {
@@ -548,6 +609,7 @@ func (p *Pool) CloseSession(sessionID string) {
 // The session's working directory stays, the session continues.
 func (p *Pool) RetireExcept(sessionID string, kept map[string]string) {
 	p.mu.Lock()
+	p.setValidLocked(sessionID, kept)
 	var drop []*entry
 	for k, e := range p.entries {
 		if k.session == sessionID && kept[k.name] != k.hash {
@@ -607,6 +669,9 @@ func (p *Pool) Sweep(active func(sessionID string) bool) {
 		if !removed[e.k.session] {
 			removed[e.k.session] = true
 			p.removeSessionDir(e.k.session)
+			p.mu.Lock()
+			delete(p.valid, e.k.session)
+			p.mu.Unlock()
 		}
 	}
 }

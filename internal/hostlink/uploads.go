@@ -1,6 +1,7 @@
 package hostlink
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -18,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/cwrau/gatekeeper-mcp/internal/hostproto"
+	"github.com/cwrau/gatekeeper-mcp/internal/remote"
 	"github.com/cwrau/gatekeeper-mcp/internal/scratch"
 )
 
@@ -46,9 +48,19 @@ func validRepoURL(u string) bool {
 	return len(u) <= maxRepoURLBytes && utf8.ValidString(u) && !strings.ContainsFunc(u, unicode.IsControl)
 }
 
-func repoURLParam(r *http.Request) (string, bool) {
+func repoURLProblem(u string) string {
+	if !validRepoURL(u) {
+		return "invalid repo_url"
+	}
+	if err := remote.CheckRepoURL(u); err != nil {
+		return err.Error()
+	}
+	return ""
+}
+
+func repoURLParam(r *http.Request) (string, string) {
 	u := r.URL.Query().Get("repo_url")
-	return u, validRepoURL(u)
+	return u, repoURLProblem(u)
 }
 
 func (s *Server) repoUnavailable(w http.ResponseWriter, host string, err error) {
@@ -84,9 +96,9 @@ func (s *Server) checkUploadMatch(host string, args hostproto.CommitArgs) (int, 
 
 func (s *Server) have(w http.ResponseWriter, r *http.Request, host string, _ []byte) {
 	repoID := r.PathValue("repo_id")
-	repoURL, ok := repoURLParam(r)
-	if !hostproto.ValidRepoID(repoID) || !ok {
-		writeError(w, http.StatusBadRequest, "invalid repository")
+	repoURL, problem := repoURLParam(r)
+	if !hostproto.ValidRepoID(repoID) || problem != "" {
+		writeError(w, http.StatusBadRequest, cmp.Or(problem, "invalid repository"))
 		return
 	}
 	repo, err := s.repoFor(host, repoID, repoURL)
@@ -107,9 +119,9 @@ func (s *Server) have(w http.ResponseWriter, r *http.Request, host string, _ []b
 
 func (s *Server) createUpload(w http.ResponseWriter, r *http.Request, host string, _ []byte) {
 	repoID := r.PathValue("repo_id")
-	repoURL, ok := repoURLParam(r)
-	if !hostproto.ValidRepoID(repoID) || !ok {
-		writeError(w, http.StatusBadRequest, "invalid repository")
+	repoURL, problem := repoURLParam(r)
+	if !hostproto.ValidRepoID(repoID) || problem != "" {
+		writeError(w, http.StatusBadRequest, cmp.Or(problem, "invalid repository"))
 		return
 	}
 	if _, err := s.repoFor(host, repoID, repoURL); err != nil {

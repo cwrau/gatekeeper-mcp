@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -57,6 +58,15 @@ type fakeHost struct {
 	deadlineSeconds    int
 	commitDelay        time.Duration
 	errorBody          string
+
+	upstreamInfos []hostproto.UpstreamInfo
+	upstreamTools map[string][]hostproto.ToolInfo
+	toolsGets     int
+	reqs          map[string]hostproto.CallRequest
+	callOrder     []hostproto.CallRequest
+	handle        func(hostproto.CallRequest) hostproto.CallStatus
+	rawTools      map[string]string
+	toolsDown     atomic.Bool
 }
 
 func newFakeHost(t *testing.T, pub ed25519.PublicKey) *fakeHost {
@@ -64,6 +74,7 @@ func newFakeHost(t *testing.T, pub ed25519.PublicKey) *fakeHost {
 	f := &fakeHost{
 		t: t, pub: pub, counts: map[string]int{}, uploads: map[string]*fakeUpload{},
 		committed: map[string]hostproto.UploadCommit{}, statusFor: map[string][]int{},
+		upstreamTools: map[string][]hostproto.ToolInfo{}, reqs: map[string]hostproto.CallRequest{}, rawTools: map[string]string{},
 	}
 	f.verifier = &hostauth.Verifier{Lookup: func(host string) (ed25519.PublicKey, bool, bool) {
 		return pub, true, host == testHost
@@ -119,6 +130,10 @@ func (f *fakeHost) serve(w http.ResponseWriter, r *http.Request) {
 		key = "chunk"
 	case r.Method == "POST" && strings.HasSuffix(path, "/commit"):
 		key = "upload-commit"
+	case r.Method == "GET" && strings.HasSuffix(path, "/tools") && strings.Contains(path, "/upstreams/"):
+		key = "upstream-tools"
+	case r.Method == "GET" && strings.HasSuffix(path, "/upstreams"):
+		key = "upstreams"
 	case r.Method == "POST" && path == hostproto.PathCalls:
 		key = "call"
 	case r.Method == "GET" && strings.HasPrefix(path, hostproto.PathCalls+"/"):
@@ -206,10 +221,42 @@ func (f *fakeHost) serve(w http.ResponseWriter, r *http.Request) {
 		f.committed[id] = uc
 		f.bundle = all
 		w.WriteHeader(http.StatusNoContent)
+	case "upstreams":
+		writeJSON(w, hostproto.UpstreamsResponse{Upstreams: f.upstreamInfos})
+	case "upstream-tools":
+		if f.toolsDown.Load() {
+			http.Error(w, "down", 530)
+			return
+		}
+		parts := strings.Split(path, "/")
+		name := parts[len(parts)-2]
+		f.mu.Lock()
+		f.toolsGets++
+		tools, ok := f.upstreamTools[name]
+		raw, rawOK := f.rawTools[name]
+		f.mu.Unlock()
+		switch {
+		case rawOK:
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(raw))
+		case ok:
+			writeJSON(w, hostproto.ToolsResponse{Tools: tools})
+		default:
+			http.NotFound(w, r)
+		}
 	case "call":
 		var cr hostproto.CallRequest
-		if json.Unmarshal(body, &cr) != nil || cr.Tool != "git_commit" {
+		if json.Unmarshal(body, &cr) != nil {
 			http.Error(w, "bad", 400)
+			return
+		}
+		if cr.Tool != "git_commit" {
+			f.mu.Lock()
+			id := "x-" + strconv.Itoa(len(f.callOrder)+1)
+			f.reqs[id] = cr
+			f.callOrder = append(f.callOrder, cr)
+			f.mu.Unlock()
+			writeJSON(w, hostproto.CallResponse{CallID: id, DeadlineSeconds: f.deadlineSeconds})
 			return
 		}
 		var args hostproto.CommitArgs
@@ -222,6 +269,19 @@ func (f *fakeHost) serve(w http.ResponseWriter, r *http.Request) {
 		f.mu.Unlock()
 		writeJSON(w, hostproto.CallResponse{CallID: "call-1", DeadlineSeconds: f.deadlineSeconds})
 	case "poll":
+		id := path[strings.LastIndex(path, "/")+1:]
+		f.mu.Lock()
+		cr, generic := f.reqs[id]
+		handle := f.handle
+		f.mu.Unlock()
+		if generic {
+			st := hostproto.CallStatus{State: hostproto.StateDone, Output: &hostproto.CallOutput{}}
+			if handle != nil {
+				st = handle(cr)
+			}
+			writeJSON(w, st)
+			return
+		}
 		f.mu.Lock()
 		f.polls++
 		running := f.polls <= f.runningN

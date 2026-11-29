@@ -29,6 +29,9 @@ type fakeMain struct {
 	deleted  []string
 	verifier *hostauth.Verifier
 	maxTTL   time.Duration
+
+	dropUpstreams bool
+	unknown       map[string]bool
 }
 
 func newFakeMain(t *testing.T) *fakeMain {
@@ -64,14 +67,24 @@ func newFakeMain(t *testing.T) *fakeMain {
 		}
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == hostproto.PathSessions:
+			var req hostproto.SessionRequest
+			_ = json.Unmarshal(body, &req)
+			for _, n := range req.Upstreams {
+				if f.unknown[n] {
+					w.WriteHeader(http.StatusUnprocessableEntity)
+					json.NewEncoder(w).Encode(map[string]string{"error": "unknown upstream " + n})
+					return
+				}
+			}
 			f.mu.Lock()
 			id := "rs-" + string(rune('a'+len(f.sessions)))
 			f.sessions[id] = string(body)
 			f.mu.Unlock()
 			resp := hostproto.SessionResponse{ID: id}
+			if !f.dropUpstreams {
+				resp.Upstreams = req.Upstreams
+			}
 			if f.maxTTL > 0 {
-				var req hostproto.SessionRequest
-				_ = json.Unmarshal(body, &req)
 				ttl := f.maxTTL
 				if d := time.Duration(req.ExpiresInSeconds) * time.Second; d > 0 && d < ttl {
 					ttl = d
@@ -333,5 +346,108 @@ func TestRemoteServeAllowFlag(t *testing.T) {
 	c := newRemoteCommitter(remoteproxy.Identity{Host: "example-host"}, remoteproxy.OpenStore(t.TempDir()), f)
 	if len(c.ConfigAllow) != 1 || c.ConfigAllow[0] != "pushrules.*" || c.Host != "example-host" {
 		t.Fatalf("%+v", c)
+	}
+}
+
+func registerArgs(e *remoteEnv, extra ...string) []string {
+	return append([]string{"remote", "session", "register", "-map", "/w=" + filepath.Join(e.home, "proj")}, extra...)
+}
+
+func TestRemoteRegisterWithUpstreams(t *testing.T) {
+	m := newFakeMain(t)
+	e := enrolled(t, m)
+	if code := e.run(registerArgs(e, "-upstream", "home-assistant", "-upstream", "mail_2")...); code != ExitOK {
+		t.Fatalf("register: %d %s", code, e.stderr.String())
+	}
+	var reg struct {
+		ID        string   `json:"id"`
+		Upstreams []string `json:"upstreams"`
+	}
+	e.json(&reg)
+	if len(reg.Upstreams) != 2 || reg.Upstreams[0] != "home-assistant" || reg.Upstreams[1] != "mail_2" {
+		t.Fatalf("register output: %+v", reg)
+	}
+	var sent hostproto.SessionRequest
+	for _, body := range m.sessions {
+		_ = json.Unmarshal([]byte(body), &sent)
+	}
+	if len(sent.Upstreams) != 2 || sent.Upstreams[0] != "home-assistant" {
+		t.Fatalf("sent = %+v", sent)
+	}
+	store := remoteproxy.OpenStore(e.state)
+	list, err := store.List()
+	if err != nil || len(list) != 1 || len(list[0].Upstreams) != 2 {
+		t.Fatalf("stored = %+v err=%v", list, err)
+	}
+	if code := e.run("remote", "session", "list"); code != ExitOK {
+		t.Fatalf("list: %d", code)
+	}
+	var listed []struct {
+		Upstreams []string `json:"upstreams"`
+	}
+	e.json(&listed)
+	if len(listed) != 1 || len(listed[0].Upstreams) != 2 {
+		t.Fatalf("list = %+v", listed)
+	}
+}
+
+func TestRemoteRegisterWithoutUpstreamsStoresNone(t *testing.T) {
+	m := newFakeMain(t)
+	e := enrolled(t, m)
+	if code := e.run(registerArgs(e)...); code != ExitOK {
+		t.Fatalf("register: %d %s", code, e.stderr.String())
+	}
+	if strings.Contains(e.stdout.String(), "upstreams") {
+		t.Fatalf("output = %s", e.stdout.String())
+	}
+}
+
+func TestRemoteRegisterRejectsBadUpstreamNames(t *testing.T) {
+	m := newFakeMain(t)
+	e := enrolled(t, m)
+	for _, bad := range []string{"", "Home", "-a", "_a", "a/b", "a b", "a.b", strings.Repeat("a", 65), "a\nb", "é"} {
+		if code := e.run(registerArgs(e, "-upstream", bad)...); code == ExitOK {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+	if code := e.run(registerArgs(e, "-upstream", "a", "-upstream", "a")...); code == ExitOK {
+		t.Error("duplicate accepted")
+	}
+	var many []string
+	for i := range 65 {
+		many = append(many, "-upstream", "u"+strings.Repeat("x", i%5)+string(rune('a'+i%26))+string(rune('a'+i/26)))
+	}
+	if code := e.run(registerArgs(e, many...)...); code == ExitOK {
+		t.Error("65 names accepted")
+	}
+	if len(m.sessions) != 0 {
+		t.Fatal("main gatekeeper contacted for a refused name")
+	}
+}
+
+func TestRemoteRegisterRefusesWhenMainDoesNotConfirmTheUpstreams(t *testing.T) {
+	m := newFakeMain(t)
+	m.dropUpstreams = true
+	e := enrolled(t, m)
+	if code := e.run(registerArgs(e, "-upstream", "alpha")...); code != ExitError {
+		t.Fatalf("code %d %s", code, e.stderr.String())
+	}
+	if len(m.deleted) != 1 {
+		t.Fatalf("remote session not cleaned up: %v", m.deleted)
+	}
+	if list, _ := remoteproxy.OpenStore(e.state).List(); len(list) != 0 {
+		t.Fatalf("session stored: %+v", list)
+	}
+}
+
+func TestRemoteRegisterSurfacesAnUnknownUpstream(t *testing.T) {
+	m := newFakeMain(t)
+	m.unknown = map[string]bool{"ghost": true}
+	e := enrolled(t, m)
+	if code := e.run(registerArgs(e, "-upstream", "ghost")...); code != ExitError || !strings.Contains(e.stderr.String(), "ghost") {
+		t.Fatalf("code %d %s", code, e.stderr.String())
+	}
+	if list, _ := remoteproxy.OpenStore(e.state).List(); len(list) != 0 {
+		t.Fatalf("session stored: %+v", list)
 	}
 }

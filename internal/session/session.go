@@ -33,6 +33,8 @@ type Session struct {
 	Profile   string     `json:"profile,omitempty"`
 	Host      string     `json:"host,omitempty"`
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+
+	UpstreamNames []string `json:"upstream_names,omitempty"`
 }
 
 // ErrNoSession is returned for an operation on a session id that is not stored.
@@ -185,8 +187,8 @@ func (s *Store) insert(sess Session, expires any) error {
 
 func (s *Store) insertTx(tx *sql.Tx, sess Session, expires any) error {
 	if _, err := tx.Exec(
-		`INSERT INTO sessions (id, label, token_hash, profile, host, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		sess.ID, sess.Label, sess.TokenHash, sess.Profile, sess.Host, expires, s.now().UnixNano(),
+		`INSERT INTO sessions (id, label, token_hash, profile, host, upstream_names, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		sess.ID, sess.Label, sess.TokenHash, sess.Profile, sess.Host, encodeNames(sess.UpstreamNames), expires, s.now().UnixNano(),
 	); err != nil {
 		return err
 	}
@@ -222,9 +224,10 @@ func (s *Store) warnLoad(err error) {
 func (s *Store) load(where string, arg any) (Session, bool) {
 	var sess Session
 	var expires sql.NullInt64
+	var names string
 	err := s.db.QueryRow(
-		`SELECT id, label, token_hash, profile, host, expires_at FROM sessions WHERE `+where+` = ?`, arg,
-	).Scan(&sess.ID, &sess.Label, &sess.TokenHash, &sess.Profile, &sess.Host, &expires)
+		`SELECT id, label, token_hash, profile, host, upstream_names, expires_at FROM sessions WHERE `+where+` = ?`, arg,
+	).Scan(&sess.ID, &sess.Label, &sess.TokenHash, &sess.Profile, &sess.Host, &names, &expires)
 	if err != nil {
 		if !errors.Is(err, sql.ErrNoRows) {
 			s.warnLoad(err)
@@ -234,6 +237,10 @@ func (s *Store) load(where string, arg any) (Session, bool) {
 	if expires.Valid {
 		t := time.Unix(0, expires.Int64)
 		sess.ExpiresAt = &t
+	}
+	if sess.UpstreamNames, err = decodeNames(names); err != nil {
+		s.warnLoad(err)
+		return Session{}, false
 	}
 	rows, err := s.db.Query(`SELECT container, host FROM session_paths WHERE session_id = ? ORDER BY ord`, sess.ID)
 	if err != nil {

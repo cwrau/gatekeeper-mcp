@@ -853,3 +853,19 @@ func TestAdminHookGuardFailsOnADispatchingCommand(t *testing.T) {
 		t.Fatalf("err = %v, want ErrHooks", err)
 	}
 }
+
+func TestSessionHostReportsAFailedLookup(t *testing.T) {
+	a, _, sess, _ := newTamperApp(t)
+	if host, ok := a.sessionHost(sess.ID); !ok || host != "" {
+		t.Fatalf("local session: host %q, ok %v", host, ok)
+	}
+	if _, ok := a.sessionHost("ffffffffffffffff"); ok {
+		t.Fatal("an unknown session must not resolve to a group")
+	}
+	if err := a.sessions.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := a.sessionHost(sess.ID); ok {
+		t.Fatal("a failed store lookup must not resolve to the local group")
+	}
+}

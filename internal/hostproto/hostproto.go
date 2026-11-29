@@ -67,14 +67,16 @@ type EnrollRequest struct {
 }
 
 type SessionRequest struct {
-	Label            string `json:"label"`
-	Profile          string `json:"profile"`
-	ExpiresInSeconds int64  `json:"expires_in_seconds,omitempty"`
+	Label            string   `json:"label"`
+	Profile          string   `json:"profile"`
+	ExpiresInSeconds int64    `json:"expires_in_seconds,omitempty"`
+	Upstreams        []string `json:"upstreams,omitempty"`
 }
 
 type SessionResponse struct {
 	ID        string     `json:"id"`
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	Upstreams []string   `json:"upstreams,omitempty"`
 }
 
 type CallRequest struct {
@@ -93,6 +95,8 @@ type CallOutput struct {
 	Stderr       string `json:"stderr,omitempty"`
 	CommitObject []byte `json:"commit_object,omitempty"`
 	CommitSHA    string `json:"commit_sha,omitempty"`
+
+	Result json.RawMessage `json:"result,omitempty"`
 }
 
 type CallStatus struct {
@@ -123,4 +127,74 @@ type CommitArgs struct {
 	Message  string            `json:"message"`
 	Branch   string            `json:"branch"`
 	Config   map[string]string `json:"config,omitempty"`
+}
+
+const (
+	PatternUpstreams     = Base + "/sessions/{id}/upstreams"
+	PatternUpstreamTools = Base + "/sessions/{id}/upstreams/{name}/tools"
+
+	ToolGitCommit = "git_commit"
+	ToolPRCreate  = "pr_create"
+	ToolPRComment = "pr_comment"
+	ToolPRMerge   = "pr_merge"
+	MCPToolPrefix = "mcp:"
+
+	UnknownUpstreamText = "unknown upstream"
+)
+
+func UpstreamsPath(sessionID string) string {
+	return SessionPath(sessionID) + "/upstreams"
+}
+
+func UpstreamToolsPath(sessionID, name string) string {
+	return UpstreamsPath(sessionID) + "/" + url.PathEscape(name) + "/tools"
+}
+
+type UpstreamInfo struct {
+	Name string `json:"name"`
+	Type string `json:"type"`
+}
+
+type UpstreamsResponse struct {
+	Upstreams []UpstreamInfo `json:"upstreams"`
+}
+
+type ToolInfo struct {
+	Name         string          `json:"name"`
+	Title        string          `json:"title,omitempty"`
+	Description  string          `json:"description,omitempty"`
+	InputSchema  json.RawMessage `json:"input_schema"`
+	OutputSchema json.RawMessage `json:"output_schema,omitempty"`
+	Annotations  json.RawMessage `json:"annotations,omitempty"`
+}
+
+type ToolsResponse struct {
+	Tools []ToolInfo `json:"tools"`
+}
+
+type PRCreateArgs struct {
+	RepoURL  string `json:"repo_url"`
+	RepoPath string `json:"repo_path,omitempty"`
+	Remote   string `json:"remote,omitempty"`
+	Title    string `json:"title"`
+	Body     string `json:"body"`
+	Base     string `json:"base"`
+	Head     string `json:"head"`
+	Draft    bool   `json:"draft,omitempty"`
+}
+
+type PRCommentArgs struct {
+	RepoURL  string `json:"repo_url"`
+	RepoPath string `json:"repo_path,omitempty"`
+	Remote   string `json:"remote,omitempty"`
+	Number   int    `json:"number"`
+	Body     string `json:"body"`
+}
+
+type PRMergeArgs struct {
+	RepoURL  string `json:"repo_url"`
+	RepoPath string `json:"repo_path,omitempty"`
+	Remote   string `json:"remote,omitempty"`
+	Number   int    `json:"number"`
+	Method   string `json:"method"`
 }

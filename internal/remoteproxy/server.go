@@ -2,6 +2,7 @@ package remoteproxy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -13,6 +14,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/cwrau/gatekeeper-mcp/internal/gate"
+	"github.com/cwrau/gatekeeper-mcp/internal/hostproto"
 )
 
 const (
@@ -26,11 +28,15 @@ type ctxKey struct{}
 type Server struct {
 	Sessions  *Store
 	Committer *Committer
+	Upstream  UpstreamLink
+	Now       func() time.Time
 	inflight  sync.Map
+	limiter   *callLimiter
+	cache     toolCache
 }
 
 func NewServer(sessions *Store, c *Committer) *Server {
-	return &Server{Sessions: sessions, Committer: c}
+	return &Server{Sessions: sessions, Committer: c, limiter: newCallLimiter(maxSessionCalls)}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -40,7 +46,33 @@ func (s *Server) Handler() http.Handler {
 		MaxRequestBodyBytes:          maxBodyBytes,
 		PropagateRequestCancellation: true,
 	})
-	return noOrigin(s.auth(postOnly(limitBody(sdk))))
+	return noOrigin(s.auth(postOnly(limitBody(s.route(sdk)))))
+}
+
+func prTool[In any](s *Server, srv *mcp.Server, sess Session, reqCtx context.Context, name, desc string, fn func(context.Context, Session, In) (string, error)) {
+	mcp.AddTool(srv, &mcp.Tool{Name: name, Description: desc},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in In) (res *mcp.CallToolResult, out gate.Output, err error) {
+			defer func() {
+				if p := recover(); p != nil {
+					slog.Error("tool handler panicked", "tool", name, "panic_type", fmt.Sprintf("%T", p))
+					res = &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: "internal error"}}}
+					out, err = gate.Output{}, nil
+				}
+			}()
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			defer context.AfterFunc(reqCtx, cancel)()
+			release, ok := s.limiter.acquire(sess.ID)
+			if !ok {
+				return nil, gate.Output{}, errors.New(errBusyText)
+			}
+			defer release()
+			text, err := fn(ctx, sess, in)
+			if err != nil {
+				return nil, gate.Output{}, err
+			}
+			return nil, gate.Output{Stdout: text}, nil
+		})
 }
 
 func (s *Server) serverFor(r *http.Request) *mcp.Server {
@@ -48,9 +80,18 @@ func (s *Server) serverFor(r *http.Request) *mcp.Server {
 	if !ok {
 		return nil
 	}
+	if name, ok := r.Context().Value(upstreamKey{}).(string); ok {
+		return s.upstreamServer(sess, name, r.Context())
+	}
 	srv := mcp.NewServer(&mcp.Implementation{Name: "gatekeeper-mcp", Version: Version}, nil)
 	desc := "Commit the already-staged changes of a repository; the commit is signed on the host." + policyNote
 	reqCtx := r.Context()
+	prTool(s, srv, sess, reqCtx, hostproto.ToolPRCreate,
+		"Open a GitHub pull request or GitLab merge request against a configured remote's repository."+policyNote, s.Committer.PRCreate)
+	prTool(s, srv, sess, reqCtx, hostproto.ToolPRComment,
+		"Comment on a pull request or merge request."+policyNote, s.Committer.PRComment)
+	prTool(s, srv, sess, reqCtx, hostproto.ToolPRMerge,
+		"Merge a pull request or merge request. Requires an approving review from someone other than the author and the host user on the current head commit."+policyNote, s.Committer.PRMerge)
 	mcp.AddTool(srv, &mcp.Tool{Name: ToolCommit, Description: desc},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in CommitInput) (res *mcp.CallToolResult, out gate.Output, err error) {
 			defer func() {

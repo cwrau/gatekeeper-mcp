@@ -107,6 +107,7 @@ type proxyEnv struct {
 	cfg      *policy.Config
 	srvUp    *mcp.Server
 	failDial *atomic.Bool // makes the fake upstream refuse connections
+	dials    *atomic.Int32
 }
 
 // setupProxy starts a gatekeeper handler with a pool whose "fake" upstream is
@@ -125,10 +126,12 @@ func setupProxy(t *testing.T, mcpYAML string, tweak ...func(*gate.Gate)) *proxyE
 	log := &callLog{}
 	srv := fakeUpstreamServer(log)
 	var failDial atomic.Bool
+	var dials atomic.Int32
 	pool := upstream.NewPool(upstream.Options{
 		StateDir:     t.TempDir(),
 		MaxProcesses: 4,
 		Dial: func(d upstream.Def, env []string, dir string) (mcp.Transport, *exec.Cmd, error) {
+			dials.Add(1)
 			if failDial.Load() {
 				return nil, nil, os.ErrNotExist
 			}
@@ -155,7 +158,7 @@ func setupProxy(t *testing.T, mcpYAML string, tweak ...func(*gate.Gate)) *proxyE
 	}
 	ts := httptest.NewServer(Handler(&deps, e.store, WithUpstreams(pool)))
 	t.Cleanup(ts.Close)
-	return &proxyEnv{env: e, pool: pool, srv: ts, log: log, cfg: cfg, failDial: &failDial, srvUp: srv}
+	return &proxyEnv{env: e, pool: pool, srv: ts, log: log, cfg: cfg, failDial: &failDial, dials: &dials, srvUp: srv}
 }
 
 func (p *proxyEnv) connectPath(t *testing.T, path, token string) *mcp.ClientSession {

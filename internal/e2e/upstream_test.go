@@ -68,6 +68,9 @@ func echoServer() *mcp.Server {
 // grandchild (carrying the same arguments, so the same marker) and ignores
 // stdin EOF afterwards: only killing the whole process group stops either.
 func runStdioHelper() {
+	if os.Getenv("E2E_UPSTREAM_STUB") == "1" {
+		runStubHelper()
+	}
 	if os.Getenv("E2E_UPSTREAM_GRANDCHILD") == "1" {
 		gc := exec.Command(os.Args[0], os.Args[1:]...)
 		gc.Env = append(os.Environ(), "E2E_UPSTREAM_SLEEP=1")

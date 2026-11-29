@@ -45,6 +45,20 @@ func scratchConfig(cfg *policy.Config, host string) scratch.Config {
 	return c
 }
 
+func hostProcessLimit(cfg *policy.Config, host string) int {
+	if cfg != nil {
+		if n := int(cfg.RemoteHosts[host].MaxProcesses); n > 0 {
+			return n
+		}
+	}
+	return policy.DefaultMaxHostProcesses
+}
+
+func (a *app) sessionHost(id string) (string, bool) {
+	s, ok := a.sessions.Get(id)
+	return s.Host, ok
+}
+
 func scratchDirs(cfg *policy.Config) []string {
 	dirs := []string{filepath.Join(stateDir(cfg), "scratch")}
 	for _, h := range cfg.RemoteHosts {
@@ -97,7 +111,8 @@ func (a *app) startHostLink(cfg *policy.Config, deps *tools.Deps, addr string, b
 	deps.Scratch = mgr
 	deps.DiffDir = diffDir(cfg)
 	srv, err := hostlink.New(hostlink.Options{
-		Store: a.sessions, Committer: deps, Scratch: mgr, UploadDir: filepath.Join(hostlinkDir(cfg), "uploads"),
+		Store: a.sessions, Committer: deps, PRs: deps, Upstreams: mcpserver.NewUpstreams(deps, a.sessions, a.pool),
+		OnRevoke: a.onHostSessionRevoked, Scratch: mgr, UploadDir: filepath.Join(hostlinkDir(cfg), "uploads"),
 		ClientIPHeader: cfg.Approval.ClientIPHeader,
 		Limits: func(host string) hostlink.HostLimits {
 			h := a.policy().RemoteHosts[host]

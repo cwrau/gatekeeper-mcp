@@ -128,3 +128,12 @@ func TestRemoteHostGitHooks(t *testing.T) {
 		t.Fatalf("%+v", c.RemoteHosts)
 	}
 }
+
+func TestRemoteHostMaxProcesses(t *testing.T) {
+	c := load(t, hostsBase+"remote_hosts:\n  h:\n    max_processes: 3\n  g: {}\n")
+	if c.RemoteHosts["h"].MaxProcesses != 3 || c.RemoteHosts["g"].MaxProcesses != DefaultMaxHostProcesses || DefaultMaxHostProcesses != 8 {
+		t.Fatalf("%+v", c.RemoteHosts)
+	}
+	loadErr(t, hostsBase+"remote_hosts:\n  h:\n    max_processes: -1\n", "max_processes")
+	loadErr(t, hostsBase+"remote_hosts:\n  h:\n    max_processes: 257\n", "max_processes")
+}

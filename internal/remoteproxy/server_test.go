@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -25,9 +26,10 @@ func (b bearer) RoundTrip(r *http.Request) (*http.Response, error) {
 
 type serverRig struct {
 	*rig
-	srv   *httptest.Server
-	store *Store
-	token string
+	srv    *httptest.Server
+	server *Server
+	store  *Store
+	token  string
 }
 
 func newServerRig(t *testing.T) *serverRig {
@@ -37,13 +39,15 @@ func newServerRig(t *testing.T) *serverRig {
 	tok, _ := NewToken()
 	r.sess.ID = "local-1"
 	r.sess.TokenHash = HashToken(tok)
+	r.sess.Upstreams = []string{"alpha", "beta"}
 	if err := store.Add(r.sess); err != nil {
 		t.Fatal(err)
 	}
 	r.c.Roots = store.Roots
-	srv := httptest.NewServer(NewServer(store, r.c).Handler())
+	server := NewServer(store, r.c)
+	srv := httptest.NewServer(server.Handler())
 	t.Cleanup(srv.Close)
-	return &serverRig{rig: r, srv: srv, token: tok, store: store}
+	return &serverRig{rig: r, srv: srv, token: tok, store: store, server: server}
 }
 
 func (s *serverRig) connect(t *testing.T) *mcp.ClientSession {
@@ -67,26 +71,33 @@ func textOf(res *mcp.CallToolResult) string {
 	return b.String()
 }
 
-func TestServerListsOnlyGitCommit(t *testing.T) {
+func TestServerListsTheCommitAndPRTools(t *testing.T) {
 	s := newServerRig(t)
 	cs := s.connect(t)
 	res, err := cs.ListTools(context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Tools) != 1 || res.Tools[0].Name != "git_commit" {
-		t.Fatalf("tools = %+v", res.Tools)
+	var names []string
+	for _, tool := range res.Tools {
+		names = append(names, tool.Name)
 	}
-	schema, _ := res.Tools[0].InputSchema.(map[string]any)
-	props, _ := schema["properties"].(map[string]any)
-	if _, ok := props["repo_path"]; !ok {
-		t.Fatalf("schema = %v", schema)
+	slices.Sort(names)
+	if !slices.Equal(names, []string{"git_commit", "pr_comment", "pr_create", "pr_merge"}) {
+		t.Fatalf("tools = %v", names)
 	}
-	if _, ok := props["message"]; !ok {
-		t.Fatalf("schema = %v", schema)
-	}
-	if len(props) != 2 {
-		t.Fatalf("schema = %v", schema)
+	for _, tool := range res.Tools {
+		if tool.Name != "git_commit" {
+			continue
+		}
+		schema, _ := tool.InputSchema.(map[string]any)
+		props, _ := schema["properties"].(map[string]any)
+		if _, ok := props["repo_path"]; !ok || len(props) != 2 {
+			t.Fatalf("schema = %v", schema)
+		}
+		if _, ok := props["message"]; !ok {
+			t.Fatalf("schema = %v", schema)
+		}
 	}
 }
 

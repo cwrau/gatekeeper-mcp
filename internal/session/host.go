@@ -63,6 +63,11 @@ func migrate(db *sql.DB) error {
 		if err := migrateV3(tx); err != nil {
 			return err
 		}
+		fallthrough
+	case "3":
+		if err := migrateV4(tx); err != nil {
+			return err
+		}
 	default:
 		return nil
 	}
@@ -259,6 +264,9 @@ func (s *Store) DisableHost(name string) ([]string, error) {
 	if _, err := tx.Exec(`DELETE FROM sessions WHERE host = ?`, name); err != nil {
 		return nil, err
 	}
+	if _, err := tx.Exec(`DELETE FROM host_upstreams WHERE host = ?`, name); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
@@ -266,41 +274,8 @@ func (s *Store) DisableHost(name string) ([]string, error) {
 }
 
 func (s *Store) RegisterForHost(host, label, profile string, expiresIn time.Duration) (Session, string, error) {
-	if label == "" {
-		return Session{}, "", errors.New("label is required")
-	}
-	if expiresIn < 0 {
-		return Session{}, "", errors.New("expiresIn must not be negative")
-	}
-	sess := Session{ID: randHex(8), Label: label, TokenHash: HashToken(randHex(32)), Profile: profile, Host: host}
-	var expires any
-	if expiresIn > 0 {
-		t := s.now().Add(expiresIn)
-		sess.ExpiresAt = &t
-		expires = t.UnixNano()
-	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return Session{}, "", err
-	}
-	defer func() { _ = tx.Rollback() }()
-	var enabled bool
-	if err := tx.QueryRow(`SELECT enabled FROM hosts WHERE name = ?`, host).Scan(&enabled); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return Session{}, "", fmt.Errorf("%w: %s", ErrNoHost, host)
-		}
-		return Session{}, "", err
-	}
-	if !enabled {
-		return Session{}, "", fmt.Errorf("%w: %s", ErrHostDisabled, host)
-	}
-	if err := s.insertTx(tx, sess, expires); err != nil {
-		return Session{}, "", err
-	}
-	if err := tx.Commit(); err != nil {
-		return Session{}, "", err
-	}
-	return sess, "", nil
+	sess, err := s.RegisterForHostWithUpstreams(host, label, profile, expiresIn, nil)
+	return sess, "", err
 }
 
 func ValidHostName(name string) bool { return hostNameRE.MatchString(name) }

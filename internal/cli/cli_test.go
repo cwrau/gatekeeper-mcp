@@ -76,6 +76,17 @@ func (f *fakeClient) RevokeHost(name string) error {
 	return f.err
 }
 
+func (f *fakeClient) SetHostUpstreams(name string, defs map[string]json.RawMessage) ([]admin.UpstreamView, error) {
+	f.calls = append(f.calls, "set-host-upstreams "+name)
+	f.upstreamID, f.upstreamDefs = name, defs
+	return []admin.UpstreamView{{Name: "ha", Type: "stdio", Hash: "abcdef012345"}}, f.err
+}
+
+func (f *fakeClient) HostUpstreams(name string) ([]admin.UpstreamView, error) {
+	f.calls = append(f.calls, "host-upstreams "+name)
+	return []admin.UpstreamView{{Name: "ha", Type: "stdio", Hash: "abcdef012345"}}, f.err
+}
+
 func (f *fakeClient) Pending() ([]admin.PendingView, error) {
 	f.calls = append(f.calls, "pending")
 	return f.pending, f.err
@@ -713,5 +724,122 @@ func TestHostRevokePromptFlow(t *testing.T) {
 		} else if h.stdout.Len() != 0 {
 			t.Fatalf("%s: stdout %q on failure", tc.name, h.stdout.String())
 		}
+	}
+}
+
+func TestHostUpstreamsSetReadsStdinAndAcceptsTheMcpServersWrapper(t *testing.T) {
+	h := newHarness()
+	h.stdin = `{"mcpServers":{"ha":{"command":"npx","env":{"TOKEN":"` + cliSecret + `"}}}}`
+	if got := h.run("host", "upstreams", "set", "example-host"); got != ExitOK {
+		t.Fatalf("exit %d, stderr %q", got, h.stderr.String())
+	}
+	if h.client.upstreamID != "example-host" || len(h.client.upstreamDefs) != 1 || h.client.calls[0] != "set-host-upstreams example-host" {
+		t.Fatalf("client got %q %v %v", h.client.upstreamID, h.client.upstreamDefs, h.client.calls)
+	}
+	if def := h.client.upstreamDefs["ha"]; !strings.Contains(string(def), `"command":"npx"`) {
+		t.Fatalf("definition = %s", def)
+	}
+	var views []admin.UpstreamView
+	decodeStdout(t, h, &views)
+	if len(views) != 1 || views[0].Name != "ha" {
+		t.Fatalf("views = %+v", views)
+	}
+	if out := h.stdout.String() + h.stderr.String(); strings.Contains(out, cliSecret) {
+		t.Fatalf("a secret reached the CLI output: %q", out)
+	}
+}
+
+func TestHostUpstreamsSetFromFileAndEmptyClears(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "defs.json")
+	if err := os.WriteFile(path, []byte(`{"a":{"command":"c"},"b":{"type":"http","url":"https://x.example/mcp"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := newHarness()
+	if got := h.run("host", "upstreams", "set", "-f", path, "example-host"); got != ExitOK {
+		t.Fatalf("exit %d, stderr %q", got, h.stderr.String())
+	}
+	if len(h.client.upstreamDefs) != 2 {
+		t.Fatalf("defs = %v", h.client.upstreamDefs)
+	}
+	clear := newHarness()
+	clear.stdin = `{}`
+	if got := clear.run("host", "upstreams", "set", "example-host"); got != ExitOK || clear.client.upstreamDefs == nil || len(clear.client.upstreamDefs) != 0 {
+		t.Fatalf("exit %d defs %#v", got, clear.client.upstreamDefs)
+	}
+}
+
+func TestHostUpstreamsSetRejectsBadInputWithoutCallingTheClient(t *testing.T) {
+	over := objectOfSize(t, maxUpstreamInput+1)
+	for name, in := range map[string]string{
+		"array":         `[1]`,
+		"string":        `"x"`,
+		"broken":        `{not ` + cliSecret,
+		"null":          `null`,
+		"wrapper null":  `{"mcpServers":null}`,
+		"wrapper array": `{"mcpServers":[1]}`,
+		"empty":         ``,
+		"over the cap":  over,
+	} {
+		h := newHarness()
+		h.stdin = in
+		if got := h.run("host", "upstreams", "set", "example-host"); got != ExitUsage {
+			t.Errorf("%s: exit %d, want %d", name, got, ExitUsage)
+		}
+		if len(h.client.calls) != 0 {
+			t.Errorf("%s: the client was called: %v", name, h.client.calls)
+		}
+		if strings.Contains(h.stdout.String()+h.stderr.String(), cliSecret) {
+			t.Errorf("%s: input echoed", name)
+		}
+	}
+}
+
+func TestHostUpstreamsUsageErrors(t *testing.T) {
+	for _, args := range [][]string{
+		{"host", "upstreams"},
+		{"host", "upstreams", "bogus"},
+		{"host", "upstreams", "set"},
+		{"host", "upstreams", "set", "Bad_Name"},
+		{"host", "upstreams", "set", "a", "b"},
+		{"host", "upstreams", "list"},
+		{"host", "upstreams", "list", "../x"},
+		{"host", "upstreams", "list", "a", "b"},
+	} {
+		h := newHarness()
+		h.stdin = `{}`
+		if got := h.run(args...); got != ExitUsage {
+			t.Errorf("%v: exit %d, want %d", args, got, ExitUsage)
+		}
+		if len(h.client.calls) != 0 {
+			t.Errorf("%v: the client was called", args)
+		}
+	}
+}
+
+func TestHostUpstreamsListAndSocket(t *testing.T) {
+	h := newHarness()
+	if got := h.run("host", "upstreams", "list", "-socket", "/tmp/s.sock", "example-host"); got != ExitOK || h.client.socket != "/tmp/s.sock" {
+		t.Fatalf("exit %d, dialed %q, stderr %q", got, h.client.socket, h.stderr.String())
+	}
+	var views []admin.UpstreamView
+	decodeStdout(t, h, &views)
+	if len(views) != 1 || len(h.client.calls) != 1 || h.client.calls[0] != "host-upstreams example-host" {
+		t.Fatalf("views %+v calls %v", views, h.client.calls)
+	}
+	h.stdin = `{}`
+	if got := h.run("host", "upstreams", "set", "-socket", "/tmp/s2.sock", "example-host"); got != ExitOK || h.client.socket != "/tmp/s2.sock" {
+		t.Fatalf("set: exit %d, dialed %q", got, h.client.socket)
+	}
+}
+
+func TestHostUpstreamsClientErrorIsExitError(t *testing.T) {
+	h := newHarness()
+	h.client.err = errors.New("boom")
+	h.stdin = `{}`
+	if got := h.run("host", "upstreams", "set", "example-host"); got != ExitError {
+		t.Fatalf("set: exit %d", got)
+	}
+	if got := h.run("host", "upstreams", "list", "example-host"); got != ExitError {
+		t.Fatalf("list: exit %d", got)
 	}
 }

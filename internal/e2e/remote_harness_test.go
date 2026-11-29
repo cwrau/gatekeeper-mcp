@@ -207,6 +207,18 @@ type recLink struct {
 	uploadIDs []string
 	callIDs   []string
 	calls     []hostproto.CommitArgs
+	tools     []string
+	rawArgs   [][]byte
+}
+
+func (l *recLink) UpstreamTools(ctx context.Context, sessionID, name string) ([]hostproto.ToolInfo, error) {
+	return l.inner.(remoteproxy.UpstreamLink).UpstreamTools(ctx, sessionID, name)
+}
+
+func (l *recLink) toolCalls() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.tools...)
 }
 
 func (l *recLink) Have(ctx context.Context, repoID, repoURL string) ([]string, error) {
@@ -234,6 +246,10 @@ func (l *recLink) Call(ctx context.Context, sess, tool string, args any) (string
 	id, dl, err := l.inner.Call(ctx, sess, tool, args)
 	l.mu.Lock()
 	l.callIDs = append(l.callIDs, id)
+	l.tools = append(l.tools, tool)
+	if raw, merr := json.Marshal(args); merr == nil {
+		l.rawArgs = append(l.rawArgs, raw)
+	}
 	if ca, ok := args.(hostproto.CommitArgs); ok {
 		l.calls = append(l.calls, ca)
 	}

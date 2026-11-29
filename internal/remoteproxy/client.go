@@ -32,10 +32,15 @@ type StatusError struct {
 	Message string
 }
 
-func (e *StatusError) Error() string { return fmt.Sprintf("main gatekeeper answered HTTP %d", e.Code) }
+func (e *StatusError) Error() string {
+	if e.Message == "" {
+		return fmt.Sprintf("main gatekeeper answered HTTP %d", e.Code)
+	}
+	return fmt.Sprintf("main gatekeeper answered HTTP %d: %s", e.Code, e.Message)
+}
 
 const (
-	maxResponseBytes    = 4 << 20
+	maxResponseBytes    = 4<<20 + 64<<10
 	requestTimeout      = 30 * time.Second
 	commitTimeout       = 110 * time.Second
 	chunkTimeout        = 10 * time.Minute
@@ -198,12 +203,22 @@ func (c *Client) getRetry(ctx context.Context, path string, tries int) ([]byte, 
 	return nil, lastErr
 }
 
+func marshalPlain(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
 func (c *Client) postJSON(ctx context.Context, path string, in any) ([]byte, error) {
 	return c.postJSONTimeout(ctx, path, in, orDur(c.RequestTimeout, requestTimeout))
 }
 
 func (c *Client) postJSONTimeout(ctx context.Context, path string, in any, timeout time.Duration) ([]byte, error) {
-	body, err := json.Marshal(in)
+	body, err := marshalPlain(in)
 	if err != nil {
 		return nil, err
 	}
@@ -217,8 +232,32 @@ func decode(data []byte, out any) error {
 	return nil
 }
 
-func (c *Client) CreateSession(ctx context.Context, label, profile string, expiresIn time.Duration) (hostproto.SessionResponse, error) {
-	req := hostproto.SessionRequest{Label: label, Profile: profile}
+func (c *Client) Upstreams(ctx context.Context, sessionID string) ([]hostproto.UpstreamInfo, error) {
+	data, err := c.getRetry(ctx, hostproto.UpstreamsPath(sessionID), orInt(c.GetRetries, 3))
+	if err != nil {
+		return nil, err
+	}
+	var out hostproto.UpstreamsResponse
+	if err := decode(data, &out); err != nil {
+		return nil, err
+	}
+	return out.Upstreams, nil
+}
+
+func (c *Client) UpstreamTools(ctx context.Context, sessionID, name string) ([]hostproto.ToolInfo, error) {
+	data, err := c.getRetry(ctx, hostproto.UpstreamToolsPath(sessionID, name), orInt(c.GetRetries, 2))
+	if err != nil {
+		return nil, err
+	}
+	var out hostproto.ToolsResponse
+	if err := decode(data, &out); err != nil {
+		return nil, err
+	}
+	return out.Tools, nil
+}
+
+func (c *Client) CreateSession(ctx context.Context, label, profile string, expiresIn time.Duration, upstreams ...string) (hostproto.SessionResponse, error) {
+	req := hostproto.SessionRequest{Label: label, Profile: profile, Upstreams: upstreams}
 	if expiresIn > 0 {
 		req.ExpiresInSeconds = max(int64(expiresIn/time.Second), 1)
 	}
@@ -331,7 +370,7 @@ func (c *Client) putChunk(ctx context.Context, uploadID string, n int, body []by
 }
 
 func (c *Client) Call(ctx context.Context, session, tool string, args any) (string, time.Duration, error) {
-	raw, err := json.Marshal(args)
+	raw, err := marshalPlain(args)
 	if err != nil {
 		return "", 0, err
 	}

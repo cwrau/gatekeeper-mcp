@@ -1,30 +1,39 @@
 package hostlink
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/cwrau/gatekeeper-mcp/internal/hostproto"
+	"github.com/cwrau/gatekeeper-mcp/internal/session"
 )
 
-var errBusy = errors.New("too many calls")
+var (
+	errBusy        = errors.New("too many calls")
+	errSessionBusy = errors.New("too many calls in this session")
+)
 
 type callEntry struct {
 	id, host, session string
 	cancel            context.CancelFunc
 	done              chan struct{}
 	revoked           atomic.Bool
+	limited           bool
 
 	mu         sync.Mutex
 	status     hostproto.CallStatus
 	finishedAt time.Time
+	seq        uint64
 }
 
 func (e *callEntry) snapshot() hostproto.CallStatus {
@@ -45,7 +54,7 @@ func (s *Server) sweepCallsLocked() {
 	}
 }
 
-func (s *Server) newCall(host, sessionID string, run func(ctx context.Context) (*hostproto.CallOutput, error)) (string, error) {
+func (s *Server) newCall(host, sessionID string, limited bool, run func(ctx context.Context) (*hostproto.CallOutput, error)) (string, error) {
 	s.cmu.Lock()
 	s.sweepCallsLocked()
 	stored := 0
@@ -58,11 +67,18 @@ func (s *Server) newCall(host, sessionID string, run func(ctx context.Context) (
 		s.cmu.Unlock()
 		return "", errBusy
 	}
+	if limited && s.sessRunning[sessionID] >= s.o.MaxCallsPerSession {
+		s.cmu.Unlock()
+		return "", errSessionBusy
+	}
 	ctx, cancel := context.WithCancel(s.ctx)
-	e := &callEntry{id: randomID(), host: host, session: sessionID, cancel: cancel, done: make(chan struct{}),
+	e := &callEntry{id: randomID(), host: host, session: sessionID, cancel: cancel, done: make(chan struct{}), limited: limited,
 		status: hostproto.CallStatus{State: hostproto.StateRunning}}
 	s.calls[e.id] = e
 	s.running[host]++
+	if limited {
+		s.sessRunning[sessionID]++
+	}
 	s.wg.Add(1)
 	s.cmu.Unlock()
 
@@ -111,7 +127,15 @@ func (s *Server) finish(e *callEntry, out *hostproto.CallOutput, err error, canc
 	close(e.done)
 	e.cancel()
 	s.cmu.Lock()
+	s.finishSeq++
+	e.seq = s.finishSeq
+	s.enforceResultBudgetLocked(e.host)
 	s.running[e.host]--
+	if e.limited {
+		if s.sessRunning[e.session]--; s.sessRunning[e.session] <= 0 {
+			delete(s.sessRunning, e.session)
+		}
+	}
 	s.cmu.Unlock()
 }
 
@@ -147,32 +171,41 @@ func (s *Server) createCall(w http.ResponseWriter, _ *http.Request, host string,
 		writeError(w, http.StatusBadRequest, "invalid call request")
 		return
 	}
-	sess, ok := s.ownSession(host, req.Session)
-	if !ok || !s.o.Store.Active(sess.ID) {
+	sess, ok := s.activeSession(host, req.Session)
+	if !ok {
 		writeError(w, http.StatusNotFound, "unknown session")
 		return
 	}
-	if req.Tool != "git_commit" {
-		id, err := s.newCall(host, sess.ID, func(context.Context) (*hostproto.CallOutput, error) {
+	switch {
+	case req.Tool == hostproto.ToolGitCommit:
+		s.callCommit(w, host, sess, req)
+	case isPRTool(req.Tool) && s.o.PRs != nil:
+		s.callPR(w, host, sess, req)
+	case strings.HasPrefix(req.Tool, hostproto.MCPToolPrefix) && s.o.Upstreams != nil:
+		s.callMCP(w, host, sess, req)
+	default:
+		id, err := s.newCall(host, sess.ID, false, func(context.Context) (*hostproto.CallOutput, error) {
 			return nil, errors.New(unsupportedMsg)
 		})
 		s.respondCall(w, id, err)
-		return
 	}
+}
+
+func (s *Server) callCommit(w http.ResponseWriter, host string, sess session.Session, req hostproto.CallRequest) {
 	var args hostproto.CommitArgs
 	if err := decodeJSON(req.Args, &args); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid call arguments")
 		return
 	}
-	if !validRepoURL(args.RepoURL) {
-		writeError(w, http.StatusBadRequest, "invalid repo_url")
+	if problem := repoURLProblem(args.RepoURL); problem != "" {
+		writeError(w, http.StatusBadRequest, problem)
 		return
 	}
 	if status, msg := s.checkUploadMatch(host, args); status != 0 {
 		writeError(w, status, msg)
 		return
 	}
-	id, err := s.newCall(host, sess.ID, func(ctx context.Context) (*hostproto.CallOutput, error) {
+	id, err := s.newCall(host, sess.ID, false, func(ctx context.Context) (*hostproto.CallOutput, error) {
 		res, err := s.o.Committer.RemoteCommit(ctx, sess, args)
 		if err != nil {
 			return nil, err
@@ -183,6 +216,10 @@ func (s *Server) createCall(w http.ResponseWriter, _ *http.Request, host string,
 }
 
 func (s *Server) respondCall(w http.ResponseWriter, id string, err error) {
+	if errors.Is(err, errSessionBusy) {
+		writeError(w, http.StatusTooManyRequests, "too many calls in flight for this session")
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusTooManyRequests, "too many calls in flight")
 		return
@@ -257,4 +294,40 @@ func (s *Server) getCall(w http.ResponseWriter, r *http.Request, host string, _ 
 		}
 	}
 	writeJSON(w, http.StatusOK, e.snapshot())
+}
+
+func outputBytes(st hostproto.CallStatus) int64 {
+	if st.Output == nil {
+		return 0
+	}
+	o := st.Output
+	return int64(len(o.Stdout) + len(o.Stderr) + len(o.CommitObject) + len(o.Result))
+}
+
+func (s *Server) enforceResultBudgetLocked(host string) {
+	type held struct {
+		e    *callEntry
+		size int64
+	}
+	var finished []held
+	var total int64
+	for _, e := range s.calls {
+		if e.host != host || e.seq == 0 {
+			continue
+		}
+		size := outputBytes(e.snapshot())
+		finished = append(finished, held{e, size})
+		total += size
+	}
+	if total <= s.o.MaxStoredResultBytes {
+		return
+	}
+	slices.SortFunc(finished, func(a, b held) int { return cmp.Compare(a.e.seq, b.e.seq) })
+	for _, h := range finished {
+		if total <= s.o.MaxStoredResultBytes {
+			return
+		}
+		delete(s.calls, h.e.id)
+		total -= h.size
+	}
 }

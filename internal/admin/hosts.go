@@ -101,6 +101,47 @@ func (a *API) revokeHost(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (a *API) setHostUpstreams(w http.ResponseWriter, r *http.Request) {
+	defs, ok := decodeUpstreamDefs(w, r)
+	if !ok {
+		return
+	}
+	name := r.PathValue("name")
+	affected, err := a.Sessions.SetHostUpstreams(name, defs)
+	switch {
+	case errors.Is(err, session.ErrNoHost):
+		fail(w, http.StatusNotFound, "no such host")
+	case errors.Is(err, session.ErrHostDisabled):
+		fail(w, http.StatusConflict, "host is revoked")
+	case err != nil:
+		fail(w, http.StatusInternalServerError, "internal error")
+	default:
+		defer func() {
+			for id, kept := range affected {
+				a.notifyUpstreamsSet(id, kept)
+			}
+		}()
+		list, lerr := a.Sessions.HostUpstreams(name)
+		if lerr != nil {
+			fail(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		writeJSON(w, http.StatusOK, upstreamViews(list))
+	}
+}
+
+func (a *API) listHostUpstreams(w http.ResponseWriter, r *http.Request) {
+	list, err := a.Sessions.HostUpstreams(r.PathValue("name"))
+	switch {
+	case errors.Is(err, session.ErrNoHost):
+		fail(w, http.StatusNotFound, "no such host")
+	case err != nil:
+		fail(w, http.StatusInternalServerError, "internal error")
+	default:
+		writeJSON(w, http.StatusOK, upstreamViews(list))
+	}
+}
+
 func (c *Client) AddHost(name string) (HostAddResponse, error) {
 	var out HostAddResponse
 	err := c.do("POST", "/hosts", HostAddRequest{Name: name}, &out)
@@ -118,4 +159,26 @@ func (c *Client) RevokeHost(name string) error {
 		return errors.New("a valid host name is required")
 	}
 	return c.do("DELETE", "/hosts/"+url.PathEscape(name), nil, nil)
+}
+
+func validHostPathName(name string) bool {
+	return name != "" && name != "." && name != ".."
+}
+
+func (c *Client) SetHostUpstreams(name string, defs map[string]json.RawMessage) ([]UpstreamView, error) {
+	if !validHostPathName(name) {
+		return nil, errors.New("a valid host name is required")
+	}
+	var out []UpstreamView
+	err := c.do("PUT", "/hosts/"+url.PathEscape(name)+"/upstreams", defs, &out)
+	return out, err
+}
+
+func (c *Client) HostUpstreams(name string) ([]UpstreamView, error) {
+	if !validHostPathName(name) {
+		return nil, errors.New("a valid host name is required")
+	}
+	var out []UpstreamView
+	err := c.do("GET", "/hosts/"+url.PathEscape(name)+"/upstreams", nil, &out)
+	return out, err
 }

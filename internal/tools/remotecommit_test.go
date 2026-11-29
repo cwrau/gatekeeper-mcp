@@ -579,3 +579,46 @@ func TestRemoteCommitConfigCaps(t *testing.T) {
 		t.Fatalf("64 keys at the caps refused: %v", err)
 	}
 }
+
+func TestRemoteCommitRefusesCredentialsAndNeverAuditsThem(t *testing.T) {
+	rf := newRemoteFixture(t, 0)
+	_, t1 := rf.commitSource(t, map[string]string{"a.txt": "one\n"})
+	for _, u := range []string{"https://user:s3cret@example.test/me/proj.git", "ssh://git:s3cret@example.test/me/proj.git"} {
+		a := rf.args("", t1)
+		a.RepoURL = u
+		if _, err := rf.deps.RemoteCommit(bg(), rf.rsess, a); err == nil || !strings.Contains(err.Error(), "credentials") {
+			t.Fatalf("%q: err = %v", u, err)
+		}
+	}
+	if text := recordsText(t, rf.fixture); strings.Contains(text, "s3cret") {
+		t.Fatalf("a secret reached the audit log: %s", text)
+	}
+}
+
+func TestRemoteCommitAuditsTheURLWithoutItsUserName(t *testing.T) {
+	rf := newRemoteFixture(t, 0)
+	_, t1 := rf.commitSource(t, map[string]string{"a.txt": "one\n"})
+	a := rf.args("", t1)
+	a.RepoURL = "ssh://git@example.test/me/proj.git"
+	_, _ = rf.deps.RemoteCommit(bg(), rf.rsess, a)
+	for _, r := range rf.toolRecords(t, "git_commit") {
+		if v := r.Facts["repo_url"]; strings.Contains(v, "git@") {
+			t.Fatalf("repo_url fact carries the user name: %q", v)
+		}
+	}
+}
+
+func TestRemoteCommitRefusesHostileURLsBeforeAnythingIsAudited(t *testing.T) {
+	rf := newRemoteFixture(t, 0)
+	_, t1 := rf.commitSource(t, map[string]string{"a.txt": "one\n"})
+	for _, u := range hostileRepoURLs() {
+		a := rf.args("", t1)
+		a.RepoURL = u
+		if _, err := rf.deps.RemoteCommit(bg(), rf.rsess, a); err == nil || strings.Contains(err.Error(), "s3cret") {
+			t.Fatalf("%q: err = %v", u, err)
+		}
+	}
+	if raw, err := os.ReadFile(rf.auditP); err != nil || strings.Contains(string(raw), "s3cret") {
+		t.Fatalf("a secret reached the audit file (%v)", err)
+	}
+}

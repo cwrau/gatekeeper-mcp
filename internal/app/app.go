@@ -366,6 +366,8 @@ func (a *app) poolOptions(cfg *policy.Config) upstream.Options {
 		Path:         cfg.Upstreams.Path,
 		StateDir:     upstreamDir(cfg),
 		Active:       a.sessions.Active,
+		Group:        a.sessionHost,
+		GroupLimit:   func(host string) int { return hostProcessLimit(a.policy(), host) },
 	}
 }
 
@@ -645,10 +647,18 @@ func (a *app) onRevoke(id string) {
 	a.goBackground(func() { a.pool.CloseSession(id) })
 }
 
+// onHostSessionRevoked is the revoke of a host session by its own host: the
+// admin path cancels pending approvals itself, so this one must as well.
+func (a *app) onHostSessionRevoked(id string) {
+	a.mgr.CancelSession(id)
+	a.onRevoke(id)
+}
+
 // onUpstreamsSet stops the session's upstreams that the replaced set removed or
 // changed, so an old stdio process (with its old secrets) does not outlive the
 // set that defined it. Background for the same reason as onRevoke.
 func (a *app) onUpstreamsSet(id string, kept map[string]string) {
+	a.pool.SetValid(id, kept)
 	a.goBackground(func() { a.pool.RetireExcept(id, kept) })
 }
 

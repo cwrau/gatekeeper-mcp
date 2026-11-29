@@ -24,6 +24,7 @@ import (
 	"github.com/cwrau/gatekeeper-mcp/internal/gitsafe"
 	"github.com/cwrau/gatekeeper-mcp/internal/hostproto"
 	"github.com/cwrau/gatekeeper-mcp/internal/policy"
+	"github.com/cwrau/gatekeeper-mcp/internal/remote"
 	"github.com/cwrau/gatekeeper-mcp/internal/scratch"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
 )
@@ -58,6 +59,9 @@ func checkRepoURL(u string) error {
 	}
 	if strings.ContainsFunc(u, unicode.IsControl) {
 		return inputErr("repo_url contains control characters")
+	}
+	if err := remote.CheckRepoURL(u); err != nil {
+		return inputErr("%s", err.Error())
 	}
 	return nil
 }
@@ -245,7 +249,7 @@ func (d *Deps) checkScratchLocation(dir string) (string, []string, error) {
 func (d *Deps) RemoteCommit(ctx context.Context, sess session.Session, in hostproto.CommitArgs) (CommitResult, error) {
 	const tool = "git_commit"
 	c, err := d.begin(sess, tool,
-		"session_host", sess.Host, "repo_id", in.RepoID, "repo_url", in.RepoURL, "base", in.Base, "tree", in.Tree,
+		"session_host", sess.Host, "repo_id", in.RepoID, "repo_url", remote.Display(in.RepoURL), "base", in.Base, "tree", in.Tree,
 		"branch", in.Branch, "message_bytes", strconv.Itoa(len(in.Message)), "config_keys", configKeysFact(in.Config))
 	if err != nil {
 		return CommitResult{}, err
@@ -323,7 +327,7 @@ func (d *Deps) RemoteCommit(ctx context.Context, sess session.Session, in hostpr
 	facts := map[string]string{
 		"session_host":  sess.Host,
 		"repo_id":       in.RepoID,
-		"repo_url":      in.RepoURL,
+		"repo_url":      remote.Display(in.RepoURL),
 		"base":          in.Base,
 		"tree":          in.Tree,
 		"branch":        in.Branch,

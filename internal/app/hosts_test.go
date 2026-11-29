@@ -22,6 +22,7 @@ import (
 	"github.com/cwrau/gatekeeper-mcp/internal/hostproto"
 	"github.com/cwrau/gatekeeper-mcp/internal/policy"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
+	"github.com/cwrau/gatekeeper-mcp/internal/upstream"
 )
 
 func hostsConfig(dir string) string {
@@ -235,5 +236,106 @@ func TestHostResourceCapsReachTheLink(t *testing.T) {
 	var cr hostproto.CallResponse
 	if err := json.Unmarshal(body, &cr); code != http.StatusAccepted || err != nil || cr.DeadlineSeconds != int((10*time.Minute+2*time.Minute)/time.Second) {
 		t.Fatalf("call: %d %s", code, body)
+	}
+}
+
+func enrolledHost(t *testing.T, addrs Addrs, client *admin.Client) *hostauth.Signer {
+	t.Helper()
+	add, err := client.AddHost("example-host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enroll, _ := json.Marshal(hostproto.EnrollRequest{Host: "example-host", Token: add.Token, PubKey: base64.StdEncoding.EncodeToString(pub)})
+	if code, body := hostCall(t, addrs.Hosts, nil, "POST", hostproto.PathEnroll, enroll); code != http.StatusNoContent {
+		t.Fatalf("enroll: %d %s", code, body)
+	}
+	return &hostauth.Signer{Host: "example-host", Key: priv}
+}
+
+func TestHostlinkServesTheHostCatalogUpstreamsAndForwardsCalls(t *testing.T) {
+	dir := privateDir(t)
+	writeFile(t, filepath.Join(dir, "c.yaml"), strings.Replace(hostsConfig(dir), "version: 2\nrules:\n",
+		"version: 2\nrules:\n"+rule("'mcp:alpha/echo'", "deny")+rule("pr_comment", "deny"), 1))
+	addrs, _ := startApp(t, dir, func(o *Options) { o.Listen.Hosts = "127.0.0.1:0" })
+	client := admin.NewUnixClient(addrs.AdminSocket)
+	signer := enrolledHost(t, addrs, client)
+	if _, err := client.SetHostUpstreams("example-host", map[string]json.RawMessage{"alpha": json.RawMessage(`{"command":"/nonexistent/stub"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	req, _ := json.Marshal(hostproto.SessionRequest{Label: "lab", Upstreams: []string{"alpha"}})
+	code, body := hostCall(t, addrs.Hosts, signer, "POST", hostproto.PathSessions, req)
+	if code != http.StatusCreated {
+		t.Fatalf("session: %d %s", code, body)
+	}
+	var sr hostproto.SessionResponse
+	if err := json.Unmarshal(body, &sr); err != nil || len(sr.Upstreams) != 1 || sr.Upstreams[0] != "alpha" {
+		t.Fatalf("response = %+v %v", sr, err)
+	}
+	code, body = hostCall(t, addrs.Hosts, signer, "GET", hostproto.UpstreamsPath(sr.ID), nil)
+	var list hostproto.UpstreamsResponse
+	if code != http.StatusOK || json.Unmarshal(body, &list) != nil || len(list.Upstreams) != 1 || list.Upstreams[0].Name != "alpha" || list.Upstreams[0].Type != "stdio" {
+		t.Fatalf("upstreams: %d %s", code, body)
+	}
+	if code, body := hostCall(t, addrs.Hosts, signer, "GET", hostproto.UpstreamToolsPath(sr.ID, "alpha"), nil); code != http.StatusBadGateway {
+		t.Fatalf("tools of an unreachable upstream: %d %s", code, body)
+	}
+	if code, body := hostCall(t, addrs.Hosts, signer, "GET", hostproto.UpstreamToolsPath(sr.ID, "beta"), nil); code != http.StatusNotFound {
+		t.Fatalf("tools of an unknown upstream: %d %s", code, body)
+	}
+	call, _ := json.Marshal(hostproto.CallRequest{Session: sr.ID, Tool: "mcp:alpha/echo", Args: json.RawMessage(`{}`)})
+	code, body = hostCall(t, addrs.Hosts, signer, "POST", hostproto.PathCalls, call)
+	var cr hostproto.CallResponse
+	if code != http.StatusAccepted || json.Unmarshal(body, &cr) != nil {
+		t.Fatalf("call: %d %s", code, body)
+	}
+	code, body = hostCall(t, addrs.Hosts, signer, "GET", hostproto.CallPath(cr.CallID)+"?wait=20", nil)
+	var st hostproto.CallStatus
+	if code != http.StatusOK || json.Unmarshal(body, &st) != nil || st.State != hostproto.StateFailed || strings.Contains(st.Error, "not supported") {
+		t.Fatalf("call status: %d %s", code, body)
+	}
+	pr, _ := json.Marshal(hostproto.CallRequest{Session: sr.ID, Tool: "pr_comment", Args: json.RawMessage(`{"repo_url":"https://example.test/up/proj.git","number":1,"body":"x"}`)})
+	code, body = hostCall(t, addrs.Hosts, signer, "POST", hostproto.PathCalls, pr)
+	if code != http.StatusAccepted || json.Unmarshal(body, &cr) != nil {
+		t.Fatalf("pr call: %d %s", code, body)
+	}
+	code, body = hostCall(t, addrs.Hosts, signer, "GET", hostproto.CallPath(cr.CallID)+"?wait=20", nil)
+	if code != http.StatusOK || json.Unmarshal(body, &st) != nil || st.State != hostproto.StateFailed || strings.Contains(st.Error, "not supported") {
+		t.Fatalf("pr call status: %d %s", code, body)
+	}
+}
+
+func TestHostSessionRevokeClosesItsUpstreamEntries(t *testing.T) {
+	a, _, _, _ := newTamperApp(t)
+	if _, err := a.sessions.AddHost("example-host"); err != nil {
+		t.Fatal(err)
+	}
+	hs, _, err := a.sessions.RegisterForHost("example-host", "example-host/lab", "", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.pool.Tools(context.Background(), hs.ID, "up", upstream.Def{Command: "unused"}); err != nil {
+		t.Fatal(err)
+	}
+	if a.pool.SessionCount(hs.ID) != 1 {
+		t.Fatal("no pool entry before the revoke")
+	}
+	if _, err := a.sessions.Revoke(hs.ID); err != nil {
+		t.Fatal(err)
+	}
+	a.onHostSessionRevoked(hs.ID)
+	waitSessionEntries(t, a, hs.ID, 0)
+}
+
+func TestHostProcessLimit(t *testing.T) {
+	cfg := &policy.Config{RemoteHosts: map[string]policy.RemoteHost{"example-host": {MaxProcesses: 3}}}
+	if n := hostProcessLimit(cfg, "example-host"); n != 3 {
+		t.Fatalf("configured limit = %d", n)
+	}
+	if n := hostProcessLimit(cfg, "other"); n != policy.DefaultMaxHostProcesses {
+		t.Fatalf("host without an entry = %d, want the default", n)
 	}
 }

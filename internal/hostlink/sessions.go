@@ -3,8 +3,10 @@ package hostlink
 import (
 	"crypto/ed25519"
 	"encoding/base64"
+	"errors"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -12,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/cwrau/gatekeeper-mcp/internal/hostproto"
+	"github.com/cwrau/gatekeeper-mcp/internal/session"
 )
 
 func (s *Server) enroll(w http.ResponseWriter, _ *http.Request, _ string, body []byte) {
@@ -88,13 +91,30 @@ func (s *Server) createSession(w http.ResponseWriter, _ *http.Request, host stri
 		writeError(w, http.StatusTooManyRequests, "too many sessions for this host (limit "+strconv.Itoa(limit)+"): revoke unused ones")
 		return
 	}
-	sess, _, err := s.o.Store.RegisterForHost(host, host+"/"+req.Label, profile, s.sessionTTL(host, req.ExpiresInSeconds))
+	ttl := s.sessionTTL(host, req.ExpiresInSeconds)
+	label := host + "/" + req.Label
+	var sess session.Session
+	var err error
+	if len(req.Upstreams) > 0 {
+		if s.o.Upstreams == nil {
+			writeError(w, http.StatusUnprocessableEntity, unknownUpstream)
+			return
+		}
+		sess, err = s.o.Store.RegisterForHostWithUpstreams(host, label, profile, ttl, req.Upstreams)
+	} else {
+		sess, _, err = s.o.Store.RegisterForHost(host, label, profile, ttl)
+	}
+	if errors.Is(err, session.ErrUnknownUpstream) {
+		writeError(w, http.StatusUnprocessableEntity, unknownUpstream)
+		return
+	}
 	if err != nil {
 		slog.Warn("hostlink session registration failed", "host", host, "error", err)
 		writeError(w, http.StatusConflict, "session could not be registered")
 		return
 	}
-	writeJSON(w, http.StatusCreated, hostproto.SessionResponse{ID: sess.ID, ExpiresAt: sess.ExpiresAt})
+	names := slices.Compact(slices.Sorted(slices.Values(req.Upstreams)))
+	writeJSON(w, http.StatusCreated, hostproto.SessionResponse{ID: sess.ID, ExpiresAt: sess.ExpiresAt, Upstreams: names})
 }
 
 func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request, host string, _ []byte) {
@@ -109,5 +129,8 @@ func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request, host stri
 		return
 	}
 	s.CancelSession(sess.ID)
+	if s.o.OnRevoke != nil {
+		s.o.OnRevoke(sess.ID)
+	}
 	w.WriteHeader(http.StatusNoContent)
 }

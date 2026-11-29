@@ -137,16 +137,18 @@ const (
 var hostNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 
 const (
-	DefaultMaxUploadMiB = 256
-	DefaultMaxDiffKiB   = 4096
-	DefaultSessionTTL   = 24 * time.Hour
-	DefaultMaxSessions  = 32
-	DefaultMaxRepos     = 256
-	maxUploadMiB        = 4096
-	maxDiffKiB          = 65536
-	maxSessionTTL       = 720 * time.Hour
-	maxSessionsPerHost  = 1024
-	maxReposPerHost     = 65536
+	DefaultMaxUploadMiB     = 256
+	DefaultMaxDiffKiB       = 4096
+	DefaultSessionTTL       = 24 * time.Hour
+	DefaultMaxSessions      = 32
+	DefaultMaxRepos         = 256
+	DefaultMaxHostProcesses = 8
+	maxHostProcesses        = 256
+	maxUploadMiB            = 4096
+	maxDiffKiB              = 65536
+	maxSessionTTL           = 720 * time.Hour
+	maxSessionsPerHost      = 1024
+	maxReposPerHost         = 65536
 )
 
 type RemoteHost struct {
@@ -158,6 +160,7 @@ type RemoteHost struct {
 	SessionTTL   time.Duration `yaml:"session_ttl"`
 	MaxSessions  Int           `yaml:"max_sessions"`
 	MaxRepos     Int           `yaml:"max_repos"`
+	MaxProcesses Int           `yaml:"max_processes"`
 	GitHooks     string        `yaml:"git_hooks"`
 }
 
@@ -238,6 +241,9 @@ func (c *Config) validateRemoteHosts() error {
 		}
 		if h.MaxRepos < 0 || h.MaxRepos > maxReposPerHost {
 			return fmt.Errorf("remote_hosts.%s.max_repos must be between 1 and %d (0 or unset: %d), got %d", name, maxReposPerHost, DefaultMaxRepos, h.MaxRepos)
+		}
+		if h.MaxProcesses < 0 || h.MaxProcesses > maxHostProcesses {
+			return fmt.Errorf("remote_hosts.%s.max_processes must be between 1 and %d (0 or unset: %d), got %d", name, maxHostProcesses, DefaultMaxHostProcesses, h.MaxProcesses)
 		}
 		if h.MaxDiffKiB < 0 || h.MaxDiffKiB > maxDiffKiB {
 			return fmt.Errorf("remote_hosts.%s.max_diff_kib must be between 1 and %d (0 or unset: default), got %d", name, maxDiffKiB, h.MaxDiffKiB)
@@ -333,6 +339,9 @@ func Load(file string) (*Config, error) {
 		}
 		if h.MaxRepos == 0 {
 			h.MaxRepos = DefaultMaxRepos
+		}
+		if h.MaxProcesses == 0 {
+			h.MaxProcesses = DefaultMaxHostProcesses
 		}
 		c.RemoteHosts[name] = h
 	}

@@ -458,3 +458,16 @@ func TestCommitSendsNoURLForAnOriginTheMainGatekeeperCannotParse(t *testing.T) {
 		t.Fatalf("url sent: call=%q have=%q upload=%q", r.host.lastArgs.RepoURL, r.host.haveURL, r.host.uploadURL)
 	}
 }
+
+func TestCommitNeverSendsTheUserinfoOfTheOriginURL(t *testing.T) {
+	r := newRig(t)
+	runGit(t, r.repo, "remote", "add", "origin", "https://user:s3cret@github.com/example-org/example-repo.git")
+	r.stage("b.txt", "b\n")
+	if _, err := r.commit("feat: b"); err != nil {
+		t.Fatal(err)
+	}
+	const want = "https://github.com/example-org/example-repo.git"
+	if r.host.lastArgs.RepoURL != want || r.host.haveURL != want || r.host.uploadURL != want {
+		t.Fatalf("urls sent: call=%q have=%q upload=%q", r.host.lastArgs.RepoURL, r.host.haveURL, r.host.uploadURL)
+	}
+}

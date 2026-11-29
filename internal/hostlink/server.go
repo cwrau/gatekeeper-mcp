@@ -23,17 +23,19 @@ import (
 )
 
 const (
-	DefaultSessionTTL    = 24 * time.Hour
-	DefaultMaxWait       = 45 * time.Second
-	DefaultCallRetention = 10 * time.Minute
-	DefaultUploadTTL     = 30 * time.Minute
-	DefaultMaxRunning    = 8
-	DefaultMaxUploads    = 8
-	DefaultMaxSessions   = 32
-	DefaultMaxPolls      = 16
-	MaxSessionTTL        = 720 * time.Hour
-	deadlineMargin       = 2 * time.Minute
-	maxStoredCalls       = 64
+	DefaultSessionTTL        = 24 * time.Hour
+	DefaultMaxWait           = 45 * time.Second
+	DefaultCallRetention     = 10 * time.Minute
+	DefaultStoredResultBytes = 32 << 20
+	DefaultUploadTTL         = 30 * time.Minute
+	DefaultMaxRunning        = 8
+	DefaultMaxUploads        = 8
+	DefaultMaxSessions       = 32
+	DefaultMaxPolls          = 16
+	DefaultMaxSessionCalls   = 4
+	MaxSessionTTL            = 720 * time.Hour
+	deadlineMargin           = 2 * time.Minute
+	maxStoredCalls           = 64
 
 	jsonLimit      = 64 << 10
 	enrollLimit    = 4 << 10
@@ -51,6 +53,7 @@ type Store interface {
 	EnrollHost(name, token string, pub ed25519.PublicKey) error
 	TouchHost(name string, at time.Time)
 	RegisterForHost(host, label, profile string, expiresIn time.Duration) (session.Session, string, error)
+	RegisterForHostWithUpstreams(host, label, profile string, expiresIn time.Duration, names []string) (session.Session, error)
 	Revoke(id string) (bool, error)
 	List() []session.Session
 	Get(id string) (session.Session, bool)
@@ -74,19 +77,24 @@ type Options struct {
 	UploadDir string
 	Limits    func(host string) HostLimits
 
-	Profile           func(host string) string
-	ClientIPHeader    string
-	SessionTTL        time.Duration
-	MaxWait           time.Duration
-	CallRetention     time.Duration
-	UploadTTL         time.Duration
-	MaxRunningCalls   int
-	MaxUploadsPerHost int
-	MaxPollsPerHost   int
-	ApprovalTimeout   func() time.Duration
-	ChunkSize         int64
-	Skew              time.Duration
-	Now               func() time.Time
+	Profile              func(host string) string
+	ClientIPHeader       string
+	SessionTTL           time.Duration
+	MaxWait              time.Duration
+	CallRetention        time.Duration
+	MaxStoredResultBytes int64
+	UploadTTL            time.Duration
+	MaxRunningCalls      int
+	MaxUploadsPerHost    int
+	MaxPollsPerHost      int
+	MaxCallsPerSession   int
+	Upstreams            Upstreams
+	PRs                  PRTools
+	OnRevoke             func(sessionID string)
+	ApprovalTimeout      func() time.Duration
+	ChunkSize            int64
+	Skew                 time.Duration
+	Now                  func() time.Time
 }
 
 type Server struct {
@@ -105,9 +113,11 @@ type Server struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	cmu     sync.Mutex
-	calls   map[string]*callEntry
-	running map[string]int
+	cmu         sync.Mutex
+	calls       map[string]*callEntry
+	finishSeq   uint64
+	running     map[string]int
+	sessRunning map[string]int
 
 	umu     sync.Mutex
 	uploads map[string]*upload
@@ -135,6 +145,9 @@ func New(o Options) (*Server, error) {
 	if o.CallRetention <= 0 {
 		o.CallRetention = DefaultCallRetention
 	}
+	if o.MaxStoredResultBytes <= 0 {
+		o.MaxStoredResultBytes = DefaultStoredResultBytes
+	}
 	if o.UploadTTL <= 0 {
 		o.UploadTTL = DefaultUploadTTL
 	}
@@ -143,6 +156,9 @@ func New(o Options) (*Server, error) {
 	}
 	if o.MaxUploadsPerHost <= 0 {
 		o.MaxUploadsPerHost = DefaultMaxUploads
+	}
+	if o.MaxCallsPerSession <= 0 {
+		o.MaxCallsPerSession = DefaultMaxSessionCalls
 	}
 	if o.MaxPollsPerHost <= 0 {
 		o.MaxPollsPerHost = DefaultMaxPolls
@@ -168,17 +184,18 @@ func New(o Options) (*Server, error) {
 				return h.PubKey, h.Enabled, true
 			},
 		},
-		mux:      http.NewServeMux(),
-		ipLimit:  newBucketLimiter(5, 10*time.Second, 4096, o.Now),
-		hostLim:  newBucketLimiter(3, 20*time.Second, 4096, o.Now),
-		bodySem:  make(chan struct{}, maxBigBodies),
-		enrollSm: make(chan struct{}, maxEnrolls),
-		bigHost:  map[string]int{},
-		calls:    map[string]*callEntry{},
-		running:  map[string]int{},
-		uploads:  map[string]*upload{},
-		done:     map[string]doneUpload{},
-		polls:    map[string]int{},
+		mux:         http.NewServeMux(),
+		ipLimit:     newBucketLimiter(5, 10*time.Second, 4096, o.Now),
+		hostLim:     newBucketLimiter(3, 20*time.Second, 4096, o.Now),
+		bodySem:     make(chan struct{}, maxBigBodies),
+		enrollSm:    make(chan struct{}, maxEnrolls),
+		bigHost:     map[string]int{},
+		calls:       map[string]*callEntry{},
+		running:     map[string]int{},
+		sessRunning: map[string]int{},
+		uploads:     map[string]*upload{},
+		done:        map[string]doneUpload{},
+		polls:       map[string]int{},
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.routes()
@@ -243,6 +260,8 @@ func (s *Server) routes() {
 		{"DELETE " + hostproto.PatternSession, true, jsonLimit, 15 * time.Second, 15 * time.Second, s.deleteSession},
 		{"POST " + hostproto.PathCalls, true, jsonLimit, 30 * time.Second, 30 * time.Second, s.createCall},
 		{"GET " + hostproto.PatternCall, true, jsonLimit, 15 * time.Second, s.o.MaxWait + 30*time.Second, s.getCall},
+		{"GET " + hostproto.PatternUpstreams, true, jsonLimit, 15 * time.Second, 30 * time.Second, s.listUpstreams},
+		{"GET " + hostproto.PatternUpstreamTools, true, jsonLimit, 15 * time.Second, 60 * time.Second, s.listUpstreamTools},
 		{"GET " + hostproto.PatternHave, true, jsonLimit, 15 * time.Second, 60 * time.Second, s.have},
 		{"POST " + hostproto.PatternUploads, true, jsonLimit, 15 * time.Second, 60 * time.Second, s.createUpload},
 		{"PUT " + hostproto.PatternChunk, true, chunk, 10 * time.Minute, 10 * time.Minute, s.putChunk},

@@ -26,6 +26,7 @@ type Session struct {
 	TokenHash string             `json:"token_hash"`
 	CreatedAt time.Time          `json:"created_at"`
 	ExpiresAt *time.Time         `json:"expires_at,omitempty"`
+	Upstreams []string           `json:"upstreams,omitempty"`
 }
 
 type sessionsFile struct {

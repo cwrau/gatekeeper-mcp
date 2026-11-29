@@ -14,6 +14,7 @@ import (
 	"unicode"
 
 	"github.com/cwrau/gatekeeper-mcp/internal/gitexec"
+	"github.com/cwrau/gatekeeper-mcp/internal/mcpname"
 	"github.com/cwrau/gatekeeper-mcp/internal/remoteproxy"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
 )
@@ -85,6 +86,25 @@ func remoteIdentity(stateFlag string, env Env) (string, remoteproxy.Identity, er
 	return dir, id, err
 }
 
+const maxRemoteUpstreams = 64
+
+type remoteUpstreamFlags []string
+
+func (f *remoteUpstreamFlags) String() string { return "" }
+
+func (f *remoteUpstreamFlags) Set(v string) error {
+	switch {
+	case !mcpname.Valid(v):
+		return errors.New("must match [a-z0-9][a-z0-9_-]{0,63}")
+	case slices.Contains(*f, v):
+		return errors.New("given twice")
+	case len(*f) >= maxRemoteUpstreams:
+		return fmt.Errorf("at most %d upstreams", maxRemoteUpstreams)
+	}
+	*f = append(*f, v)
+	return nil
+}
+
 type remoteSessionView struct {
 	ID        string             `json:"id"`
 	Label     string             `json:"label"`
@@ -92,6 +112,7 @@ type remoteSessionView struct {
 	RemoteID  string             `json:"remote_id"`
 	CreatedAt time.Time          `json:"created_at"`
 	ExpiresAt *time.Time         `json:"expires_at,omitempty"`
+	Upstreams []string           `json:"upstreams,omitempty"`
 }
 
 type remoteRegisterResponse struct {
@@ -100,7 +121,7 @@ type remoteRegisterResponse struct {
 }
 
 func viewOf(s remoteproxy.Session) remoteSessionView {
-	return remoteSessionView{ID: s.ID, Label: s.Label, PathMap: s.PathMap, RemoteID: s.RemoteID, CreatedAt: s.CreatedAt, ExpiresAt: s.ExpiresAt}
+	return remoteSessionView{ID: s.ID, Label: s.Label, PathMap: s.PathMap, RemoteID: s.RemoteID, CreatedAt: s.CreatedAt, ExpiresAt: s.ExpiresAt, Upstreams: s.Upstreams}
 }
 
 func remoteRegister(args []string, env Env) error {
@@ -110,6 +131,8 @@ func remoteRegister(args []string, env Env) error {
 	stateFlag := fs.String("state-dir", "", "state directory")
 	var maps mapFlags
 	fs.Var(&maps, "map", "CONTAINER=HOST path pair on the remote host (repeatable)")
+	var ups remoteUpstreamFlags
+	fs.Var(&ups, "upstream", "name of a proxied MCP server from the host's catalog on the main gatekeeper (repeatable)")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return err
@@ -147,14 +170,20 @@ func remoteRegister(args []string, env Env) error {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	client := remoteproxy.NewClient(id)
-	created, err := client.CreateSession(ctx, *label, "", requested)
+	created, err := client.CreateSession(ctx, *label, "", requested, ups...)
 	if err != nil {
 		return err
 	}
 	remoteID := created.ID
+	if !sameNames(ups, created.Upstreams) {
+		cctx, ccancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer ccancel()
+		return errors.Join(errors.New("the main gatekeeper did not confirm the requested upstreams"), client.DeleteSession(cctx, remoteID))
+	}
 	sess := remoteproxy.Session{
 		ID: localID, Label: *label, PathMap: pm, RemoteID: remoteID,
 		TokenHash: remoteproxy.HashToken(token), CreatedAt: time.Now(), ExpiresAt: sessionExpiry(requested, created.ExpiresAt),
+		Upstreams: slices.Clone(ups),
 	}
 	if err := remoteproxy.OpenStore(dir).Add(sess); err != nil {
 		cctx, ccancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -162,6 +191,10 @@ func remoteRegister(args []string, env Env) error {
 		return errors.Join(err, client.DeleteSession(cctx, remoteID))
 	}
 	return writeJSON(env.Stdout, remoteRegisterResponse{remoteSessionView: viewOf(sess), Token: token})
+}
+
+func sameNames(a, b []string) bool {
+	return slices.Equal(slices.Sorted(slices.Values(a)), slices.Sorted(slices.Values(b)))
 }
 
 func sessionExpiry(requested time.Duration, server *time.Time) *time.Time {

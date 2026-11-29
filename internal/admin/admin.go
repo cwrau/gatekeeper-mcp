@@ -359,14 +359,10 @@ func upstreamViews(list []session.StoredUpstream) []UpstreamView {
 	return out
 }
 
-// setUpstreams replaces the session's whole upstream set. Everything is
-// validated before anything is stored, so a rejected request changes nothing.
-// Error text carries only value-free ParseDef sentences and validated names;
-// an invalid name is never echoed.
-func (a *API) setUpstreams(w http.ResponseWriter, r *http.Request) {
+func decodeUpstreamDefs(w http.ResponseWriter, r *http.Request) (map[string]session.StoredUpstream, bool) {
 	if !isJSON(r) {
 		fail(w, http.StatusUnsupportedMediaType, "content type must be application/json")
-		return
+		return nil, false
 	}
 	var raw map[string]json.RawMessage
 	dec := json.NewDecoder(r.Body)
@@ -380,33 +376,45 @@ func (a *API) setUpstreams(w http.ResponseWriter, r *http.Request) {
 		var tooBig *http.MaxBytesError
 		if errors.As(err, &tooBig) {
 			fail(w, http.StatusRequestEntityTooLarge, "request body too large")
-			return
+			return nil, false
 		}
 		fail(w, http.StatusBadRequest, "body must be a JSON object mapping upstream names to definitions")
-		return
+		return nil, false
 	}
 	// A JSON null decodes to a nil map without error; it must not silently wipe the
 	// set. {} is the one way to clear.
 	if raw == nil {
 		fail(w, http.StatusBadRequest, "body must be a JSON object mapping upstream names to definitions")
-		return
+		return nil, false
 	}
 	if len(raw) > maxUpstreamsPerSession {
 		fail(w, http.StatusBadRequest, "too many upstreams")
-		return
+		return nil, false
 	}
 	defs := make(map[string]session.StoredUpstream, len(raw))
 	for name, body := range raw {
 		if !mcpname.Valid(name) {
 			fail(w, http.StatusBadRequest, "upstream names must match [a-z0-9][a-z0-9_-]{0,63}")
-			return
+			return nil, false
 		}
 		def, perr := upstream.ParseDef(body)
 		if perr != nil {
 			fail(w, http.StatusBadRequest, "upstream "+name+": "+perr.Error())
-			return
+			return nil, false
 		}
 		defs[name] = session.StoredUpstream{Name: name, Definition: def.Canonical(), Hash: def.Hash()}
+	}
+	return defs, true
+}
+
+// setUpstreams replaces the session's whole upstream set. Everything is
+// validated before anything is stored, so a rejected request changes nothing.
+// Error text carries only value-free ParseDef sentences and validated names;
+// an invalid name is never echoed.
+func (a *API) setUpstreams(w http.ResponseWriter, r *http.Request) {
+	defs, ok := decodeUpstreamDefs(w, r)
+	if !ok {
+		return
 	}
 	switch err := a.Sessions.SetUpstreams(r.PathValue("id"), defs); {
 	case errors.Is(err, session.ErrNoSession):
@@ -585,6 +593,8 @@ func (a *API) Handler() http.Handler {
 		{"DELETE", "/hosts/{name}", a.revokeHost},
 		{"PUT", "/sessions/{id}/upstreams", a.setUpstreams},
 		{"GET", "/sessions/{id}/upstreams", a.listUpstreams},
+		{"PUT", "/hosts/{name}/upstreams", a.setHostUpstreams},
+		{"GET", "/hosts/{name}/upstreams", a.listHostUpstreams},
 		{"GET", "/pending", a.pending},
 		{"GET", "/pending/events", a.events},
 		{"POST", "/pending/{id}/approve", a.decide(true)},

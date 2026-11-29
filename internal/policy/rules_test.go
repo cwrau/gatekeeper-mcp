@@ -366,3 +366,47 @@ rules:
 		}
 	}
 }
+
+func TestSessionHostFactForMCPTools(t *testing.T) {
+	cfg := loadV2(t, `
+version: 2
+rules:
+  - name: host reads
+    tier: 0
+    match:
+      tools:
+        'mcp:home-assistant/.*':
+          facts: {session_host: 'example-host'}
+  - name: local only
+    tier: 1
+    match:
+      tools:
+        'mcp:local-only/.*':
+          facts: {session_host: '()'}
+  - name: gathered fact stays unknown
+    tier: 0
+    match:
+      tools:
+        'mcp:forge/.*':
+          facts: {repo: 'x'}
+`)
+	cases := []struct {
+		name string
+		a    Action
+		tier Tier
+		rule string
+	}{
+		{"matching host", Action{Tool: "mcp:home-assistant/ha_get_state", SessionHost: "example-host"}, Tier0, "host reads"},
+		{"other host", Action{Tool: "mcp:home-assistant/ha_get_state", SessionHost: "other-host"}, Tier2, "mcp_default"},
+		{"local session", Action{Tool: "mcp:home-assistant/ha_get_state"}, Tier2, "mcp_default"},
+		{"local only rule, local", Action{Tool: "mcp:local-only/x"}, Tier1, "local only"},
+		{"local only rule, remote", Action{Tool: "mcp:local-only/x", SessionHost: "example-host"}, Tier2, "mcp_default"},
+		{"gathered fact is unknown with a source", Action{Tool: "mcp:forge/x", SessionHost: "example-host", Facts: facts(map[string]string{"repo": "x"})}, Tier2, "mcp_default"},
+	}
+	for _, c := range cases {
+		d := cfg.Evaluate(c.a)
+		if d.Tier != c.tier || d.Rule != c.rule {
+			t.Errorf("%s: tier %v rule %q (%s), want %v %q", c.name, d.Tier, d.Rule, d.Reason, c.tier, c.rule)
+		}
+	}
+}

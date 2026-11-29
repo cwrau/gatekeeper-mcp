@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -328,5 +329,69 @@ func TestClientsNeverFollowRedirects(t *testing.T) {
 	}
 	if hits != 0 {
 		t.Fatalf("redirect target was reached %d times", hits)
+	}
+}
+
+func TestCreateSessionSendsUpstreams(t *testing.T) {
+	c, f := newTestClient(t)
+	if _, err := c.CreateSession(context.Background(), "lab", "", 0, "alpha", "beta"); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.sessionReq.Upstreams; len(got) != 2 || got[0] != "alpha" || got[1] != "beta" {
+		t.Fatalf("upstreams = %v", got)
+	}
+}
+
+func TestClientUpstreamsAndTools(t *testing.T) {
+	c, f := newTestClient(t)
+	f.upstreamInfos = []hostproto.UpstreamInfo{{Name: "alpha", Type: "stdio"}}
+	f.upstreamTools["alpha"] = []hostproto.ToolInfo{{Name: "echo", InputSchema: []byte(`{"type":"object"}`)}}
+	ctx := context.Background()
+	ups, err := c.Upstreams(ctx, "rs-1")
+	if err != nil || len(ups) != 1 || ups[0].Name != "alpha" {
+		t.Fatalf("ups=%v err=%v", ups, err)
+	}
+	tools, err := c.UpstreamTools(ctx, "rs-1", "alpha")
+	if err != nil || len(tools) != 1 || tools[0].Name != "echo" {
+		t.Fatalf("tools=%v err=%v", tools, err)
+	}
+	if f.authFailed != 0 {
+		t.Fatal("unsigned request")
+	}
+}
+
+func TestClientUpstreamToolsRetriesTransientAndSurfacesNotFound(t *testing.T) {
+	c, f := newTestClient(t)
+	f.upstreamTools["alpha"] = []hostproto.ToolInfo{{Name: "echo", InputSchema: []byte(`{"type":"object"}`)}}
+	f.statusFor["upstream-tools"] = []int{530}
+	if _, err := c.UpstreamTools(context.Background(), "rs-1", "alpha"); err != nil || f.count("upstream-tools") != 2 {
+		t.Fatalf("err=%v calls=%d", err, f.count("upstream-tools"))
+	}
+	_, err := c.UpstreamTools(context.Background(), "rs-1", "nope")
+	var se *StatusError
+	if !errors.As(err, &se) || se.Code != 404 {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestClientUpstreamToolsRejectsOversizeAndGarbage(t *testing.T) {
+	c, f := newTestClient(t)
+	f.rawTools["junk"] = `{"tools": "no"}`
+	if _, err := c.UpstreamTools(context.Background(), "rs-1", "junk"); err == nil || !strings.Contains(err.Error(), "invalid response") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestClientCallRelaysRawArguments(t *testing.T) {
+	c, f := newTestClient(t)
+	id, _, err := c.Call(context.Background(), "rs-1", "mcp:alpha/echo", json.RawMessage(`{"a": 1}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Poll(context.Background(), id, 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(f.callOrder[0].Args); got != `{"a":1}` && got != `{"a": 1}` {
+		t.Fatalf("args = %s", got)
 	}
 }
