@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/cwrau/gatekeeper-mcp/internal/gitexec"
 	"github.com/cwrau/gatekeeper-mcp/internal/mcpname"
+	"github.com/cwrau/gatekeeper-mcp/internal/remotegit"
 	"github.com/cwrau/gatekeeper-mcp/internal/remoteproxy"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
 )
@@ -56,13 +58,14 @@ func remoteEnroll(args []string, env Env) error {
 	url := fs.String("url", "", "base URL of the main gatekeeper host listener")
 	token := fs.String("token", "", "one-shot enrollment token from `gatekeeper host add`")
 	host := fs.String("host", "", "host name given to `gatekeeper host add`")
+	fingerprint := fs.String("server-key-sha256", "", "server key fingerprint printed by `gatekeeper host add` or `gatekeeper host server-key`")
 	stateFlag := fs.String("state-dir", "", "state directory")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return err
 	}
-	if len(pos) != 0 || *url == "" || *token == "" || *host == "" {
-		return usageErr("remote enroll: -url, -token and -host are required, no positional arguments")
+	if len(pos) != 0 || *url == "" || *token == "" || *host == "" || *fingerprint == "" {
+		return usageErr("remote enroll: -url, -token, -host and -server-key-sha256 are required, no positional arguments")
 	}
 	dir, err := remoteproxy.StateDir(*stateFlag, env.Getenv)
 	if err != nil {
@@ -70,7 +73,7 @@ func remoteEnroll(args []string, env Env) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	res, err := remoteproxy.Enroll(ctx, nil, *url, *token, *host, dir)
+	res, err := remoteproxy.Enroll(ctx, nil, *url, *token, *host, dir, *fingerprint)
 	if err != nil {
 		return err
 	}
@@ -282,12 +285,36 @@ func newRemoteCommitter(id remoteproxy.Identity, store *remoteproxy.Store, allow
 	}
 }
 
+func verifierFor(gnupgHome, sshSigners string) (remotegit.Verifier, error) {
+	switch {
+	case gnupgHome != "":
+		if !filepath.IsAbs(gnupgHome) {
+			return remotegit.Verifier{}, errors.New("-verify-gnupghome must be an absolute path")
+		}
+		if fi, err := os.Stat(gnupgHome); err != nil || !fi.IsDir() {
+			return remotegit.Verifier{}, errors.New("-verify-gnupghome must be an existing directory")
+		}
+		return remotegit.Verifier{GnuPGHome: filepath.Clean(gnupgHome)}, nil
+	case sshSigners != "":
+		if !filepath.IsAbs(sshSigners) {
+			return remotegit.Verifier{}, errors.New("-verify-ssh-signers must be an absolute path")
+		}
+		if fi, err := os.Stat(sshSigners); err != nil || !fi.Mode().IsRegular() {
+			return remotegit.Verifier{}, errors.New("-verify-ssh-signers must be an existing file")
+		}
+		return remotegit.Verifier{SSHAllowedSigners: filepath.Clean(sshSigners)}, nil
+	}
+	return remotegit.Verifier{}, nil
+}
+
 func remoteServe(args []string, env Env) error {
 	fs := newFlags("remote serve")
 	listen := fs.String("listen", "", "loopback address, e.g. 127.0.0.1:8790")
 	stateFlag := fs.String("state-dir", "", "state directory")
 	var allow stringFlags
 	fs.Var(&allow, "repo-config-allow", "glob of a custom repository git config key to send to the main gatekeeper, e.g. pushrules.* (repeatable)")
+	gnupgHome := fs.String("verify-gnupghome", "", "GNUPGHOME directory holding the public key that must have signed every commit the main gatekeeper returns")
+	sshSigners := fs.String("verify-ssh-signers", "", "allowed signers file that must contain the key that signed every commit the main gatekeeper returns")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return err
@@ -295,7 +322,14 @@ func remoteServe(args []string, env Env) error {
 	if len(pos) != 0 || *listen == "" {
 		return usageErr("remote serve: -listen is required, no positional arguments")
 	}
+	if *gnupgHome != "" && *sshSigners != "" {
+		return usageErr("remote serve: -verify-gnupghome and -verify-ssh-signers exclude each other")
+	}
 	if err := remoteproxy.ValidateListen(*listen); err != nil {
+		return err
+	}
+	verify, err := verifierFor(*gnupgHome, *sshSigners)
+	if err != nil {
 		return err
 	}
 	dir, id, err := remoteIdentity(*stateFlag, env)
@@ -304,6 +338,7 @@ func remoteServe(args []string, env Env) error {
 	}
 	store := remoteproxy.OpenStore(dir)
 	committer := newRemoteCommitter(id, store, allow)
+	committer.Verify = verify
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
 		return err

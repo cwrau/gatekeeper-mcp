@@ -92,6 +92,9 @@ func TestWireNames(t *testing.T) {
 }
 
 func TestPaths(t *testing.T) {
+	if PathServerKey != "/remote/v1/server-key" {
+		t.Fatal(PathServerKey)
+	}
 	if PathEnroll != "/remote/v1/enroll" {
 		t.Fatal(PathEnroll)
 	}

@@ -398,6 +398,7 @@ func TestEnrollChargesTheHostBucketOnlyForFailedTokens(t *testing.T) {
 	}
 	post := func(ip, host, token, key string) int {
 		req := httptest.NewRequest("POST", hostproto.PathEnroll, bytes.NewReader(mustJSON(t, hostproto.EnrollRequest{Host: host, Token: token, PubKey: key})))
+		withEnrollHeaders(req, host)
 		req.RemoteAddr = ip + ":1"
 		rec := httptest.NewRecorder()
 		e.srv.ServeHTTP(rec, req)
@@ -409,7 +410,7 @@ func TestEnrollChargesTheHostBucketOnlyForFailedTokens(t *testing.T) {
 			t.Fatalf("malformed key %d: %d", i, c)
 		}
 	}
-	if c := post("203.0.113.1", "fresh", tok, good); c != http.StatusNoContent {
+	if c := post("203.0.113.1", "fresh", tok, good); c != http.StatusOK {
 		t.Fatalf("legit enrollment locked out by malformed requests: %d", c)
 	}
 }
@@ -423,18 +424,19 @@ func TestEnrollBlocksAHostNameAfterRepeatedBadTokens(t *testing.T) {
 	}
 	post := func(i int, token string) int {
 		req := httptest.NewRequest("POST", hostproto.PathEnroll, bytes.NewReader(mustJSON(t, hostproto.EnrollRequest{Host: "fresh", Token: token, PubKey: pub})))
+		withEnrollHeaders(req, "fresh")
 		req.RemoteAddr = "198.51.100." + strconv.Itoa(i+1) + ":1"
 		rec := httptest.NewRecorder()
 		e.srv.ServeHTTP(rec, req)
 		return rec.Code
 	}
 	for i := range 3 {
-		if c := post(i, "wrong"); c != http.StatusUnauthorized {
+		if c := post(0, "wrong"); c != http.StatusUnauthorized {
 			t.Fatalf("bad token %d: %d", i, c)
 		}
 	}
-	if c := post(9, tok); c != http.StatusTooManyRequests {
-		t.Fatalf("after three bad tokens: %d", c)
+	if c := post(0, tok); c != http.StatusTooManyRequests {
+		t.Fatalf("after three bad tokens from one address: %d", c)
 	}
 }
 

@@ -11,9 +11,10 @@ import (
 const (
 	Base = "/remote/v1"
 
-	PathEnroll   = Base + "/enroll"
-	PathSessions = Base + "/sessions"
-	PathCalls    = Base + "/calls"
+	PathEnroll    = Base + "/enroll"
+	PathServerKey = Base + "/server-key"
+	PathSessions  = Base + "/sessions"
+	PathCalls     = Base + "/calls"
 
 	PatternSession      = Base + "/sessions/{id}"
 	PatternCall         = Base + "/calls/{id}"

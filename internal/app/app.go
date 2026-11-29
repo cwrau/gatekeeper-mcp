@@ -33,6 +33,7 @@ import (
 	"github.com/cwrau/gatekeeper-mcp/internal/hostlink"
 	"github.com/cwrau/gatekeeper-mcp/internal/mcpserver"
 	"github.com/cwrau/gatekeeper-mcp/internal/policy"
+	"github.com/cwrau/gatekeeper-mcp/internal/scratch"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
 	"github.com/cwrau/gatekeeper-mcp/internal/tools"
 	"github.com/cwrau/gatekeeper-mcp/internal/upstream"
@@ -105,6 +106,7 @@ type app struct {
 	notifier approval.Notifier
 	facts    forge.FactSource
 	hostlink *hostlink.Server
+	scratch  *scratch.Manager
 
 	alertSem chan struct{}
 	bgMu     sync.Mutex
@@ -176,6 +178,7 @@ func RunWith(ctx context.Context, o Options) (err error) {
 		Policy: a.policy, Approval: a.mgr, Notifier: a.notifier, Audit: al, Active: a.sessions.Active,
 		ToolCallsPerMinute: int(cfg.Limits.ToolCallsPerMinute), Tier2PerMinute: int(cfg.Limits.Tier2RequestsPerMinute),
 	}
+	a.limitGate(g)
 	// Created after the audit log opened, so every return from here on closes
 	// it (an earlier return has no pool to leak).
 	a.pool = upstream.NewPool(a.poolOptions(cfg))
@@ -377,6 +380,7 @@ func (a *app) adminAPI(roots, trees []string) *admin.API {
 	return &admin.API{
 		Sessions: a.sessions, Approvals: a.mgr, ForbiddenRoots: roots, ForbiddenTrees: trees,
 		DynamicForbidden: a.dynamicForbidden, OnRevoke: a.onRevoke, OnUpstreamsSet: a.onUpstreamsSet,
+		PruneHostScratch: a.pruneHostScratch,
 	}
 }
 

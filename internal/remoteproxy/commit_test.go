@@ -74,7 +74,7 @@ func newRig(t *testing.T) *rig {
 	f := newFakeHost(t, pub)
 	f.buildCommit = func(args hostproto.CommitArgs) ([]byte, error) { return gitCommitObject(t, repo, args) }
 	cl := &Client{
-		BaseURL: f.srv.URL, Signer: hostauth.Signer{Host: testHost, Key: priv},
+		BaseURL: f.srv.URL, Signer: hostauth.Signer{Host: testHost, Key: priv}, ServerKey: testServerPub,
 		RetryBase: time.Millisecond, RetryMax: 5 * time.Millisecond, MinPollGap: time.Millisecond,
 		PollWait: time.Second, PollDeadline: 5 * time.Second,
 	}

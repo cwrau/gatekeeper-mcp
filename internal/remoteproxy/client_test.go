@@ -29,7 +29,7 @@ func newTestClient(t *testing.T) (*Client, *fakeHost) {
 	}
 	f := newFakeHost(t, pub)
 	c := &Client{
-		BaseURL: f.srv.URL, Signer: hostauth.Signer{Host: testHost, Key: priv},
+		BaseURL: f.srv.URL, Signer: hostauth.Signer{Host: testHost, Key: priv}, ServerKey: testServerPub,
 		RetryBase: time.Millisecond, RetryMax: 5 * time.Millisecond, MinPollGap: time.Millisecond,
 		PollWait: time.Second, PollDeadline: 5 * time.Second,
 	}
@@ -317,14 +317,14 @@ func TestClientsNeverFollowRedirects(t *testing.T) {
 	}))
 	defer redirector.Close()
 	_, priv, _ := ed25519.GenerateKey(rand.Reader)
-	c := &Client{BaseURL: redirector.URL, Signer: hostauth.Signer{Host: testHost, Key: priv}, HTTP: defaultHTTPClient()}
+	c := &Client{BaseURL: redirector.URL, Signer: hostauth.Signer{Host: testHost, Key: priv}, ServerKey: testServerPub, HTTP: defaultHTTPClient()}
 	_, err := c.CreateSession(context.Background(), "lab", "", 0)
 	var se *StatusError
 	if !errors.As(err, &se) || se.Code != http.StatusTemporaryRedirect {
 		t.Fatalf("err = %v", err)
 	}
 	dir := filepath.Join(t.TempDir(), "state")
-	if _, err := Enroll(context.Background(), nil, redirector.URL, "tok", testHost, dir); err == nil {
+	if _, err := Enroll(context.Background(), nil, redirector.URL, "tok", testHost, dir, testFingerprint); err == nil {
 		t.Fatal("enroll followed a redirect")
 	}
 	if hits != 0 {
@@ -393,5 +393,18 @@ func TestClientCallRelaysRawArguments(t *testing.T) {
 	}
 	if got := string(f.callOrder[0].Args); got != `{"a":1}` && got != `{"a": 1}` {
 		t.Fatalf("args = %s", got)
+	}
+}
+
+func TestTransientStatusList(t *testing.T) {
+	for _, code := range []int{502, 503, 504, 524, 530} {
+		if !transient(code) {
+			t.Errorf("%d is not transient", code)
+		}
+	}
+	for _, code := range []int{200, 400, 401, 404, 500, 1033} {
+		if transient(code) {
+			t.Errorf("%d is transient", code)
+		}
 	}
 }

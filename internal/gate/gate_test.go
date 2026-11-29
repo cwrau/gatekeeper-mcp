@@ -1360,3 +1360,29 @@ func TestDenyReasonReachesAgentAndAudit(t *testing.T) {
 		}
 	}
 }
+
+func TestAuditWriteErrorsNeverCarryTheOSDetail(t *testing.T) {
+	e := newEnv(t, policy.Tier0, time.Second)
+	if err := e.g.Audit.Close(); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	_, err := e.g.Do(context.Background(), req(ok))
+	if !errors.Is(err, ErrAudit) {
+		t.Fatalf("err = %v", err)
+	}
+	if err.Error() != ErrAudit.Error() {
+		t.Fatalf("audit error text = %q, want only %q", err.Error(), ErrAudit.Error())
+	}
+	rej := e.g.Reject(session.Session{ID: "s1"}, "t", nil, "bad")
+	if strings.Contains(rej.Error(), "/") || strings.Contains(rej.Error(), dir) {
+		t.Fatalf("Reject text leaks detail: %q", rej.Error())
+	}
+	if !strings.Contains(buf.String(), "audit") {
+		t.Fatalf("detail not logged: %q", buf.String())
+	}
+}

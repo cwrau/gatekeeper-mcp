@@ -149,6 +149,17 @@ const (
 	maxSessionTTL           = 720 * time.Hour
 	maxSessionsPerHost      = 1024
 	maxReposPerHost         = 65536
+
+	DefaultMaxScratchMiB      = 2048
+	DefaultMaxDiffStoreMiB    = 512
+	DefaultMaxUploadMiBPerDay = 2048
+	DefaultHostCallsPerMinute = 120
+	DefaultHostTier2PerMinute = 12
+	DefaultHostMaxPending     = 6
+	maxHostMiB                = 65536
+	maxHostCallsPerMinute     = 6000
+	maxHostTier2PerMinute     = 600
+	maxHostPending            = 20
 )
 
 type RemoteHost struct {
@@ -162,6 +173,13 @@ type RemoteHost struct {
 	MaxRepos     Int           `yaml:"max_repos"`
 	MaxProcesses Int           `yaml:"max_processes"`
 	GitHooks     string        `yaml:"git_hooks"`
+
+	MaxScratchMiB      Int `yaml:"max_scratch_mib"`
+	MaxDiffStoreMiB    Int `yaml:"max_diff_store_mib"`
+	MaxUploadMiBPerDay Int `yaml:"max_upload_mib_per_day"`
+	CallsPerMinute     Int `yaml:"calls_per_minute"`
+	Tier2PerMinute     Int `yaml:"tier2_per_minute"`
+	MaxPending         Int `yaml:"max_pending"`
 }
 
 type ScratchRule struct {
@@ -207,7 +225,10 @@ func (c *Config) validateRemoteHosts() error {
 			if r.Match == "" {
 				return fmt.Errorf("remote_hosts.%s.scratch_rules[%d].match must not be empty", name, i)
 			}
-			re, err := regexp.Compile(r.Match)
+			if _, err := regexp.Compile(r.Match); err != nil {
+				return fmt.Errorf("remote_hosts.%s.scratch_rules[%d].match: %w", name, i, err)
+			}
+			re, err := regexp.Compile("^(?:" + r.Match + ")$")
 			if err != nil {
 				return fmt.Errorf("remote_hosts.%s.scratch_rules[%d].match: %w", name, i, err)
 			}
@@ -247,6 +268,22 @@ func (c *Config) validateRemoteHosts() error {
 		}
 		if h.MaxDiffKiB < 0 || h.MaxDiffKiB > maxDiffKiB {
 			return fmt.Errorf("remote_hosts.%s.max_diff_kib must be between 1 and %d (0 or unset: default), got %d", name, maxDiffKiB, h.MaxDiffKiB)
+		}
+		for _, lim := range []struct {
+			key      string
+			v        Int
+			max, def int
+		}{
+			{"max_scratch_mib", h.MaxScratchMiB, maxHostMiB, DefaultMaxScratchMiB},
+			{"max_diff_store_mib", h.MaxDiffStoreMiB, maxHostMiB, DefaultMaxDiffStoreMiB},
+			{"max_upload_mib_per_day", h.MaxUploadMiBPerDay, maxHostMiB, DefaultMaxUploadMiBPerDay},
+			{"calls_per_minute", h.CallsPerMinute, maxHostCallsPerMinute, DefaultHostCallsPerMinute},
+			{"tier2_per_minute", h.Tier2PerMinute, maxHostTier2PerMinute, DefaultHostTier2PerMinute},
+			{"max_pending", h.MaxPending, maxHostPending, DefaultHostMaxPending},
+		} {
+			if int(lim.v) < 0 || int(lim.v) > lim.max {
+				return fmt.Errorf("remote_hosts.%s.%s must be between 1 and %d (0 or unset: %d), got %d", name, lim.key, lim.max, lim.def, lim.v)
+			}
 		}
 	}
 	return nil
@@ -323,7 +360,25 @@ func Load(file string) (*Config, error) {
 	}
 	for name, h := range c.RemoteHosts {
 		if h.GitHooks == "" {
-			h.GitHooks = "inherit"
+			h.GitHooks = GitHooksNone
+		}
+		if h.MaxScratchMiB == 0 {
+			h.MaxScratchMiB = DefaultMaxScratchMiB
+		}
+		if h.MaxDiffStoreMiB == 0 {
+			h.MaxDiffStoreMiB = DefaultMaxDiffStoreMiB
+		}
+		if h.MaxUploadMiBPerDay == 0 {
+			h.MaxUploadMiBPerDay = DefaultMaxUploadMiBPerDay
+		}
+		if h.CallsPerMinute == 0 {
+			h.CallsPerMinute = DefaultHostCallsPerMinute
+		}
+		if h.Tier2PerMinute == 0 {
+			h.Tier2PerMinute = DefaultHostTier2PerMinute
+		}
+		if h.MaxPending == 0 {
+			h.MaxPending = DefaultHostMaxPending
 		}
 		if h.MaxUploadMiB == 0 {
 			h.MaxUploadMiB = DefaultMaxUploadMiB
@@ -405,7 +460,8 @@ const (
 	// mode for dispatcher setups. Real git still reads the host's global config natively, so a
 	// global hook.* for another event (post-commit, reference-transaction, post-checkout, ...)
 	// can still run, and a hook defined in a global includeIf runs unchecked with --no-verify set.
-	GitHooksNone = "none"
+	GitHooksNone    = "none"
+	GitHooksInherit = "inherit"
 )
 
 func (c *Config) validate() error {

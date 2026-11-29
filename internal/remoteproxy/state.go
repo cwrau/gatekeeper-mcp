@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/cwrau/gatekeeper-mcp/internal/hostauth"
 	"github.com/cwrau/gatekeeper-mcp/internal/hostproto"
 )
 
@@ -30,14 +31,17 @@ var (
 )
 
 type Identity struct {
-	Host string
-	URL  string
-	Key  ed25519.PrivateKey
+	Host      string
+	URL       string
+	Key       ed25519.PrivateKey
+	ServerKey ed25519.PublicKey
 }
 
 type identityFile struct {
-	Host string `json:"host"`
-	URL  string `json:"url"`
+	Host            string `json:"host"`
+	URL             string `json:"url"`
+	ServerKey       string `json:"server_key"`
+	ServerKeySHA256 string `json:"server_key_sha256"`
 }
 
 func StateDir(flagValue string, getenv func(string) string) (string, error) {
@@ -157,7 +161,11 @@ func writeReplace(dir, name string, data []byte) error {
 }
 
 func saveIdentity(dir string, id Identity) error {
-	meta, err := json.MarshalIndent(identityFile{Host: id.Host, URL: id.URL}, "", "  ")
+	meta, err := json.MarshalIndent(identityFile{
+		Host: id.Host, URL: id.URL,
+		ServerKey:       base64.StdEncoding.EncodeToString(id.ServerKey),
+		ServerKeySHA256: hostauth.Fingerprint(id.ServerKey),
+	}, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -221,7 +229,14 @@ func LoadIdentity(dir string) (Identity, error) {
 	if err != nil {
 		return Identity{}, fmt.Errorf("identity file: %w", err)
 	}
-	return Identity{Host: meta.Host, URL: u, Key: ed25519.PrivateKey(key)}, nil
+	serverKey, err := base64.StdEncoding.DecodeString(meta.ServerKey)
+	if err != nil || len(serverKey) != ed25519.PublicKeySize {
+		return Identity{}, errors.New("identity file holds no valid server key: enroll again")
+	}
+	if hostauth.Fingerprint(serverKey) != meta.ServerKeySHA256 {
+		return Identity{}, errors.New("identity file: server key does not match its fingerprint")
+	}
+	return Identity{Host: meta.Host, URL: u, Key: ed25519.PrivateKey(key), ServerKey: ed25519.PublicKey(serverKey)}, nil
 }
 
 func generateKey() (ed25519.PublicKey, ed25519.PrivateKey, error) {

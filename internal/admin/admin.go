@@ -115,6 +115,7 @@ type API struct {
 	// be a fixed list. An error refuses the registration: a setup that cannot be verified is not
 	// allowed to be mapped around.
 	DynamicForbidden func() ([]string, error)
+	PruneHostScratch func(host string) (removed, busy int, err error)
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -590,9 +591,11 @@ func (a *API) Handler() http.Handler {
 		{"DELETE", "/sessions/{id}", a.revoke},
 		{"POST", "/hosts", a.addHost},
 		{"GET", "/hosts", a.listHosts},
+		{"GET", "/server-key", a.serverKey},
 		{"DELETE", "/hosts/{name}", a.revokeHost},
 		{"PUT", "/sessions/{id}/upstreams", a.setUpstreams},
 		{"GET", "/sessions/{id}/upstreams", a.listUpstreams},
+		{"DELETE", "/hosts/{name}/scratch", a.pruneHostScratch},
 		{"PUT", "/hosts/{name}/upstreams", a.setHostUpstreams},
 		{"GET", "/hosts/{name}/upstreams", a.listHostUpstreams},
 		{"GET", "/pending", a.pending},

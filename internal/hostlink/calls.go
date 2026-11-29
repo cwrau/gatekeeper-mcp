@@ -16,6 +16,7 @@ import (
 
 	"github.com/cwrau/gatekeeper-mcp/internal/hostproto"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
+	"github.com/cwrau/gatekeeper-mcp/internal/tools"
 )
 
 var (
@@ -171,6 +172,10 @@ func (s *Server) createCall(w http.ResponseWriter, _ *http.Request, host string,
 		writeError(w, http.StatusBadRequest, "invalid call request")
 		return
 	}
+	if !s.rates.allow("call", host, s.ratesFor(host).CallsPerMinute, callBurst) {
+		writeError(w, http.StatusTooManyRequests, msgHostRate)
+		return
+	}
 	sess, ok := s.activeSession(host, req.Session)
 	if !ok {
 		writeError(w, http.StatusNotFound, "unknown session")
@@ -201,17 +206,21 @@ func (s *Server) callCommit(w http.ResponseWriter, host string, sess session.Ses
 		writeError(w, http.StatusBadRequest, problem)
 		return
 	}
-	if status, msg := s.checkUploadMatch(host, args); status != 0 {
+	up, status, msg := s.takeUpload(host, args)
+	if status != 0 {
 		writeError(w, status, msg)
 		return
 	}
-	id, err := s.newCall(host, sess.ID, false, func(ctx context.Context) (*hostproto.CallOutput, error) {
-		res, err := s.o.Committer.RemoteCommit(ctx, sess, args)
+	id, err := s.newCall(host, sess.ID, true, func(ctx context.Context) (*hostproto.CallOutput, error) {
+		res, err := s.o.Committer.RemoteCommit(tools.WithBundleSHA256(ctx, up.bundleSHA), sess, args)
 		if err != nil {
 			return nil, err
 		}
 		return &hostproto.CallOutput{CommitObject: res.Object, CommitSHA: res.SHA}, nil
 	})
+	if err != nil {
+		s.restoreUpload(args.UploadID, up)
+	}
 	s.respondCall(w, id, err)
 }
 

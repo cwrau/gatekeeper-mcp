@@ -121,6 +121,7 @@ func newEnv(t *testing.T, mod func(*Options)) *env {
 	e.opts = Options{
 		Store: store, Committer: e.committer, Scratch: mgr, UploadDir: e.uploadDir, Now: e.clk.Now,
 		Limits:    func(string) HostLimits { return HostLimits{MaxUploadBytes: maxUp} },
+		Rates:     func(string) HostRates { return relaxed(HostRates{}) },
 		ChunkSize: 1024,
 	}
 	if mod != nil {
@@ -187,6 +188,10 @@ func (e *env) newSession(s *hostauth.Signer) string {
 }
 
 func (e *env) submit(s *hostauth.Signer, sessionID, tool string, args any) *httptest.ResponseRecorder {
+	if ca, ok := args.(hostproto.CommitArgs); ok && tool == "git_commit" && ca.UploadID == "" && ca.RepoID != "" && s != nil {
+		ca.UploadID = e.fakeUpload(s.Host, ca.RepoID, ca.RepoURL)
+		args = ca
+	}
 	return e.do(s, "POST", hostproto.PathCalls, mustJSON(e.t, hostproto.CallRequest{Session: sessionID, Tool: tool, Args: mustJSON(e.t, args)}))
 }
 
@@ -267,7 +272,8 @@ func TestEnroll(t *testing.T) {
 	}
 	key := newKey(t)
 	enroll := func(host, token string, pub []byte) *httptest.ResponseRecorder {
-		return e.do(nil, "POST", hostproto.PathEnroll, mustJSON(t, hostproto.EnrollRequest{Host: host, Token: token, PubKey: base64.StdEncoding.EncodeToString(pub)}))
+		_, rec := e.enrollRequest(host, token, pub, testNonce)
+		return rec
 	}
 	if rec := enroll("fresh", "wrong", key.Public().(ed25519.PublicKey)); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("wrong token: %d", rec.Code)
@@ -281,7 +287,7 @@ func TestEnroll(t *testing.T) {
 	if rec := enroll("fresh", tok, []byte("short")); rec.Code != http.StatusBadRequest {
 		t.Fatalf("short key: %d", rec.Code)
 	}
-	if rec := enroll("fresh", tok, key.Public().(ed25519.PublicKey)); rec.Code != http.StatusNoContent {
+	if rec := enroll("fresh", tok, key.Public().(ed25519.PublicKey)); rec.Code != http.StatusOK {
 		t.Fatalf("enroll: %d %s", rec.Code, rec.Body)
 	}
 	if rec := enroll("fresh", tok, newKey(t).Public().(ed25519.PublicKey)); rec.Code != http.StatusUnauthorized {
@@ -312,6 +318,7 @@ func TestEnrollRateLimits(t *testing.T) {
 	pub := newKey(t).Public().(ed25519.PublicKey)
 	try := func(ip, host string) int {
 		req := httptest.NewRequest("POST", hostproto.PathEnroll, bytes.NewReader(mustJSON(t, hostproto.EnrollRequest{Host: host, Token: "x", PubKey: base64.StdEncoding.EncodeToString(pub)})))
+		withEnrollHeaders(req, host)
 		req.RemoteAddr = ip + ":1"
 		rec := httptest.NewRecorder()
 		e.srv.ServeHTTP(rec, req)
@@ -328,16 +335,16 @@ func TestEnrollRateLimits(t *testing.T) {
 	if c := try("198.51.100.2", "h9"); c != http.StatusUnauthorized {
 		t.Fatalf("other ip: %d", c)
 	}
-	for i := range 2 {
-		if c := try("203.0.113."+strconv.Itoa(i+1), "same"); c != http.StatusUnauthorized {
-			t.Fatalf("same host %d: %d", i, c)
+	for i := range 3 {
+		if c := try("203.0.113.1", "same"); c != http.StatusUnauthorized {
+			t.Fatalf("same host and address %d: %d", i, c)
 		}
 	}
-	if c := try("203.0.113.9", "same"); c != http.StatusUnauthorized {
-		t.Fatalf("third: %d", c)
+	if c := try("203.0.113.1", "same"); c != http.StatusTooManyRequests {
+		t.Fatalf("per-address-and-host limit: %d", c)
 	}
-	if c := try("203.0.113.10", "same"); c != http.StatusTooManyRequests {
-		t.Fatalf("per-host limit: %d", c)
+	if c := try("203.0.113.10", "same"); c != http.StatusUnauthorized {
+		t.Fatalf("another address shares the failure bucket: %d", c)
 	}
 	e.clk.add(time.Minute)
 	if c := try("198.51.100.1", "h9"); c != http.StatusUnauthorized {
@@ -352,6 +359,7 @@ func TestClientIPHeader(t *testing.T) {
 		n++
 		req := httptest.NewRequest("POST", hostproto.PathEnroll, strings.NewReader(`{"host":"h`+strconv.Itoa(n)+`","token":"t","pub_key":"`+base64.StdEncoding.EncodeToString(make([]byte, 32))+`"}`))
 		req.Header.Set("CF-Connecting-IP", ip)
+		withEnrollHeaders(req, "h"+strconv.Itoa(n))
 		rec := httptest.NewRecorder()
 		e.srv.ServeHTTP(rec, req)
 		return rec.Code

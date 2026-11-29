@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"io"
@@ -42,8 +43,46 @@ func newFakeMain(t *testing.T) *fakeMain {
 		defer f.mu.Unlock()
 		return f.pub, true, f.pub != nil && host == "example-host"
 	}}
-	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	f.srv = httptest.NewServer(http.HandlerFunc(f.serveSigned))
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+var cliServerPriv, cliServerPub = func() (ed25519.PrivateKey, ed25519.PublicKey) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	return priv, pub
+}()
+
+var cliFingerprint = hostauth.Fingerprint(cliServerPub)
+
+func (f *fakeMain) serveSigned(w http.ResponseWriter, r *http.Request) {
+	rec := httptest.NewRecorder()
+	f.handle(rec, r)
+	h := w.Header()
+	for k, v := range rec.Header() {
+		h[k] = v
+	}
+	body := rec.Body.Bytes()
+	if r.URL.Path == hostproto.PathServerKey {
+		h.Set(hostauth.HeaderRespSig, hostauth.SignServerKey(cliServerPriv, r.URL.Query().Get("nonce"), hostauth.BodyHash(body)))
+	} else if h.Get("X-Test-Unauthed") == "" {
+		h.Set(hostauth.HeaderRespSig, hostauth.SignResponse(cliServerPriv, r, rec.Code, hostauth.BodyHash(body)))
+	}
+	h.Del("X-Test-Unauthed")
+	w.WriteHeader(rec.Code)
+	w.Write(body)
+}
+
+func (f *fakeMain) handle(w http.ResponseWriter, r *http.Request) {
+	{
 		body, _ := io.ReadAll(r.Body)
+		if r.URL.Path == hostproto.PathServerKey {
+			json.NewEncoder(w).Encode(hostauth.EnrollResponse{ServerKey: base64.StdEncoding.EncodeToString(cliServerPub)})
+			return
+		}
 		if r.URL.Path == hostproto.PathEnroll {
 			var req hostproto.EnrollRequest
 			if json.Unmarshal(body, &req) != nil || req.Token != f.token {
@@ -58,10 +97,11 @@ func newFakeMain(t *testing.T) *fakeMain {
 			f.mu.Lock()
 			f.pub = pub
 			f.mu.Unlock()
-			w.WriteHeader(http.StatusNoContent)
+			json.NewEncoder(w).Encode(hostauth.EnrollResponse{ServerKey: base64.StdEncoding.EncodeToString(cliServerPub)})
 			return
 		}
 		if _, err := f.verifier.Verify(r, body); err != nil {
+			w.Header().Set("X-Test-Unauthed", "1")
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -101,9 +141,7 @@ func newFakeMain(t *testing.T) *fakeMain {
 		default:
 			http.NotFound(w, r)
 		}
-	}))
-	t.Cleanup(f.srv.Close)
-	return f
+	}
 }
 
 type remoteEnv struct {
@@ -150,7 +188,7 @@ func TestRemoteLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if code := e.run("remote", "enroll", "-url", m.srv.URL, "-token", "enroll-token", "-host", "example-host"); code != ExitOK {
+	if code := e.run("remote", "enroll", "-url", m.srv.URL, "-token", "enroll-token", "-host", "example-host", "-server-key-sha256", cliFingerprint); code != ExitOK {
 		t.Fatalf("enroll: %d %s", code, e.stderr.String())
 	}
 	if !strings.Contains(e.stdout.String(), "\n  \"host\": \"example-host\"") {
@@ -159,7 +197,7 @@ func TestRemoteLifecycle(t *testing.T) {
 	if strings.Contains(e.stdout.String(), "enroll-token") {
 		t.Fatal("token echoed")
 	}
-	if code := e.run("remote", "enroll", "-url", m.srv.URL, "-token", "enroll-token", "-host", "example-host"); code != ExitError {
+	if code := e.run("remote", "enroll", "-url", m.srv.URL, "-token", "enroll-token", "-host", "example-host", "-server-key-sha256", cliFingerprint); code != ExitError {
 		t.Fatalf("second enroll: %d", code)
 	}
 
@@ -208,7 +246,7 @@ func TestRemoteRegisterRefusesForbiddenMap(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(e.home, ".ssh"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if code := e.run("remote", "enroll", "-url", m.srv.URL, "-token", "enroll-token", "-host", "example-host"); code != ExitOK {
+	if code := e.run("remote", "enroll", "-url", m.srv.URL, "-token", "enroll-token", "-host", "example-host", "-server-key-sha256", cliFingerprint); code != ExitOK {
 		t.Fatalf("enroll: %d %s", code, e.stderr.String())
 	}
 	for _, host := range []string{e.home, filepath.Join(e.home, ".ssh"), e.state, "/"} {
@@ -240,7 +278,7 @@ func TestRemoteUsageErrors(t *testing.T) {
 		{"remote", "session", "bogus"},
 		{"remote", "enroll"},
 		{"remote", "enroll", "-url", "https://x", "-token", "t"},
-		{"remote", "session", "register"},
+		{"remote", "enroll", "-url", "https://x", "-token", "t", "-host", "example-host"}, {"remote", "session", "register"},
 		{"remote", "session", "revoke"},
 		{"remote", "session", "revoke", "../x"},
 		{"remote", "serve"},
@@ -251,9 +289,42 @@ func TestRemoteUsageErrors(t *testing.T) {
 	}
 }
 
+func TestRemoteEnrollRefusesAWrongFingerprintAndLeavesNothing(t *testing.T) {
+	m := newFakeMain(t)
+	e := newRemoteEnv(t)
+	wrong := strings.Repeat("0", 64)
+	if code := e.run("remote", "enroll", "-url", m.srv.URL, "-token", "enroll-token", "-host", "example-host", "-server-key-sha256", wrong); code != ExitError {
+		t.Fatalf("code %d", code)
+	}
+	if !strings.Contains(e.stderr.String(), "server key does not match the expected fingerprint") {
+		t.Fatalf("stderr %q", e.stderr.String())
+	}
+	for _, n := range []string{remoteproxy.KeyFile, remoteproxy.IdentityFile} {
+		if _, err := os.Lstat(filepath.Join(e.state, n)); err == nil {
+			t.Fatalf("%s left behind", n)
+		}
+	}
+	if code := e.run("remote", "enroll", "-url", m.srv.URL, "-token", "enroll-token", "-host", "example-host", "-server-key-sha256", "nothex"); code != ExitError {
+		t.Fatalf("malformed fingerprint: code %d", code)
+	}
+}
+
+func TestRemoteEnrollOutputCarriesTheFingerprint(t *testing.T) {
+	m := newFakeMain(t)
+	e := newRemoteEnv(t)
+	if code := e.run("remote", "enroll", "-url", m.srv.URL, "-token", "enroll-token", "-host", "example-host", "-server-key-sha256", cliFingerprint); code != ExitOK {
+		t.Fatalf("code %d %s", code, e.stderr.String())
+	}
+	var out remoteproxy.EnrollResult
+	e.json(&out)
+	if out.ServerKeySHA256 != cliFingerprint {
+		t.Fatalf("out %+v", out)
+	}
+}
+
 func TestRemoteEnrollRejectsPlainHTTPRemote(t *testing.T) {
 	e := newRemoteEnv(t)
-	if code := e.run("remote", "enroll", "-url", "http://gk.example.com", "-token", "t", "-host", "example-host"); code != ExitError {
+	if code := e.run("remote", "enroll", "-url", "http://gk.example.com", "-token", "t", "-host", "example-host", "-server-key-sha256", cliFingerprint); code != ExitError {
 		t.Fatalf("code %d", code)
 	}
 	if _, err := os.Stat(e.state); err == nil {
@@ -264,7 +335,7 @@ func TestRemoteEnrollRejectsPlainHTTPRemote(t *testing.T) {
 func TestRemoteServeRefusesNonLoopback(t *testing.T) {
 	m := newFakeMain(t)
 	e := newRemoteEnv(t)
-	if code := e.run("remote", "enroll", "-url", m.srv.URL, "-token", "enroll-token", "-host", "example-host"); code != ExitOK {
+	if code := e.run("remote", "enroll", "-url", m.srv.URL, "-token", "enroll-token", "-host", "example-host", "-server-key-sha256", cliFingerprint); code != ExitOK {
 		t.Fatalf("enroll: %d %s", code, e.stderr.String())
 	}
 	if code := e.run("remote", "serve", "-listen", "0.0.0.0:0"); code != ExitError {
@@ -290,7 +361,7 @@ func enrolled(t *testing.T, m *fakeMain) *remoteEnv {
 	if err := os.MkdirAll(filepath.Join(e.home, "proj"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if code := e.run("remote", "enroll", "-url", m.srv.URL, "-token", "enroll-token", "-host", "example-host"); code != ExitOK {
+	if code := e.run("remote", "enroll", "-url", m.srv.URL, "-token", "enroll-token", "-host", "example-host", "-server-key-sha256", cliFingerprint); code != ExitOK {
 		t.Fatalf("enroll: %d %s", code, e.stderr.String())
 	}
 	return e

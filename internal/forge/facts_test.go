@@ -486,6 +486,8 @@ func TestProtectedCacheTTLAndForget(t *testing.T) {
 func TestFailedForgeDetectionIsNotCachedAsSuccess(t *testing.T) {
 	r := &scriptRunner{err: map[string]error{"gh auth": errors.New("no"), "glab auth": errors.New("no")}}
 	g := newTestGatherer(r)
+	now := time.Unix(1000, 0)
+	g.Now = func() time.Time { return now }
 	if _, err := g.Forge(context.Background(), "git.example.com"); err == nil {
 		t.Fatal("no login accepted")
 	}
@@ -493,7 +495,80 @@ func TestFailedForgeDetectionIsNotCachedAsSuccess(t *testing.T) {
 	r.err = map[string]error{"gh auth": errors.New("no")}
 	r.out = map[string]string{"glab auth status --hostname git.example.com": ""}
 	r.mu.Unlock()
+	now = now.Add(61 * time.Second)
 	if f, err := g.Forge(context.Background(), "git.example.com"); err != nil || f != "gitlab" {
 		t.Fatalf("after login: %q, %v", f, err)
+	}
+}
+
+func TestForgeDetectionRemembersAHostWithoutLoginFor60Seconds(t *testing.T) {
+	r := &scriptRunner{err: map[string]error{"gh auth": errors.New("no"), "glab auth": errors.New("no")}}
+	g := newTestGatherer(r)
+	now := time.Unix(1000, 0)
+	g.Now = func() time.Time { return now }
+	for range 5 {
+		if _, err := g.Forge(context.Background(), "unknown.example.com"); err == nil {
+			t.Fatal("a host with no authenticated CLI must fail")
+		}
+	}
+	if gh, glab := r.count("gh auth status"), r.count("glab auth status"); gh != 1 || glab != 1 {
+		t.Fatalf("probes: gh %d, glab %d, want one each", gh, glab)
+	}
+	now = now.Add(61 * time.Second)
+	if _, err := g.Forge(context.Background(), "unknown.example.com"); err == nil {
+		t.Fatal("must still fail")
+	}
+	if gh := r.count("gh auth status"); gh != 2 {
+		t.Fatalf("no new probe after the negative cache expired: %d", gh)
+	}
+}
+
+func failingForgeGatherer(t *testing.T, cap int) (*Gatherer, *time.Time) {
+	t.Helper()
+	old := maxCacheEntries
+	maxCacheEntries = cap
+	t.Cleanup(func() { maxCacheEntries = old })
+	r := &scriptRunner{err: map[string]error{
+		"gh auth status":   errors.New("exit 1"),
+		"glab auth status": errors.New("exit 1"),
+	}}
+	g := newTestGatherer(r)
+	now := time.Unix(1_700_000_000, 0)
+	g.Now = func() time.Time { return now }
+	return g, &now
+}
+
+func TestForgeNegativeCacheIsCappedAndEvictsTheOldest(t *testing.T) {
+	g, now := failingForgeGatherer(t, 8)
+	for i := 0; i < 20; i++ {
+		*now = now.Add(time.Second)
+		if _, err := g.Forge(context.Background(), fmt.Sprintf("h%02d.example.test", i)); err == nil {
+			t.Fatal("want a failure")
+		}
+	}
+	if len(g.fails) > 8 {
+		t.Fatalf("negative cache has %d entries, cap is 8", len(g.fails))
+	}
+	if _, ok := g.fails["forge:h19.example.test"]; !ok {
+		t.Fatal("newest entry was evicted")
+	}
+	if _, ok := g.fails["forge:h00.example.test"]; ok {
+		t.Fatal("oldest entry was kept")
+	}
+}
+
+func TestForgeNegativeCacheDropsExpiredEntriesOnPut(t *testing.T) {
+	g, now := failingForgeGatherer(t, 4096)
+	for i := 0; i < 5; i++ {
+		if _, err := g.Forge(context.Background(), fmt.Sprintf("h%02d.example.test", i)); err == nil {
+			t.Fatal("want a failure")
+		}
+	}
+	*now = now.Add(2 * defaultFailTTL)
+	if _, err := g.Forge(context.Background(), "fresh.example.test"); err == nil {
+		t.Fatal("want a failure")
+	}
+	if len(g.fails) != 1 {
+		t.Fatalf("expired entries kept: %d", len(g.fails))
 	}
 }

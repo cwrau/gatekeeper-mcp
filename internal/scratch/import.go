@@ -48,6 +48,11 @@ func (r *Repo) Import(ctx context.Context, bundlePath string) error {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.m.touch(r.Dir)
+	defer r.m.Invalidate(r.host)
+	if err := r.m.ensureRoom(r.cfg, r.host, fi.Size(), r.Dir); err != nil {
+		return err
+	}
 
 	var raw [8]byte
 	if _, err := rand.Read(raw[:]); err != nil {
@@ -105,7 +110,8 @@ func (r *Repo) Import(ctx context.Context, bundlePath string) error {
 	if err := r.pruneKnown(ctx); err != nil {
 		return fmt.Errorf("prune known tips: %w", err)
 	}
-	return nil
+	r.m.Invalidate(r.host)
+	return r.m.ensureRoom(r.cfg, r.host, 0, r.Dir)
 }
 
 func (r *Repo) deleteRefs(ctx context.Context, prefix string) {

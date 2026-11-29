@@ -86,7 +86,7 @@ func TestRepoParentSelection(t *testing.T) {
 
 func TestRepoRuleWholeMatch(t *testing.T) {
 	def, special := t.TempDir(), t.TempDir()
-	cfg := Config{Dir: def, Rules: []Rule{{Match: regexp.MustCompile(`example\.invalid/org`), Dir: special}}}
+	cfg := Config{Dir: def, Rules: []Rule{{Match: regexp.MustCompile(`^(?:example\.invalid/org)$`), Dir: special}}}
 	m := mgr(t, func(string) (Config, bool) { return cfg, true })
 	r, err := m.Repo("example-host", testRepoID, "https://example.invalid/org/sub")
 	if err != nil {

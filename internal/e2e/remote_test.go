@@ -564,11 +564,11 @@ func TestRemoteEnrollmentGuards(t *testing.T) {
 	}
 
 	state := filepath.Join(rw.root, "proxy-pending")
-	if _, err := remoteproxy.Enroll(context.Background(), nil, "http://"+s.addrs.Hosts, add.Token, "pending-host", state); err != nil {
+	if _, err := remoteproxy.Enroll(context.Background(), nil, "http://"+s.addrs.Hosts, add.Token, "pending-host", state, add.ServerKeySHA256); err != nil {
 		t.Fatal(err)
 	}
 	second := filepath.Join(rw.root, "proxy-pending-2")
-	if _, err := remoteproxy.Enroll(context.Background(), nil, "http://"+s.addrs.Hosts, add.Token, "pending-host", second); err == nil {
+	if _, err := remoteproxy.Enroll(context.Background(), nil, "http://"+s.addrs.Hosts, add.Token, "pending-host", second, add.ServerKeySHA256); err == nil {
 		t.Fatal("the enrollment token worked twice")
 	}
 	id, err := remoteproxy.LoadIdentity(state)

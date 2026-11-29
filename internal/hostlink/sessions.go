@@ -3,6 +3,7 @@ package hostlink
 import (
 	"crypto/ed25519"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -13,17 +14,44 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/cwrau/gatekeeper-mcp/internal/hostauth"
 	"github.com/cwrau/gatekeeper-mcp/internal/hostproto"
+	"github.com/cwrau/gatekeeper-mcp/internal/scratch"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
 )
 
-func (s *Server) enroll(w http.ResponseWriter, _ *http.Request, _ string, body []byte) {
+func (s *Server) serverKey(w http.ResponseWriter, r *http.Request, _ string, _ []byte) {
+	nonce := r.URL.Query().Get("nonce")
+	if !hostauth.ValidNonce(nonce) {
+		writeError(w, http.StatusBadRequest, "invalid nonce")
+		return
+	}
+	key, err := s.o.Store.ServerKey()
+	if err != nil {
+		slog.Error("hostlink server key unavailable", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	out, err := json.Marshal(hostauth.EnrollResponse{ServerKey: base64.StdEncoding.EncodeToString(key.Public().(ed25519.PublicKey))})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	out = append(out, '\n')
+	w.Header().Set(hostauth.HeaderRespSig, hostauth.SignServerKey(key, nonce, hostauth.BodyHash(out)))
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(out)
+}
+
+func (s *Server) enroll(w http.ResponseWriter, r *http.Request, _ string, body []byte) {
 	var req hostproto.EnrollRequest
 	if err := decodeJSON(body, &req); err != nil || !hostproto.ValidHostName(req.Host) {
 		writeError(w, http.StatusBadRequest, "invalid enrollment request")
 		return
 	}
-	if !s.hostLim.peek(req.Host) {
+	failKey := s.clientIP(r) + "|" + req.Host
+	if !s.hostLim.peek(failKey) {
 		writeError(w, http.StatusTooManyRequests, "too many requests")
 		return
 	}
@@ -32,13 +60,32 @@ func (s *Server) enroll(w http.ResponseWriter, _ *http.Request, _ string, body [
 		writeError(w, http.StatusBadRequest, "invalid enrollment request")
 		return
 	}
+	if r.Header.Get(hostauth.HeaderHost) != req.Host || !hostauth.ValidNonce(r.Header.Get(hostauth.HeaderNonce)) {
+		writeError(w, http.StatusBadRequest, "invalid enrollment request")
+		return
+	}
+	key, err := s.o.Store.ServerKey()
+	if err != nil {
+		slog.Error("hostlink server key unavailable", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
 	if err := s.o.Store.EnrollHost(req.Host, req.Token, ed25519.PublicKey(pub)); err != nil {
-		s.hostLim.allow(req.Host)
+		s.hostLim.allow(failKey)
 		slog.Debug("hostlink enrollment refused")
 		writeError(w, http.StatusUnauthorized, "enrollment failed")
 		return
 	}
-	w.WriteHeader(http.StatusNoContent)
+	out, err := json.Marshal(hostauth.EnrollResponse{ServerKey: base64.StdEncoding.EncodeToString(key.Public().(ed25519.PublicKey))})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	out = append(out, '\n')
+	signResponseHeader(w, r, key, http.StatusOK, hostauth.BodyHash(out))
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(out)
 }
 
 func validLabel(s string) bool {
@@ -81,6 +128,11 @@ func (s *Server) createSession(w http.ResponseWriter, _ *http.Request, host stri
 		writeError(w, http.StatusBadRequest, "invalid label")
 		return
 	}
+	rates := s.ratesFor(host)
+	if !s.rates.allow("session", host, rates.SessionsPerMinute, sessionBurst) {
+		writeError(w, http.StatusTooManyRequests, msgHostRate)
+		return
+	}
 	profile := ""
 	if s.o.Profile != nil {
 		profile = s.o.Profile(host)
@@ -89,6 +141,15 @@ func (s *Server) createSession(w http.ResponseWriter, _ *http.Request, host stri
 	defer s.smu.Unlock()
 	if limit := s.hostLimits(host).MaxSessions; s.hostSessions(host) >= limit {
 		writeError(w, http.StatusTooManyRequests, "too many sessions for this host (limit "+strconv.Itoa(limit)+"): revoke unused ones")
+		return
+	}
+	if err := s.o.Scratch.ChargeSession(host, int64(rates.DailySessions)); err != nil {
+		if errors.Is(err, scratch.ErrDailyLimit) {
+			writeError(w, http.StatusTooManyRequests, msgDailySess)
+			return
+		}
+		slog.Warn("hostlink session counter failed", "host", host, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
 	ttl := s.sessionTTL(host, req.ExpiresInSeconds)

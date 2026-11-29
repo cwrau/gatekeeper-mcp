@@ -51,6 +51,7 @@ const (
 type Store interface {
 	Host(name string) (session.Host, bool)
 	EnrollHost(name, token string, pub ed25519.PublicKey) error
+	ServerKey() (ed25519.PrivateKey, error)
 	TouchHost(name string, at time.Time)
 	RegisterForHost(host, label, profile string, expiresIn time.Duration) (session.Session, string, error)
 	RegisterForHostWithUpstreams(host, label, profile string, expiresIn time.Duration, names []string) (session.Session, error)
@@ -76,6 +77,7 @@ type Options struct {
 	Scratch   *scratch.Manager
 	UploadDir string
 	Limits    func(host string) HostLimits
+	Rates     func(host string) HostRates
 
 	Profile              func(host string) string
 	ClientIPHeader       string
@@ -103,6 +105,7 @@ type Server struct {
 	mux      *http.ServeMux
 	ipLimit  *bucketLimiter
 	hostLim  *bucketLimiter
+	rates    *hostRates
 	bodySem  chan struct{}
 	enrollSm chan struct{}
 
@@ -187,6 +190,7 @@ func New(o Options) (*Server, error) {
 		mux:         http.NewServeMux(),
 		ipLimit:     newBucketLimiter(5, 10*time.Second, 4096, o.Now),
 		hostLim:     newBucketLimiter(3, 20*time.Second, 4096, o.Now),
+		rates:       newHostRates(o.Now),
 		bodySem:     make(chan struct{}, maxBigBodies),
 		enrollSm:    make(chan struct{}, maxEnrolls),
 		bigHost:     map[string]int{},
@@ -255,6 +259,7 @@ type routeSpec struct {
 func (s *Server) routes() {
 	chunk := s.o.ChunkSize
 	specs := []routeSpec{
+		{"GET " + hostproto.PathServerKey, false, enrollLimit, 15 * time.Second, 15 * time.Second, s.serverKey},
 		{"POST " + hostproto.PathEnroll, false, enrollLimit, 15 * time.Second, 15 * time.Second, s.enroll},
 		{"POST " + hostproto.PathSessions, true, jsonLimit, 15 * time.Second, 15 * time.Second, s.createSession},
 		{"DELETE " + hostproto.PatternSession, true, jsonLimit, 15 * time.Second, 15 * time.Second, s.deleteSession},
@@ -283,6 +288,8 @@ func (s *Server) serve(rt routeSpec, w http.ResponseWriter, r *http.Request) {
 	}
 	var host string
 	var checked hostauth.Checked
+	raw := w
+	var sw *respWriter
 	if rt.auth {
 		var verr error
 		checked, verr = s.verifier.VerifyHeaders(r)
@@ -291,6 +298,19 @@ func (s *Server) serve(rt routeSpec, w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		host = checked.Host
+		key, kerr := s.o.Store.ServerKey()
+		if kerr != nil {
+			slog.Error("hostlink server key unavailable", "error", kerr)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		sw = newRespWriter(w, r, key)
+		defer sw.finish()
+		w = sw
+		if !s.rates.allow("req", host, s.ratesFor(host).RequestsPerMinute, requestBurst) {
+			writeError(w, http.StatusTooManyRequests, msgHostRate)
+			return
+		}
 		if rt.limit > maxBigBodyLimit {
 			if !s.acquireBig(host) {
 				writeError(w, http.StatusTooManyRequests, "too many large requests in flight")
@@ -323,7 +343,8 @@ func (s *Server) serve(rt routeSpec, w http.ResponseWriter, r *http.Request) {
 	}
 	if rt.auth {
 		if verr := checked.VerifyBody(body); verr != nil {
-			s.deny(w, verr.Error())
+			sw.discard()
+			s.deny(raw, verr.Error())
 			return
 		}
 		s.o.Store.TouchHost(host, s.o.Now())

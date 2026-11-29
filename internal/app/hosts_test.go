@@ -39,6 +39,12 @@ func hostCall(t *testing.T, addr string, s *hostauth.Signer, method, path string
 	if s != nil {
 		s.Sign(req, body)
 	}
+	if s == nil && path == hostproto.PathEnroll {
+		var er hostproto.EnrollRequest
+		_ = json.Unmarshal(body, &er)
+		req.Header.Set(hostauth.HeaderHost, er.Host)
+		req.Header.Set(hostauth.HeaderNonce, "0123456789abcdef0123456789abcdef")
+	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -74,7 +80,7 @@ func TestHostlinkEnrollSessionAndRevoke(t *testing.T) {
 		t.Fatal(err)
 	}
 	enroll, _ := json.Marshal(hostproto.EnrollRequest{Host: "example-host", Token: add.Token, PubKey: base64.StdEncoding.EncodeToString(pub)})
-	if code, body := hostCall(t, addrs.Hosts, nil, "POST", hostproto.PathEnroll, enroll); code != http.StatusNoContent {
+	if code, body := hostCall(t, addrs.Hosts, nil, "POST", hostproto.PathEnroll, enroll); code != http.StatusOK {
 		t.Fatalf("enroll: %d %s", code, body)
 	}
 	signer := &hostauth.Signer{Host: "example-host", Key: priv}
@@ -121,7 +127,7 @@ func TestScratchConfigFollowsTheCurrentConfig(t *testing.T) {
 		t.Fatalf("%+v", c)
 	}
 	d := scratchConfig(cfg, "unlisted")
-	if d.MaxUploadBytes != 256<<20 || d.MaxDiffBytes != 4096<<10 || d.Dir != filepath.Join(dir, "state", "scratch") {
+	if d.MaxUploadBytes != 256<<20 || d.MaxDiffBytes != 4096<<10 || d.Dir != "" {
 		t.Fatalf("%+v", d)
 	}
 }
@@ -144,7 +150,6 @@ func TestRegisterInsideAnyScratchTreeIsRefused(t *testing.T) {
 	for name, p := range map[string]string{
 		"configured scratch_dir": mkdirAll(t, filepath.Join(dir, "scratch", "example-host", "x")),
 		"rule dir":               mkdirAll(t, filepath.Join(other, "example-host")),
-		"default scratch":        mkdirAll(t, filepath.Join(dir, "state", "scratch", "example-host")),
 		"uploads":                mkdirAll(t, filepath.Join(dir, "state", "hostlink", "uploads")),
 		"diffs":                  mkdirAll(t, filepath.Join(dir, "state", "diffs")),
 	} {
@@ -215,7 +220,7 @@ func TestHostResourceCapsReachTheLink(t *testing.T) {
 	}
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
 	enroll, _ := json.Marshal(hostproto.EnrollRequest{Host: "example-host", Token: add.Token, PubKey: base64.StdEncoding.EncodeToString(pub)})
-	if code, body := hostCall(t, addrs.Hosts, nil, "POST", hostproto.PathEnroll, enroll); code != http.StatusNoContent {
+	if code, body := hostCall(t, addrs.Hosts, nil, "POST", hostproto.PathEnroll, enroll); code != http.StatusOK {
 		t.Fatalf("enroll: %d %s", code, body)
 	}
 	signer := &hostauth.Signer{Host: "example-host", Key: priv}
@@ -250,7 +255,7 @@ func enrolledHost(t *testing.T, addrs Addrs, client *admin.Client) *hostauth.Sig
 		t.Fatal(err)
 	}
 	enroll, _ := json.Marshal(hostproto.EnrollRequest{Host: "example-host", Token: add.Token, PubKey: base64.StdEncoding.EncodeToString(pub)})
-	if code, body := hostCall(t, addrs.Hosts, nil, "POST", hostproto.PathEnroll, enroll); code != http.StatusNoContent {
+	if code, body := hostCall(t, addrs.Hosts, nil, "POST", hostproto.PathEnroll, enroll); code != http.StatusOK {
 		t.Fatalf("enroll: %d %s", code, body)
 	}
 	return &hostauth.Signer{Host: "example-host", Key: priv}

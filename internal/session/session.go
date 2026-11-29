@@ -3,6 +3,7 @@
 package session
 
 import (
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
@@ -58,6 +59,8 @@ type Store struct {
 	// lastLoadWarn is the unix nano time of the last "session lookup failed"
 	// warning, so a broken db logs at most once per loadWarnEvery.
 	lastLoadWarn atomic.Int64
+
+	serverKey atomic.Pointer[ed25519.PrivateKey]
 }
 
 const schema = `

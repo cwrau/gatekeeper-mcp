@@ -31,9 +31,11 @@ sessions_path: /home/me/.local/state/gatekeeper/sessions.json
 #   path: /home/me/.local/bin:/usr/bin   # PATH for stdio upstreams
 # Remote hosts (see README "Remote hosts"). listen.hosts is loopback only and needs a restart.
 # listen.hosts goes into the listen block at the top (see the commented line there).
+# Rules that name `repo_path` never match calls of remote hosts (there is no local path): write them on
+# `session_host`, the repo facts of the URL, or rely on `default` and `mcp_default`.
 # remote_hosts:            # limits per host name; the identity comes from `gatekeeper host add`
 #   example-host:
-#     scratch_dir: /home/me/work/.gatekeeper-remote
+#     scratch_dir: /home/me/work/.gatekeeper-remote   # no implicit default: without this or a matching rule a remote commit is refused
 #     scratch_rules:       # first whole match of host/path of the repo URL wins
 #       - match: 'github\.com/example-org/.*'
 #         dir: /home/me/projects/.gatekeeper-remote
@@ -43,6 +45,13 @@ sessions_path: /home/me/.local/state/gatekeeper/sessions.json
 #     session_ttl: 24h     # longest session lifetime, default 24h, at most 720h
 #     max_sessions: 32     # live sessions per host
 #     max_repos: 256       # scratch repositories per host
+#     max_scratch_mib: 2048          # scratch repositories of the host, idle ones are evicted, else refused
+#     max_diff_store_mib: 512        # <state>/diffs/<host>, evidence is never deleted, over it a commit is refused
+#     max_upload_mib_per_day: 2048   # uploaded bytes per UTC day
+#     calls_per_minute: 120          # call submissions per minute (burst 30)
+#     tier2_per_minute: 12           # tier 2 requests per minute of the host's sessions together
+#     max_pending: 6                 # pending tier 2 approvals (plus recently closed) of the host
+#     git_hooks: none                # inherit = opt in to the global git_hooks: host; the hook must never run repo content
 # git_hooks: none (the default) or host.
 #   none: gatekeeper adds no hook (core.hooksPath=/dev/null, --no-verify). Real git still
 #     reads the host's global config natively, so a global hook.* for another event

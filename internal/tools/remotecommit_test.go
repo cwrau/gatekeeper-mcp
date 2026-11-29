@@ -31,6 +31,8 @@ type remoteFx struct {
 	scratchDir string
 	rsess      session.Session
 	maxDiff    int64
+
+	maxTreeEntries int
 }
 
 func newRemoteFixture(t *testing.T, maxDiff int64) *remoteFx {
@@ -44,7 +46,7 @@ func newRemoteFixture(t *testing.T, maxDiff int64) *remoteFx {
 	}
 	sh(t, rf.src, "init", "-q", "-b", "main")
 	mgr, err := scratch.NewManager(rf.state, func(string) (scratch.Config, bool) {
-		return scratch.Config{Dir: rf.scratchDir, MaxDiffBytes: rf.maxDiff}, true
+		return scratch.Config{Dir: rf.scratchDir, MaxDiffBytes: rf.maxDiff, MaxTreeEntries: rf.maxTreeEntries}, true
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -187,7 +189,7 @@ func TestRemoteCommitAuditsTheDiffBeforeTheCommitRuns(t *testing.T) {
 		if decisions != 1 {
 			t.Errorf("decision records carrying the diff hash before the commit ran: %d", decisions)
 		}
-		_, serr := os.Stat(filepath.Join(rf.deps.DiffDir, patch.SHA256+".patch.gz"))
+		_, serr := os.Stat(filepath.Join(rf.hostDiffDir(), patch.SHA256+".patch.gz"))
 		sawStored = serr == nil
 	}
 	if _, err := rf.deps.RemoteCommit(bg(), rf.rsess, rf.args(c1, t2)); err != nil {
@@ -196,17 +198,19 @@ func TestRemoteCommitAuditsTheDiffBeforeTheCommitRuns(t *testing.T) {
 	if !sawStored {
 		t.Fatal("the diff was not in the store when the commit started")
 	}
-	got := readStoredDiff(t, rf.deps.DiffDir, patch.SHA256)
+	got := readStoredDiff(t, rf.hostDiffDir(), patch.SHA256)
 	sum := sha256.Sum256(got)
 	if !bytes.Equal(got, patch.Bytes) || hex.EncodeToString(sum[:]) != patch.SHA256 {
 		t.Fatal("stored diff differs from the computed one")
 	}
-	fi, err := os.Stat(filepath.Join(rf.deps.DiffDir, patch.SHA256+".patch.gz"))
+	fi, err := os.Stat(filepath.Join(rf.hostDiffDir(), patch.SHA256+".patch.gz"))
 	if err != nil || fi.Mode().Perm() != 0o600 {
 		t.Fatalf("diff file mode %v err %v", fi.Mode(), err)
 	}
-	if di, err := os.Stat(rf.deps.DiffDir); err != nil || di.Mode().Perm() != 0o700 {
-		t.Fatalf("diff dir mode %v err %v", di.Mode(), err)
+	for _, d := range []string{rf.hostDiffDir(), rf.deps.DiffDir} {
+		if di, err := os.Stat(d); err != nil || di.Mode().Perm() != 0o700 {
+			t.Fatalf("diff dir %s mode %v err %v", d, di.Mode(), err)
+		}
 	}
 	recs := rf.toolRecords(t, "git_commit")
 	last := recs[len(recs)-1]
@@ -326,9 +330,10 @@ func TestRemoteCommitRefusesAScratchRepoInsideAMappedRoot(t *testing.T) {
 	_, t1 := rf.commitSource(t, map[string]string{"a.txt": "one\n"})
 	rf.deps.AllRoots = func() []string { return []string{rf.scratchDir} }
 	_, err := rf.deps.RemoteCommit(bg(), rf.rsess, rf.args("", t1))
-	if err == nil || !strings.Contains(err.Error(), "reachable") {
+	if err == nil || err.Error() != "rejected: repository not available" {
 		t.Fatalf("err = %v", err)
 	}
+	rf.assertDeniedHost(t, "reachable")
 }
 
 func TestRemoteCommitWithoutScratchManager(t *testing.T) {
@@ -352,7 +357,7 @@ func (rf *remoteFx) hostHook(t *testing.T, event string) string {
 
 func TestRemoteCommitRunsTheHostsGlobalHookWhenConfigured(t *testing.T) {
 	rf := newRemoteFixture(t, 0)
-	rf.cfg.GitHooks = "host"
+	rf.inheritHostHooks()
 	logPath := rf.hostHook(t, "pre-commit")
 	_, t1 := rf.commitSource(t, map[string]string{"a.txt": "one\n"})
 	if _, err := rf.deps.RemoteCommit(bg(), rf.rsess, rf.args("", t1)); err != nil {
@@ -406,7 +411,7 @@ func TestRemoteCommitPerHostInheritKeepsTheGlobalSetting(t *testing.T) {
 
 func TestRemoteCommitIgnoresTheHostsGlobalAttributesFile(t *testing.T) {
 	rf := newRemoteFixture(t, 0)
-	rf.cfg.GitHooks = "host"
+	rf.inheritHostHooks()
 	marker := filepath.Join(rf.root, "attr-ran")
 	tools := filepath.Join(rf.root, "tools")
 	conv := filepath.Join(tools, "conv.sh")
@@ -426,7 +431,7 @@ func TestRemoteCommitIgnoresTheHostsGlobalAttributesFile(t *testing.T) {
 
 func TestRemoteCommitRefusesACommitMessageRewrittenByAHook(t *testing.T) {
 	rf := newRemoteFixture(t, 0)
-	rf.cfg.GitHooks = "host"
+	rf.inheritHostHooks()
 	tools := filepath.Join(rf.root, "tools")
 	hook := filepath.Join(tools, "hook.sh")
 	mustWrite(t, hook, "#!/bin/sh\necho 'Signed-off-by: someone' >> \"$1\"\n", 0o755)
@@ -459,7 +464,7 @@ func TestRemoteCommitAcceptsGitsWhitespaceCleanupOfTheMessage(t *testing.T) {
 
 func TestRemoteCommitFailingHostHookAbortsTheCommit(t *testing.T) {
 	rf := newRemoteFixture(t, 0)
-	rf.cfg.GitHooks = "host"
+	rf.inheritHostHooks()
 	tools := filepath.Join(rf.root, "tools")
 	hook := filepath.Join(tools, "hook.sh")
 	mustWrite(t, hook, "#!/bin/sh\necho policy says no >&2\nexit 1\n", 0o755)
@@ -479,6 +484,9 @@ func TestRemoteCommitNeverRunsHooksFromTheUploadedTree(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			rf := newRemoteFixture(t, 0)
 			rf.cfg.GitHooks = mode
+			if mode == "host" {
+				rf.inheritHostHooks()
+			}
 			rf.cfg.RepoConfigAllow = []string{"*"}
 			marker := filepath.Join(rf.root, "pwned")
 			logPath := rf.hostHook(t, "pre-commit")
@@ -520,7 +528,7 @@ func (rf *remoteFx) assertDeniedHost(t *testing.T, want string) {
 
 func TestRemoteCommitCopiesAllowedRepoConfigToTheHostHook(t *testing.T) {
 	rf := newRemoteFixture(t, 0)
-	rf.cfg.GitHooks = "host"
+	rf.inheritHostHooks()
 	rf.cfg.RepoConfigAllow = []string{"pushrules.*"}
 	tools := filepath.Join(rf.root, "tools")
 	logPath := filepath.Join(tools, "log")
@@ -620,5 +628,59 @@ func TestRemoteCommitRefusesHostileURLsBeforeAnythingIsAudited(t *testing.T) {
 	}
 	if raw, err := os.ReadFile(rf.auditP); err != nil || strings.Contains(string(raw), "s3cret") {
 		t.Fatalf("a secret reached the audit file (%v)", err)
+	}
+}
+
+func TestRemoteCommitDeniedByPolicyKeepsRuleAndPolicyFactsAndStoresNoDiff(t *testing.T) {
+	rf := newRemoteFixture(t, 0)
+	rf.prependRules(t, "  - name: other host\n    tier: deny\n    match:\n      tools:\n        git_commit:\n          facts:\n            session_host: example-host\n")
+	_, t1 := rf.commitSource(t, map[string]string{"a.txt": "one\n"})
+	_, err := rf.deps.RemoteCommit(bg(), rf.rsess, rf.args("", t1))
+	if err == nil || !strings.HasPrefix(err.Error(), "denied by policy") {
+		t.Fatalf("err = %v, want a denied by policy refusal", err)
+	}
+	r := rf.lastRecord(t, "git_commit")
+	if r.Phase != "decision" || r.Decision != "denied" || r.Rule != "other host" {
+		t.Fatalf("record = %+v", r)
+	}
+	if len(r.PolicyFacts) == 0 || r.PolicyFacts["session_host"] != "example-host" {
+		t.Fatalf("policy facts = %v", r.PolicyFacts)
+	}
+	if r.Facts["diff_sha256"] != "" || r.Facts["tree"] != t1 {
+		t.Fatalf("facts = %v", r.Facts)
+	}
+	if files, _ := os.ReadDir(rf.hostDiffDir()); len(files) != 0 {
+		t.Fatalf("diff stored for a denied call: %v", files)
+	}
+}
+
+func TestRemoteCommitLeavesNoWorkTreeBehind(t *testing.T) {
+	rf := newRemoteFixture(t, 0)
+	_, t1 := rf.commitSource(t, map[string]string{"a.txt": "one\n", "d/b.txt": "b\n"})
+	if _, err := rf.deps.RemoteCommit(bg(), rf.rsess, rf.args("", t1)); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(rf.repo.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != ".git" {
+		t.Fatalf("work tree left on disk: %v", entries)
+	}
+}
+
+func TestRemoteCommitQuotaRefusalStoresNoDiff(t *testing.T) {
+	rf := newRemoteFixture(t, 0)
+	rf.maxTreeEntries = 1
+	_, t1 := rf.commitSource(t, map[string]string{"a.txt": "one\n", "b.txt": "two\n"})
+	_, err := rf.deps.RemoteCommit(bg(), rf.rsess, rf.args("", t1))
+	if err == nil || !strings.Contains(err.Error(), msgQuota) {
+		t.Fatalf("err = %v", err)
+	}
+	if files, _ := os.ReadDir(rf.hostDiffDir()); len(files) != 0 {
+		t.Fatalf("diff stored for a quota-refused call: %v", files)
+	}
+	if rf.runner.n.Load() != 0 {
+		t.Fatal("git ran")
 	}
 }

@@ -77,7 +77,7 @@ func startE2E(t *testing.T, before func(dir, rules string)) *e2e {
 	}
 	state := filepath.Join(privateDir(t), "proxy")
 	ctx := context.Background()
-	if _, err := remoteproxy.Enroll(ctx, nil, "http://"+addrs.Hosts, add.Token, "example-host", state); err != nil {
+	if _, err := remoteproxy.Enroll(ctx, nil, "http://"+addrs.Hosts, add.Token, "example-host", state, add.ServerKeySHA256); err != nil {
 		t.Fatal(err)
 	}
 	id, err := remoteproxy.LoadIdentity(state)
@@ -170,7 +170,7 @@ func TestRemoteCommitSeesTheRootsOfLocalSessions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.State != hostproto.StateFailed || !strings.Contains(st.Error, "reachable") {
+	if st.State != hostproto.StateFailed || st.Error != "rejected: repository not available" {
 		t.Fatalf("a scratch repo inside a local session root was signed: %+v", st)
 	}
 }

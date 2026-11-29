@@ -132,6 +132,9 @@ func (rw *rworld) overrides() []cfgOverride {
 			if c.maxDiffKiB > 0 {
 				h["max_diff_kib"] = c.maxDiffKiB
 			}
+			if c.gitHooks == "host" {
+				h["git_hooks"] = "inherit"
+			}
 			return h
 		}
 		m["remote_hosts"] = map[string]any{
@@ -188,7 +191,7 @@ func (rw *rworld) enroll(t *testing.T, s *server, name string) *rhost {
 	}
 	rw.remember(add.Token)
 	state := filepath.Join(rw.root, "proxy-"+name)
-	if _, err := remoteproxy.Enroll(context.Background(), nil, "http://"+s.addrs.Hosts, add.Token, name, state); err != nil {
+	if _, err := remoteproxy.Enroll(context.Background(), nil, "http://"+s.addrs.Hosts, add.Token, name, state, add.ServerKeySHA256); err != nil {
 		t.Fatalf("enroll %s: %v", name, err)
 	}
 	id, err := remoteproxy.LoadIdentity(state)
@@ -437,7 +440,11 @@ func (rw *rworld) verify(t *testing.T, repo, sha, wantName, wantEmail string) {
 
 func (rw *rworld) diffFile(t *testing.T, sha string) string {
 	t.Helper()
-	f, err := os.Open(filepath.Join(rw.stateDir, "diffs", sha+".patch.gz"))
+	matches, _ := filepath.Glob(filepath.Join(rw.stateDir, "diffs", "*", sha+".patch.gz"))
+	if len(matches) != 1 {
+		t.Fatalf("diff store: %d files for %s under diffs/<host>/", len(matches), sha)
+	}
+	f, err := os.Open(matches[0])
 	if err != nil {
 		t.Fatalf("diff store: %v", err)
 	}

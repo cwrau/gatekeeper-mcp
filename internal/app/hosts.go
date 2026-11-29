@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/cwrau/gatekeeper-mcp/internal/admin"
+	"github.com/cwrau/gatekeeper-mcp/internal/gate"
 	"github.com/cwrau/gatekeeper-mcp/internal/hostlink"
 	"github.com/cwrau/gatekeeper-mcp/internal/mcpserver"
 	"github.com/cwrau/gatekeeper-mcp/internal/policy"
@@ -30,19 +32,51 @@ func scratchConfig(cfg *policy.Config, host string) scratch.Config {
 	if h.MaxRepos == 0 {
 		h.MaxRepos = policy.DefaultMaxRepos
 	}
-	c := scratch.Config{
-		Dir:            h.ScratchDir,
-		MaxUploadBytes: int64(h.MaxUploadMiB) << 20,
-		MaxDiffBytes:   int64(h.MaxDiffKiB) << 10,
-		MaxRepos:       int(h.MaxRepos),
+	if h.MaxScratchMiB == 0 {
+		h.MaxScratchMiB = policy.DefaultMaxScratchMiB
 	}
-	if c.Dir == "" {
-		c.Dir = filepath.Join(stateDir(cfg), "scratch")
+	c := scratch.Config{
+		Dir:             h.ScratchDir,
+		MaxUploadBytes:  int64(h.MaxUploadMiB) << 20,
+		MaxDiffBytes:    int64(h.MaxDiffKiB) << 10,
+		MaxRepos:        int(h.MaxRepos),
+		MaxScratchBytes: int64(h.MaxScratchMiB) << 20,
 	}
 	for _, r := range h.ScratchRules {
 		c.Rules = append(c.Rules, scratch.Rule{Match: r.Regexp(), Dir: r.Dir})
 	}
 	return c
+}
+
+func (a *app) hostRates(host string) hostlink.HostRates {
+	h := a.policy().RemoteHosts[host]
+	return hostlink.HostRates{CallsPerMinute: int(h.CallsPerMinute), DailyUploadBytes: int64(h.MaxUploadMiBPerDay) << 20}
+}
+
+func (a *app) limitGate(g *gate.Gate) {
+	g.HostTier2PerMinute = func(host string) int { return int(a.policy().RemoteHosts[host].Tier2PerMinute) }
+	g.HostMaxPending = func(host string) int { return int(a.policy().RemoteHosts[host].MaxPending) }
+}
+
+func (a *app) diffStoreBytes(host string) int64 {
+	return int64(a.policy().RemoteHosts[host].MaxDiffStoreMiB) << 20
+}
+
+func (a *app) pruneHostScratch(host string) (int, int, error) {
+	if a.scratch == nil {
+		return 0, 0, admin.ErrNotEnabled
+	}
+	res, err := a.scratch.PruneHost(host)
+	if errors.Is(err, scratch.ErrUnknownHost) {
+		err = admin.ErrUnknownHost
+	}
+	return res.Removed, res.Busy, err
+}
+
+func warnClientIPHeader(cfg *policy.Config) {
+	if cfg.Listen.Hosts != "" && cfg.Approval.ClientIPHeader == "" {
+		slog.Warn("listen.hosts is set but approval.client_ip_header is empty: behind a tunnel every enrollment request shares one client address, so per-address enrollment limits cannot tell hosts apart; set approval.client_ip_header (for example CF-Connecting-IP)")
+	}
 }
 
 func hostProcessLimit(cfg *policy.Config, host string) int {
@@ -60,7 +94,7 @@ func (a *app) sessionHost(id string) (string, bool) {
 }
 
 func scratchDirs(cfg *policy.Config) []string {
-	dirs := []string{filepath.Join(stateDir(cfg), "scratch")}
+	var dirs []string
 	for _, h := range cfg.RemoteHosts {
 		if h.ScratchDir != "" {
 			dirs = append(dirs, h.ScratchDir)
@@ -109,7 +143,10 @@ func (a *app) startHostLink(cfg *policy.Config, deps *tools.Deps, addr string, b
 		return nil, fmt.Errorf("scratch repositories: %w", err)
 	}
 	deps.Scratch = mgr
+	a.scratch = mgr
 	deps.DiffDir = diffDir(cfg)
+	deps.DiffStoreBytes = a.diffStoreBytes
+	warnClientIPHeader(cfg)
 	srv, err := hostlink.New(hostlink.Options{
 		Store: a.sessions, Committer: deps, PRs: deps, Upstreams: mcpserver.NewUpstreams(deps, a.sessions, a.pool),
 		OnRevoke: a.onHostSessionRevoked, Scratch: mgr, UploadDir: filepath.Join(hostlinkDir(cfg), "uploads"),
@@ -122,6 +159,7 @@ func (a *app) startHostLink(cfg *policy.Config, deps *tools.Deps, addr string, b
 				MaxSessions:    int(h.MaxSessions),
 			}
 		},
+		Rates:           a.hostRates,
 		ApprovalTimeout: func() time.Duration { return cfg.Approval.Timeout },
 		Profile:         func(host string) string { return a.policy().RemoteHosts[host].Profile },
 	})

@@ -40,6 +40,7 @@ type Client interface {
 	Sessions() ([]admin.SessionView, error)
 	Revoke(id string) error
 	AddHost(name string) (admin.HostAddResponse, error)
+	ServerKey() (admin.ServerKeyResponse, error)
 	Hosts() ([]admin.HostView, error)
 	RevokeHost(name string) error
 	Pending() ([]admin.PendingView, error)
@@ -48,6 +49,7 @@ type Client interface {
 	Upstreams(id string) ([]admin.UpstreamView, error)
 	SetHostUpstreams(name string, defs map[string]json.RawMessage) ([]admin.UpstreamView, error)
 	HostUpstreams(name string) ([]admin.UpstreamView, error)
+	PruneHost(name string) (admin.HostPruneResponse, error)
 }
 
 // Env is everything the CLI touches outside its arguments.
@@ -71,16 +73,18 @@ const usageText = `usage:
   gatekeeper session register [-socket S] -label L [-profile P] [-expires 24h] -map CONTAINER=HOST [-map ...]
   gatekeeper session list [-socket S]
   gatekeeper session revoke [-socket S] ID
-  gatekeeper host add [-socket S] NAME                       (prints the one-shot enrollment token as JSON, once)
+  gatekeeper host add [-socket S] NAME                       (prints the one-shot enrollment token and the server key fingerprint as JSON, once)
+  gatekeeper host server-key [-socket S]                     (prints the server key fingerprint a remote host pins at enrollment)
   gatekeeper host list [-socket S]
   gatekeeper host revoke [-socket S] [-yes] NAME            (ends all sessions of the host; the name stays taken)
+  gatekeeper host prune [-socket S] NAME                    (deletes the host's scratch repositories, a cache; signed-commit records and stored diffs stay)
   gatekeeper host upstreams set [-socket S] [-f FILE] NAME  (the host's upstream catalog as JSON on stdin or in FILE; remote sessions pick entries by name)
   gatekeeper host upstreams list [-socket S] NAME
-  gatekeeper remote enroll -url URL -token T -host NAME [-state-dir D]   (on a remote host: one-shot enrollment with the main gatekeeper)
+  gatekeeper remote enroll -url URL -token T -host NAME -server-key-sha256 HEX [-state-dir D]   (on a remote host: one-shot enrollment with the main gatekeeper, pinning its server key)
   gatekeeper remote session register [-state-dir D] [-label L] [-expires 24h] -map CONTAINER=HOST [-map ...] [-upstream NAME ...]
   gatekeeper remote session list [-state-dir D]
   gatekeeper remote session revoke [-state-dir D] ID
-  gatekeeper remote serve -listen 127.0.0.1:PORT [-state-dir D] [-repo-config-allow GLOB ...]   (MCP endpoint for sandboxes on this host)
+  gatekeeper remote serve -listen 127.0.0.1:PORT [-state-dir D] [-repo-config-allow GLOB ...] [-verify-gnupghome DIR | -verify-ssh-signers FILE]   (MCP endpoint for sandboxes on this host)
   gatekeeper upstream set [-socket S] [-f FILE] SESSION     (definitions as JSON on stdin or in FILE)
   gatekeeper upstream list [-socket S] SESSION
   gatekeeper pending [-socket S]
@@ -633,8 +637,12 @@ func hostCmd(args []string, env Env) error {
 		return hostAdd(args[1:], env)
 	case "list":
 		return hostList(args[1:], env)
+	case "server-key":
+		return hostServerKey(args[1:], env)
 	case "revoke":
 		return hostRevoke(args[1:], env)
+	case "prune":
+		return hostPrune(args[1:], env)
 	case "upstreams":
 		return hostUpstreamsCmd(args[1:], env)
 	}
@@ -657,6 +665,27 @@ func hostAdd(args []string, env Env) error {
 		return err
 	}
 	resp, err := c.AddHost(name)
+	if err != nil {
+		return err
+	}
+	return writeJSON(env.Stdout, resp)
+}
+
+func hostServerKey(args []string, env Env) error {
+	fs := newFlags("host server-key")
+	dial := adminFlags(fs, env)
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 0 {
+		return usageErr("host server-key takes no arguments")
+	}
+	c, err := dial()
+	if err != nil {
+		return err
+	}
+	resp, err := c.ServerKey()
 	if err != nil {
 		return err
 	}

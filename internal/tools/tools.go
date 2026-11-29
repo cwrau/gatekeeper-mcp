@@ -77,6 +77,8 @@ type Deps struct {
 	OnTamper func(sess session.Session, reason string)
 	Scratch  *scratch.Manager
 	DiffDir  string
+
+	DiffStoreBytes func(host string) int64
 }
 
 type CommitInput struct {

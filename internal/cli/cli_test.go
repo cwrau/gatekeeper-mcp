@@ -63,7 +63,7 @@ func (f *fakeClient) Upstreams(id string) ([]admin.UpstreamView, error) {
 
 func (f *fakeClient) AddHost(name string) (admin.HostAddResponse, error) {
 	f.calls = append(f.calls, "add-host "+name)
-	return admin.HostAddResponse{Name: name, Token: tokenV}, f.err
+	return admin.HostAddResponse{Name: name, Token: tokenV, ServerKeySHA256: fingerprintV}, f.err
 }
 
 func (f *fakeClient) Hosts() ([]admin.HostView, error) {

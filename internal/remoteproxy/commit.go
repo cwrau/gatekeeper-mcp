@@ -61,6 +61,7 @@ type Committer struct {
 	Roots   func() []string
 
 	ConfigAllow []string
+	Verify      remotegit.Verifier
 }
 
 func checkMessage(s string) error {
@@ -255,7 +256,7 @@ func (c *Committer) commit(ctx context.Context, sess Session, in CommitInput) (s
 	if st.Output == nil || len(st.Output.CommitObject) == 0 {
 		return "", repo, errBadResponse
 	}
-	sha, err := remotegit.Adopt(ctx, c.Git, repo, snap, st.Output.CommitObject, snap.Branch)
+	sha, err := remotegit.AdoptVerified(ctx, c.Git, repo, snap, st.Output.CommitObject, snap.Branch, c.Verify)
 	if err != nil {
 		return "", repo, err
 	}

@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cwrau/gatekeeper-mcp/internal/hostauth"
 	"github.com/cwrau/gatekeeper-mcp/internal/hostproto"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
 )
@@ -23,6 +24,9 @@ import (
 func enrollServer(t *testing.T, status int, got *hostproto.EnrollRequest) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if serveServerKey(w, r) {
+			return
+		}
 		if r.URL.Path != hostproto.PathEnroll || r.Method != http.MethodPost {
 			http.NotFound(w, r)
 			return
@@ -33,6 +37,11 @@ func enrollServer(t *testing.T, status int, got *hostproto.EnrollRequest) *httpt
 		if got != nil {
 			json.NewDecoder(r.Body).Decode(got)
 		}
+		if status == http.StatusOK {
+			body, _ := json.Marshal(hostauth.EnrollResponse{ServerKey: base64.StdEncoding.EncodeToString(testServerPub)})
+			signedReply(w, r, testServerPriv, status, body)
+			return
+		}
 		w.WriteHeader(status)
 	}))
 	t.Cleanup(srv.Close)
@@ -41,9 +50,9 @@ func enrollServer(t *testing.T, status int, got *hostproto.EnrollRequest) *httpt
 
 func TestEnrollWritesPrivateIdentity(t *testing.T) {
 	var got hostproto.EnrollRequest
-	srv := enrollServer(t, 204, &got)
+	srv := enrollServer(t, 200, &got)
 	dir := filepath.Join(t.TempDir(), "state")
-	res, err := Enroll(context.Background(), nil, srv.URL, "tok", testHost, dir)
+	res, err := Enroll(context.Background(), nil, srv.URL, "tok", testHost, dir, testFingerprint)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,13 +96,13 @@ func assertMode(t *testing.T, path string, want os.FileMode) {
 }
 
 func TestEnrollRefusesToOverwrite(t *testing.T) {
-	srv := enrollServer(t, 204, nil)
+	srv := enrollServer(t, 200, nil)
 	dir := filepath.Join(t.TempDir(), "state")
-	if _, err := Enroll(context.Background(), nil, srv.URL, "tok", testHost, dir); err != nil {
+	if _, err := Enroll(context.Background(), nil, srv.URL, "tok", testHost, dir, testFingerprint); err != nil {
 		t.Fatal(err)
 	}
 	before, _ := os.ReadFile(filepath.Join(dir, KeyFile))
-	_, err := Enroll(context.Background(), nil, srv.URL, "tok2", "other-host", dir)
+	_, err := Enroll(context.Background(), nil, srv.URL, "tok2", "other-host", dir, testFingerprint)
 	if !errors.Is(err, ErrExists) {
 		t.Fatalf("err = %v", err)
 	}
@@ -106,7 +115,7 @@ func TestEnrollRefusesToOverwrite(t *testing.T) {
 func TestEnrollFailureRemovesKey(t *testing.T) {
 	srv := enrollServer(t, 403, nil)
 	dir := filepath.Join(t.TempDir(), "state")
-	if _, err := Enroll(context.Background(), nil, srv.URL, "tok", testHost, dir); err == nil {
+	if _, err := Enroll(context.Background(), nil, srv.URL, "tok", testHost, dir, testFingerprint); err == nil {
 		t.Fatal("expected failure")
 	}
 	if _, err := LoadIdentity(dir); !errors.Is(err, ErrNotEnrolled) {
@@ -115,11 +124,11 @@ func TestEnrollFailureRemovesKey(t *testing.T) {
 }
 
 func TestEnrollUnreachableRemovesKey(t *testing.T) {
-	srv := enrollServer(t, 204, nil)
+	srv := enrollServer(t, 200, nil)
 	url := srv.URL
 	srv.Close()
 	dir := filepath.Join(t.TempDir(), "state")
-	_, err := Enroll(context.Background(), nil, url, "tok", testHost, dir)
+	_, err := Enroll(context.Background(), nil, url, "tok", testHost, dir, testFingerprint)
 	if !errors.Is(err, ErrUnreachable) {
 		t.Fatalf("err = %v", err)
 	}
@@ -154,7 +163,7 @@ func TestValidateURL(t *testing.T) {
 
 func TestEnrollRejectsPlainHTTPToRemoteHost(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "state")
-	if _, err := Enroll(context.Background(), nil, "http://gk.example.com", "tok", testHost, dir); err == nil {
+	if _, err := Enroll(context.Background(), nil, "http://gk.example.com", "tok", testHost, dir, testFingerprint); err == nil {
 		t.Fatal("plain http accepted")
 	}
 	if _, err := os.Stat(dir); err == nil {
@@ -163,33 +172,33 @@ func TestEnrollRejectsPlainHTTPToRemoteHost(t *testing.T) {
 }
 
 func TestEnrollRejectsBadHostAndToken(t *testing.T) {
-	srv := enrollServer(t, 204, nil)
+	srv := enrollServer(t, 200, nil)
 	dir := filepath.Join(t.TempDir(), "state")
 	for _, host := range []string{"", "Bad", "a/b", strings.Repeat("a", 40)} {
-		if _, err := Enroll(context.Background(), nil, srv.URL, "tok", host, dir); err == nil {
+		if _, err := Enroll(context.Background(), nil, srv.URL, "tok", host, dir, testFingerprint); err == nil {
 			t.Errorf("host %q accepted", host)
 		}
 	}
-	if _, err := Enroll(context.Background(), nil, srv.URL, "", testHost, dir); err == nil {
+	if _, err := Enroll(context.Background(), nil, srv.URL, "", testHost, dir, testFingerprint); err == nil {
 		t.Error("empty token accepted")
 	}
 }
 
 func TestEnrollRefusesLooseStateDir(t *testing.T) {
-	srv := enrollServer(t, 204, nil)
+	srv := enrollServer(t, 200, nil)
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Enroll(context.Background(), nil, srv.URL, "tok", testHost, dir); err == nil {
+	if _, err := Enroll(context.Background(), nil, srv.URL, "tok", testHost, dir, testFingerprint); err == nil {
 		t.Fatal("loose state dir accepted")
 	}
 }
 
 func TestLoadIdentityRefusesLooseKey(t *testing.T) {
-	srv := enrollServer(t, 204, nil)
+	srv := enrollServer(t, 200, nil)
 	dir := filepath.Join(t.TempDir(), "state")
-	if _, err := Enroll(context.Background(), nil, srv.URL, "tok", testHost, dir); err != nil {
+	if _, err := Enroll(context.Background(), nil, srv.URL, "tok", testHost, dir, testFingerprint); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chmod(filepath.Join(dir, KeyFile), 0o644); err != nil {

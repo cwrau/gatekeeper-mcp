@@ -3,6 +3,7 @@ package remoteproxy
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -25,6 +26,7 @@ import (
 var (
 	ErrUnreachable = errors.New("main gatekeeper unreachable, retry later")
 	ErrPollTimeout = errors.New("main gatekeeper did not finish the call in time")
+	ErrUnverified  = errors.New("main gatekeeper response could not be verified")
 )
 
 type StatusError struct {
@@ -87,6 +89,7 @@ func defaultHTTPClient() *http.Client {
 type Client struct {
 	BaseURL         string
 	Signer          hostauth.Signer
+	ServerKey       ed25519.PublicKey
 	HTTP            *http.Client
 	ChunkSize       int
 	PollWait        time.Duration
@@ -101,7 +104,7 @@ type Client struct {
 }
 
 func NewClient(id Identity) *Client {
-	return &Client{BaseURL: id.URL, Signer: hostauth.Signer{Host: id.Host, Key: id.Key}}
+	return &Client{BaseURL: id.URL, Signer: hostauth.Signer{Host: id.Host, Key: id.Key}, ServerKey: id.ServerKey}
 }
 
 func (c *Client) httpc() *http.Client {
@@ -127,7 +130,7 @@ func orInt(v, def int) int {
 
 func transient(code int) bool {
 	switch code {
-	case 502, 503, 504, 524, 530, 1033:
+	case 502, 503, 504, 524, 530:
 		return true
 	}
 	return false
@@ -159,13 +162,36 @@ func (c *Client) do(ctx context.Context, method, path string, body []byte, conte
 	if len(data) > maxResponseBytes {
 		return nil, errors.New("main gatekeeper response too large")
 	}
+	signed, err := c.verified(req, resp, data)
+	if err != nil {
+		return nil, err
+	}
 	switch {
+	case !signed && resp.StatusCode == http.StatusUnauthorized,
+		!signed && resp.StatusCode >= 300 && resp.StatusCode < 400:
+		return nil, &StatusError{Code: resp.StatusCode}
+	case !signed && transient(resp.StatusCode):
+		return nil, fmt.Errorf("%w (HTTP %d)", ErrUnreachable, resp.StatusCode)
+	case !signed:
+		return nil, ErrUnverified
 	case resp.StatusCode/100 == 2:
 		return data, nil
-	case transient(resp.StatusCode):
-		return nil, fmt.Errorf("%w (HTTP %d)", ErrUnreachable, resp.StatusCode)
 	}
 	return nil, &StatusError{Code: resp.StatusCode, Message: serverMessage(data)}
+}
+
+func (c *Client) verified(req *http.Request, resp *http.Response, data []byte) (bool, error) {
+	sigs := resp.Header.Values(hostauth.HeaderRespSig)
+	if len(sigs) == 0 {
+		if len(c.ServerKey) != ed25519.PublicKeySize {
+			return false, ErrUnverified
+		}
+		return false, nil
+	}
+	if len(sigs) != 1 || hostauth.VerifyResponse(c.ServerKey, req, resp.StatusCode, data, sigs[0]) != nil {
+		return false, ErrUnverified
+	}
+	return true, nil
 }
 
 func (c *Client) backoff(ctx context.Context, attempt int) error {

@@ -29,14 +29,16 @@ type upload struct {
 	id, host, repoID, repoURL, dir string
 	created                        time.Time
 
-	mu    sync.Mutex
-	sizes map[int]int64
-	busy  bool
-	gone  bool
+	mu      sync.Mutex
+	sizes   map[int]int64
+	charged map[int]int64
+	busy    bool
+	gone    bool
 }
 
 type doneUpload struct {
 	host, repoID, repoURL string
+	bundleSHA             string
 	at                    time.Time
 }
 
@@ -64,6 +66,14 @@ func repoURLParam(r *http.Request) (string, string) {
 }
 
 func (s *Server) repoUnavailable(w http.ResponseWriter, host string, err error) {
+	if errors.Is(err, scratch.ErrQuotaExceeded) {
+		writeError(w, http.StatusInsufficientStorage, msgQuota)
+		return
+	}
+	if errors.Is(err, scratch.ErrNoIdentity) {
+		writeError(w, http.StatusUnprocessableEntity, scratch.ErrNoIdentity.Error())
+		return
+	}
 	if errors.Is(err, scratch.ErrTooManyRepos) {
 		writeError(w, http.StatusTooManyRequests, "too many repositories for this host: ask the operator to raise max_repos or clean up")
 		return
@@ -72,26 +82,33 @@ func (s *Server) repoUnavailable(w http.ResponseWriter, host string, err error) 
 	writeError(w, http.StatusUnprocessableEntity, "repository not available")
 }
 
-func (s *Server) checkUploadMatch(host string, args hostproto.CommitArgs) (int, string) {
+func (s *Server) takeUpload(host string, args hostproto.CommitArgs) (doneUpload, int, string) {
 	if args.UploadID == "" {
-		return 0, ""
+		return doneUpload{}, http.StatusBadRequest, "upload_id is required: upload the objects first"
 	}
 	if !hostproto.ValidUploadID(args.UploadID) {
-		return http.StatusBadRequest, "invalid upload_id"
+		return doneUpload{}, http.StatusBadRequest, "invalid upload_id"
 	}
 	s.umu.Lock()
+	defer s.umu.Unlock()
 	d, ok := s.done[args.UploadID]
-	s.umu.Unlock()
 	if !ok || d.host != host {
-		return http.StatusUnprocessableEntity, "unknown upload: upload the objects again"
+		return doneUpload{}, http.StatusUnprocessableEntity, "unknown upload: upload the objects again"
 	}
 	if d.repoID != args.RepoID {
-		return http.StatusUnprocessableEntity, "repo_id differs from the one the upload was created with"
+		return doneUpload{}, http.StatusUnprocessableEntity, "repo_id differs from the one the upload was created with"
 	}
 	if d.repoURL != args.RepoURL {
-		return http.StatusUnprocessableEntity, "repo_url differs from the one the upload was created with"
+		return doneUpload{}, http.StatusUnprocessableEntity, "repo_url differs from the one the upload was created with"
 	}
-	return 0, ""
+	delete(s.done, args.UploadID)
+	return d, 0, ""
+}
+
+func (s *Server) restoreUpload(id string, d doneUpload) {
+	s.umu.Lock()
+	defer s.umu.Unlock()
+	s.done[id] = d
 }
 
 func (s *Server) have(w http.ResponseWriter, r *http.Request, host string, _ []byte) {
@@ -124,6 +141,10 @@ func (s *Server) createUpload(w http.ResponseWriter, r *http.Request, host strin
 		writeError(w, http.StatusBadRequest, cmp.Or(problem, "invalid repository"))
 		return
 	}
+	if !s.rates.allow("upload", host, s.ratesFor(host).UploadsPerMinute, uploadBurst) {
+		writeError(w, http.StatusTooManyRequests, msgHostRate)
+		return
+	}
 	if _, err := s.repoFor(host, repoID, repoURL); err != nil {
 		s.repoUnavailable(w, host, err)
 		return
@@ -153,14 +174,14 @@ func (s *Server) createUpload(w http.ResponseWriter, r *http.Request, host strin
 		}
 		if err == nil {
 			s.uploads[id] = &upload{id: id, host: host, repoID: repoID, repoURL: repoURL, dir: dir,
-				created: s.o.Now(), sizes: map[int]int64{}}
+				created: s.o.Now(), sizes: map[int]int64{}, charged: map[int]int64{}}
 			s.umu.Unlock()
 			writeJSON(w, http.StatusCreated, hostproto.UploadCreateResponse{UploadID: id})
 			return
 		}
 	}
 	s.umu.Unlock()
-	writeError(w, http.StatusInternalServerError, "internal error")
+	writeError(w, http.StatusInternalServerError, msgStoreUpload)
 }
 
 func (s *Server) ownUpload(host, id string) (*upload, bool) {
@@ -238,10 +259,22 @@ func (s *Server) putChunk(w http.ResponseWriter, r *http.Request, host string, b
 		writeError(w, http.StatusRequestEntityTooLarge, "upload exceeds the size limit")
 		return
 	}
+	if extra := int64(len(body)) - u.charged[n]; extra > 0 {
+		if err := s.o.Scratch.ChargeUpload(host, extra, s.ratesFor(host).DailyUploadBytes); err != nil {
+			if errors.Is(err, scratch.ErrDailyLimit) {
+				writeError(w, http.StatusTooManyRequests, msgDailyUpload)
+				return
+			}
+			slog.Warn("hostlink upload counter failed", "host", host, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		u.charged[n] += extra
+	}
 	tmp := filepath.Join(u.dir, ".tmp-"+strconv.Itoa(n))
 	if err := os.WriteFile(tmp, body, 0o600); err != nil {
 		_ = os.Remove(tmp)
-		writeError(w, http.StatusInternalServerError, "internal error")
+		writeError(w, http.StatusInternalServerError, msgStoreUpload)
 		return
 	}
 	if err := os.Rename(tmp, filepath.Join(u.dir, strconv.Itoa(n))); err != nil {
@@ -288,7 +321,7 @@ func (s *Server) commitUpload(w http.ResponseWriter, r *http.Request, host strin
 		return
 	}
 	s.umu.Lock()
-	s.done[u.id] = doneUpload{host: host, repoID: u.repoID, repoURL: u.repoURL, at: s.o.Now()}
+	s.done[u.id] = doneUpload{host: host, repoID: u.repoID, repoURL: u.repoURL, bundleSHA: req.SHA256, at: s.o.Now()}
 	s.umu.Unlock()
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -326,7 +359,7 @@ func (s *Server) assembleAndImport(ctx context.Context, host string, u *upload, 
 	bundle := filepath.Join(u.dir, "bundle")
 	f, err := os.OpenFile(bundle, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
-		return http.StatusInternalServerError, "internal error"
+		return http.StatusInternalServerError, msgStoreUpload
 	}
 	h := sha256.New()
 	copyErr := func() error {
@@ -347,7 +380,7 @@ func (s *Server) assembleAndImport(ctx context.Context, host string, u *upload, 
 	}()
 	if copyErr != nil {
 		slog.Warn("hostlink upload assembly failed", "host", host, "error", copyErr)
-		return http.StatusInternalServerError, "internal error"
+		return http.StatusInternalServerError, msgStoreUpload
 	}
 	if hex.EncodeToString(h.Sum(nil)) != req.SHA256 {
 		return http.StatusUnprocessableEntity, "sha256 does not match the uploaded data"
@@ -355,10 +388,19 @@ func (s *Server) assembleAndImport(ctx context.Context, host string, u *upload, 
 	repo, err := s.repoFor(host, u.repoID, u.repoURL)
 	if err != nil {
 		slog.Warn("hostlink repository unavailable", "host", host, "error", err)
+		switch {
+		case errors.Is(err, scratch.ErrQuotaExceeded):
+			return http.StatusInsufficientStorage, msgQuota
+		case errors.Is(err, scratch.ErrNoIdentity):
+			return http.StatusUnprocessableEntity, scratch.ErrNoIdentity.Error()
+		}
 		return http.StatusUnprocessableEntity, "repository not available"
 	}
 	if err := repo.Import(ctx, bundle); err != nil {
 		slog.Warn("hostlink bundle rejected", "host", host, "error", err)
+		if errors.Is(err, scratch.ErrQuotaExceeded) {
+			return http.StatusInsufficientStorage, msgQuota
+		}
 		if errors.Is(err, scratch.ErrTooLarge) {
 			return http.StatusRequestEntityTooLarge, "upload exceeds the size limit"
 		}

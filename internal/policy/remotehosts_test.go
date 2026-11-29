@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -124,7 +125,7 @@ func TestRemoteHostResourceCaps(t *testing.T) {
 
 func TestRemoteHostGitHooks(t *testing.T) {
 	c := load(t, hostsBase+"remote_hosts:\n  h:\n    git_hooks: none\n  g:\n    git_hooks: inherit\n  i: {}\n")
-	if c.RemoteHosts["h"].GitHooks != "none" || c.RemoteHosts["g"].GitHooks != "inherit" || c.RemoteHosts["i"].GitHooks != "inherit" {
+	if c.RemoteHosts["h"].GitHooks != "none" || c.RemoteHosts["g"].GitHooks != "inherit" || c.RemoteHosts["i"].GitHooks != "none" {
 		t.Fatalf("%+v", c.RemoteHosts)
 	}
 }
@@ -136,4 +137,55 @@ func TestRemoteHostMaxProcesses(t *testing.T) {
 	}
 	loadErr(t, hostsBase+"remote_hosts:\n  h:\n    max_processes: -1\n", "max_processes")
 	loadErr(t, hostsBase+"remote_hosts:\n  h:\n    max_processes: 257\n", "max_processes")
+}
+
+func TestRemoteHostGitHooksDefaultIsNone(t *testing.T) {
+	c := load(t, hostsBase+"remote_hosts:\n  h: {}\n  g:\n    git_hooks: inherit\n")
+	if c.RemoteHosts["h"].GitHooks != "none" || c.RemoteHosts["g"].GitHooks != "inherit" {
+		t.Fatalf("%+v", c.RemoteHosts)
+	}
+}
+
+func TestRemoteHostQuotaAndRateKeys(t *testing.T) {
+	c := load(t, hostsBase+`
+remote_hosts:
+  h:
+    max_scratch_mib: 100
+    max_diff_store_mib: 50
+    max_upload_mib_per_day: 70
+    calls_per_minute: 30
+    tier2_per_minute: 4
+    max_pending: 2
+  g: {}
+`)
+	h, g := c.RemoteHosts["h"], c.RemoteHosts["g"]
+	if h.MaxScratchMiB != 100 || h.MaxDiffStoreMiB != 50 || h.MaxUploadMiBPerDay != 70 || h.CallsPerMinute != 30 || h.Tier2PerMinute != 4 || h.MaxPending != 2 {
+		t.Fatalf("%+v", h)
+	}
+	if g.MaxScratchMiB != 2048 || g.MaxDiffStoreMiB != 512 || g.MaxUploadMiBPerDay != 2048 || g.CallsPerMinute != 120 || g.Tier2PerMinute != 12 || g.MaxPending != 6 {
+		t.Fatalf("defaults: %+v", g)
+	}
+}
+
+func TestRemoteHostQuotaAndRateValidation(t *testing.T) {
+	for key, max := range map[string]int{
+		"max_scratch_mib": 65536, "max_diff_store_mib": 65536, "max_upload_mib_per_day": 65536,
+		"calls_per_minute": 6000, "tier2_per_minute": 600, "max_pending": 20,
+	} {
+		loadErr(t, hostsBase+fmt.Sprintf("remote_hosts:\n  h:\n    %s: -1\n", key), key)
+		loadErr(t, hostsBase+fmt.Sprintf("remote_hosts:\n  h:\n    %s: %d\n", key, max+1), key)
+		load(t, hostsBase+fmt.Sprintf("remote_hosts:\n  h:\n    %s: %d\n", key, max))
+	}
+}
+
+func TestRemoteHostScratchRuleMatchesTheWholeKey(t *testing.T) {
+	c := load(t, hostsBase+"remote_hosts:\n  h:\n    scratch_rules:\n      - match: 'a|ab'\n        dir: /x\n")
+	re := c.RemoteHosts["h"].ScratchRules[0].Regexp()
+	if !re.MatchString("a") || !re.MatchString("ab") || re.MatchString("abc") || re.MatchString("xa") {
+		t.Fatalf("rule is not anchored: %s", re)
+	}
+}
+
+func TestRemoteHostScratchRuleCannotBreakOutOfItsAnchors(t *testing.T) {
+	loadErr(t, hostsBase+"remote_hosts:\n  h:\n    scratch_rules:\n      - match: 'a)|(b'\n        dir: /x\n", "match")
 }

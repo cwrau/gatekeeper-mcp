@@ -28,11 +28,14 @@ const (
 )
 
 var (
-	ErrNothingToCommit = errors.New("nothing to commit: the index equals the base tree")
-	ErrBranchMoved     = errors.New("branch moved")
-	ErrInvalidCommit   = errors.New("invalid commit object")
-	ErrIndexChanged    = errors.New("the index changed since the snapshot")
-	ErrInvalidArgument = gitexec.ErrInvalidArgument
+	ErrNothingToCommit  = errors.New("nothing to commit: the index equals the base tree")
+	ErrBranchMoved      = errors.New("branch moved")
+	ErrInvalidCommit    = errors.New("invalid commit object")
+	ErrIndexChanged     = errors.New("the index changed since the snapshot")
+	ErrUnsigned         = errors.New("the commit object carries no signature")
+	ErrUnsignedCommit   = fmt.Errorf("%w: %w", ErrInvalidCommit, ErrUnsigned)
+	ErrSignatureInvalid = errors.New("the commit signature could not be verified")
+	ErrInvalidArgument  = gitexec.ErrInvalidArgument
 )
 
 type Snap struct {
@@ -199,7 +202,25 @@ func place(repo gitexec.Repo, tmp, out string) error {
 	return nil
 }
 
+type Verifier struct {
+	GnuPGHome         string
+	SSHAllowedSigners string
+}
+
+func (v Verifier) Enabled() bool { return v.GnuPGHome != "" || v.SSHAllowedSigners != "" }
+
+func (v Verifier) args(sha string) ([]string, []string) {
+	if v.SSHAllowedSigners != "" {
+		return []string{"-c", "gpg.format=ssh", "-c", "gpg.ssh.allowedSignersFile=" + v.SSHAllowedSigners, "verify-commit", sha}, nil
+	}
+	return []string{"-c", "gpg.format=openpgp", "verify-commit", sha}, []string{"GNUPGHOME=" + v.GnuPGHome}
+}
+
 func Adopt(ctx context.Context, r gitexec.Runner, repo gitexec.Repo, snap Snap, commitObject []byte, branch string) (string, error) {
+	return AdoptVerified(ctx, r, repo, snap, commitObject, branch, Verifier{})
+}
+
+func AdoptVerified(ctx context.Context, r gitexec.Runner, repo gitexec.Repo, snap Snap, commitObject []byte, branch string, verify Verifier) (string, error) {
 	if err := checkSnap(repo, snap); err != nil {
 		return "", err
 	}
@@ -221,11 +242,11 @@ func Adopt(ctx context.Context, r gitexec.Runner, repo gitexec.Repo, snap Snap, 
 	if err != nil {
 		return "", err
 	}
-	sha, err := adopt(ctx, r, repo, scratch, snap, commitObject, branch, want)
+	sha, err := adopt(ctx, r, repo, scratch, snap, commitObject, branch, want, verify)
 	return sha, errors.Join(err, cleanup())
 }
 
-func adopt(ctx context.Context, r gitexec.Runner, repo gitexec.Repo, scratch string, snap Snap, obj []byte, branch, want string) (string, error) {
+func adopt(ctx context.Context, r gitexec.Runner, repo gitexec.Repo, scratch string, snap Snap, obj []byte, branch, want string, verify Verifier) (string, error) {
 	file := filepath.Join(scratch, "commit.obj")
 	if err := os.WriteFile(file, obj, 0o600); err != nil {
 		return "", fmt.Errorf("write commit object: %s", repo.Scrub(err.Error()))
@@ -240,6 +261,16 @@ func adopt(ctx context.Context, r gitexec.Runner, repo gitexec.Repo, scratch str
 	}
 	if got != want {
 		return "", fmt.Errorf("%w: git stored %s, expected %s", ErrInvalidCommit, got, want)
+	}
+	if verify.Enabled() {
+		vargs, venv := verify.args(got)
+		res, err := gitexec.RunHardened(ctx, r, repo, gitexec.HardenedOpts{Env: venv}, vargs...)
+		if err != nil {
+			return "", err
+		}
+		if res.ExitCode != 0 {
+			return "", fmt.Errorf("%w: %s", ErrSignatureInvalid, firstLine(res.Stderr))
+		}
 	}
 	old := snap.Base
 	if old == "" {
@@ -290,6 +321,7 @@ func checkCommit(snap Snap, obj []byte) error {
 		return fmt.Errorf("%w: no header terminator", ErrInvalidCommit)
 	}
 	var trees, parents []string
+	signed := false
 	for _, line := range strings.Split(header, "\n") {
 		if strings.HasPrefix(line, " ") {
 			continue
@@ -300,6 +332,8 @@ func checkCommit(snap Snap, obj []byte) error {
 			trees = append(trees, val)
 		case "parent":
 			parents = append(parents, val)
+		case "gpgsig", "gpgsig-sha256":
+			signed = signed || strings.TrimSpace(val) != ""
 		}
 	}
 	if !strings.HasPrefix(header, "tree ") || len(trees) != 1 || trees[0] != snap.Tree {
@@ -311,7 +345,18 @@ func checkCommit(snap Snap, obj []byte) error {
 	case snap.Base != "" && (len(parents) != 1 || parents[0] != snap.Base):
 		return fmt.Errorf("%w: parent does not match the snapshot base", ErrInvalidCommit)
 	}
+	if !signed {
+		return ErrUnsignedCommit
+	}
 	return nil
+}
+
+func firstLine(s string) string {
+	l, _, _ := strings.Cut(strings.TrimSpace(s), "\n")
+	if r := []rune(l); len(r) > 200 {
+		l = string(r[:200])
+	}
+	return l
 }
 
 func recompute(repo gitexec.Repo, obj []byte) string {

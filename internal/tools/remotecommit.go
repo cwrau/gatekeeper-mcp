@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -41,14 +42,92 @@ type CommitResult struct {
 	Object []byte
 }
 
-var remoteRepoLocks sync.Map
+type repoLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+var remoteRepoLocks = struct {
+	sync.Mutex
+	m map[string]*repoLock
+}{m: map[string]*repoLock{}}
 
 func lockRemoteRepo(dir string) func() {
-	v, _ := remoteRepoLocks.LoadOrStore(dir, &sync.Mutex{})
-	mu := v.(*sync.Mutex)
-	mu.Lock()
-	return mu.Unlock
+	remoteRepoLocks.Lock()
+	l := remoteRepoLocks.m[dir]
+	if l == nil {
+		l = &repoLock{}
+		remoteRepoLocks.m[dir] = l
+	}
+	l.refs++
+	remoteRepoLocks.Unlock()
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		remoteRepoLocks.Lock()
+		defer remoteRepoLocks.Unlock()
+		if l.refs--; l.refs <= 0 {
+			delete(remoteRepoLocks.m, dir)
+		}
+	}
 }
+
+func remoteRepoLockCount() int {
+	remoteRepoLocks.Lock()
+	defer remoteRepoLocks.Unlock()
+	return len(remoteRepoLocks.m)
+}
+
+type publicError struct {
+	text   string
+	detail error
+}
+
+func (e *publicError) Error() string       { return e.text }
+func (e *publicError) Unwrap() error       { return e.detail }
+func (e *publicError) AuditDetail() string { return e.detail.Error() }
+
+func public(text string, detail error) error {
+	return &publicError{text: text, detail: detail}
+}
+
+const maxHookStderr = 1024
+
+func hookStderr(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\t' {
+			return r
+		}
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, strings.ToValidUTF8(strings.TrimSpace(s), ""))
+	if len(s) > maxHookStderr {
+		s = strings.ToValidUTF8(s[:maxHookStderr], "") + "..."
+	}
+	return strings.TrimSpace(s)
+}
+
+type bundleSHAKey struct{}
+
+func WithBundleSHA256(ctx context.Context, sum string) context.Context {
+	return context.WithValue(ctx, bundleSHAKey{}, sum)
+}
+
+func BundleSHA256(ctx context.Context) string {
+	s, _ := ctx.Value(bundleSHAKey{}).(string)
+	return s
+}
+
+const (
+	defaultDiffStoreBytes = 512 << 20
+	msgQuota              = "host storage quota exceeded"
+	msgRepoUnavailable    = "repository not available"
+	msgCommitFailed       = "could not create the commit"
+)
+
+var diffStoreMu sync.Mutex
 
 func checkRepoURL(u string) error {
 	if err := checkLen("repo_url", u, maxPathBytes); err != nil {
@@ -75,10 +154,29 @@ func emptyTreeID(hexLen int) string {
 
 func isFullObjectID(s string) bool { return gitexec.ValidObjectID(s) }
 
-func storeDiff(dir string, p scratch.Patch) error {
+func dirBytes(dir string) int64 {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	var total int64
+	for _, e := range entries {
+		if info, err := e.Info(); err == nil && info.Mode().IsRegular() {
+			total += info.Size()
+		}
+	}
+	return total
+}
+
+func storeDiff(dir string, p scratch.Patch, budget int64) error {
+	diffStoreMu.Lock()
+	defer diffStoreMu.Unlock()
 	sum := sha256.Sum256(p.Bytes)
 	if hex.EncodeToString(sum[:]) != p.SHA256 {
 		return errors.New("diff hash does not match its content")
+	}
+	if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
+		return err
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -90,6 +188,7 @@ func storeDiff(dir string, p scratch.Patch) error {
 	if fi, err := os.Lstat(final); err == nil && fi.Mode().IsRegular() {
 		return nil
 	}
+	used := dirBytes(dir)
 	tmp, err := os.CreateTemp(dir, ".tmp-*")
 	if err != nil {
 		return err
@@ -114,6 +213,13 @@ func storeDiff(dir string, p scratch.Patch) error {
 	}
 	if err := tmp.Sync(); err != nil {
 		return err
+	}
+	fi, err := tmp.Stat()
+	if err != nil {
+		return err
+	}
+	if used+fi.Size() > budget {
+		return fmt.Errorf("%w: diff store of this host is at %d of %d bytes", scratch.ErrQuotaExceeded, used, budget)
 	}
 	if err := tmp.Close(); err != nil {
 		return err
@@ -254,7 +360,7 @@ func (d *Deps) RemoteCommit(ctx context.Context, sess session.Session, in hostpr
 	if err != nil {
 		return CommitResult{}, err
 	}
-	if sess.Host == "" {
+	if !hostproto.ValidHostName(sess.Host) {
 		return CommitResult{}, c.reject(inputErr("session does not belong to a remote host"))
 	}
 	if !hostproto.ValidRepoID(in.RepoID) {
@@ -286,40 +392,6 @@ func (d *Deps) RemoteCommit(ctx context.Context, sess session.Session, in hostpr
 	if err := gitsafe.CheckConfig(entries, cfg.RepoConfigAllow); err != nil {
 		return CommitResult{}, c.reject(err)
 	}
-	repo, err := d.scratchRepo(sess, in.RepoID, in.RepoURL)
-	if err != nil {
-		return CommitResult{}, c.reject(err)
-	}
-	workTree, others, err := d.checkScratchLocation(repo.Dir)
-	if err != nil {
-		return CommitResult{}, c.reject(err)
-	}
-	shadow, err := shadowBaseOf(workTree, nil, others)
-	if err != nil {
-		return CommitResult{}, c.reject(err)
-	}
-	if kind, err := repo.ObjectKind(ctx, in.Tree); err != nil || kind != "tree" {
-		return CommitResult{}, c.reject(inputErr("tree object is not available: upload it first"))
-	}
-	if in.Base != "" {
-		if kind, err := repo.ObjectKind(ctx, in.Base); err != nil || kind != "commit" {
-			return CommitResult{}, c.reject(inputErr("base commit is not available: upload it first"))
-		}
-	}
-	patch, err := repo.Diff(ctx, in.Base, in.Tree)
-	if errors.Is(err, scratch.ErrTooLarge) {
-		return CommitResult{}, c.reject(fmt.Errorf("the change is too large to record and sign: %w", err))
-	}
-	if err != nil {
-		return CommitResult{}, c.reject(fmt.Errorf("computing the diff failed: %w", err))
-	}
-	if d.DiffDir == "" {
-		return CommitResult{}, c.reject(errors.New("no diff store configured, refusing to sign unrecorded content"))
-	}
-	if err := storeDiff(d.DiffDir, patch); err != nil {
-		return CommitResult{}, c.reject(fmt.Errorf("the diff could not be stored in full, refusing to sign unrecorded content: %w", err))
-	}
-
 	a := policy.Action{
 		Tool: tool, Profile: sess.Profile, SessionHost: sess.Host,
 		Args: map[string]string{"message": in.Message, "branch": in.Branch, "repo_url": in.RepoURL},
@@ -334,13 +406,85 @@ func (d *Deps) RemoteCommit(ctx context.Context, sess session.Session, in hostpr
 		"message_bytes": strconv.Itoa(len(in.Message)),
 		"config_keys":   configKeysFact(in.Config),
 		"message":       in.Message,
-		"diff_sha256":   patch.SHA256,
-		"diff_stat":     statForFacts(patch.Stat),
+	}
+	dec := cfg.Evaluate(a)
+	if dec.Tier == policy.Deny || (d.Gate.Active != nil && !d.Gate.Active(sess.ID)) {
+		_, err := c.do(ctx, cfg, gate.Request{
+			Action: a,
+			Desc:   approval.Desc{Tool: tool, Facts: withPolicy(facts, dec)},
+			Run: func(context.Context) (gate.Output, error) {
+				return gate.Output{}, errors.New("refused call reached its action")
+			},
+		})
+		return CommitResult{}, err
+	}
+	if dec.Tier == policy.Tier2 {
+		if err := c.tier2Room(); err != nil {
+			return CommitResult{}, err
+		}
+	}
+	repo, err := d.scratchRepo(sess, in.RepoID, in.RepoURL)
+	switch {
+	case errors.Is(err, errNoRemoteHosts):
+		return CommitResult{}, c.reject(err)
+	case errors.Is(err, scratch.ErrNoIdentity), errors.Is(err, scratch.ErrQuotaExceeded):
+		return CommitResult{}, c.rejectPublic(err.Error(), err)
+	case err != nil:
+		return CommitResult{}, c.rejectPublic(msgRepoUnavailable, err)
+	}
+	defer repo.Hold()()
+	workTree, others, err := d.checkScratchLocation(repo.Dir)
+	if err != nil {
+		return CommitResult{}, c.rejectPublic(msgRepoUnavailable, err)
+	}
+	shadow, err := shadowBaseOf(workTree, nil, others)
+	if err != nil {
+		return CommitResult{}, c.rejectPublic(msgRepoUnavailable, err)
+	}
+	if kind, err := repo.ObjectKind(ctx, in.Tree); err != nil || kind != "tree" {
+		return CommitResult{}, c.reject(inputErr("tree object is not available: upload it first"))
+	}
+	if in.Base != "" {
+		if kind, err := repo.ObjectKind(ctx, in.Base); err != nil || kind != "commit" {
+			return CommitResult{}, c.reject(inputErr("base commit is not available: upload it first"))
+		}
+	}
+	if err := repo.CheckRoom(ctx, in.Tree); err != nil {
+		switch {
+		case errors.Is(err, scratch.ErrQuotaExceeded):
+			return CommitResult{}, c.rejectPublic(msgQuota, err)
+		case errors.Is(err, scratch.ErrTooLarge):
+			return CommitResult{}, c.rejectPublic("the change is too large to record and sign", err)
+		}
+		return CommitResult{}, c.rejectPublic("could not compute the diff", err)
+	}
+	patch, err := repo.Diff(ctx, in.Base, in.Tree)
+	if errors.Is(err, scratch.ErrTooLarge) {
+		return CommitResult{}, c.rejectPublic("the change is too large to record and sign", fmt.Errorf("the change is too large to record and sign: %w", err))
+	}
+	if err != nil {
+		return CommitResult{}, c.rejectPublic("could not compute the diff", err)
+	}
+	if d.DiffDir == "" {
+		return CommitResult{}, c.reject(errors.New("no diff store configured, refusing to sign unrecorded content"))
+	}
+	if err := storeDiff(filepath.Join(d.DiffDir, sess.Host), patch, d.diffStoreBudget(sess.Host)); err != nil {
+		text := "could not store the diff"
+		if errors.Is(err, scratch.ErrQuotaExceeded) {
+			text = msgQuota
+		}
+		return CommitResult{}, c.rejectPublic(text, fmt.Errorf("the diff could not be stored in full, refusing to sign unrecorded content: %w", err))
+	}
+
+	facts["diff_sha256"] = patch.SHA256
+	facts["diff_stat"] = statForFacts(patch.Stat)
+	if sum := BundleSHA256(ctx); sum != "" {
+		facts["bundle_sha256"] = sum
 	}
 	var result CommitResult
 	_, err = c.do(ctx, cfg, gate.Request{
 		Action: a,
-		Desc:   approval.Desc{Tool: tool, Facts: withPolicy(facts, cfg.Evaluate(a))},
+		Desc:   approval.Desc{Tool: tool, Facts: withPolicy(facts, dec)},
 		Run: func(ctx context.Context) (gate.Output, error) {
 			unlock := lockRemoteRepo(workTree)
 			defer unlock()
@@ -359,36 +503,54 @@ func (d *Deps) RemoteCommit(ctx context.Context, sess session.Session, in hostpr
 }
 
 func (d *Deps) runRemoteCommit(ctx context.Context, cfg *policy.Config, sess session.Session, repo *scratch.Repo, workTree, shadow string, others []string, entries []gitsafe.Entry, in hostproto.CommitArgs) (CommitResult, error) {
+	defer func() {
+		if err := repo.Unstage(); err != nil {
+			slog.Warn("scratch work tree could not be removed", "host", sess.Host, "error", err)
+		}
+	}()
 	if err := repo.Stage(ctx, in.Base, in.Tree); err != nil {
-		return CommitResult{}, fmt.Errorf("staging the tree failed: %w", err)
+		if errors.Is(err, scratch.ErrTooLarge) {
+			return CommitResult{}, public("the change is too large to record and sign", err)
+		}
+		if errors.Is(err, scratch.ErrQuotaExceeded) {
+			return CommitResult{}, public(msgQuota, err)
+		}
+		return CommitResult{}, public(msgCommitFailed, fmt.Errorf("staging the tree failed: %w", err))
 	}
 	gitDir := filepath.Join(workTree, ".git")
 	mapped := append(slices.Clone(others), workTree)
+	hooks := cfg.GitHooks == policy.GitHooksHost && cfg.RemoteHosts[sess.Host].GitHooks == policy.GitHooksInherit
 	gr := gitexec.Repo{
 		WorkTree: workTree, GitDir: gitDir, CommonDir: gitDir,
 		Entries:    append([]gitsafe.Entry{{Key: "core.repositoryformatversion", Value: "0"}}, entries...),
 		ShadowBase: shadow, Root: workTree,
-		HostHooks: cfg.GitHooks == policy.GitHooksHost && cfg.RemoteHosts[sess.Host].GitHooks != policy.GitHooksNone, RepoConfigAllow: cfg.RepoConfigAllow, MappedRoots: mapped,
+		HostHooks: hooks, RepoConfigAllow: cfg.RepoConfigAllow, MappedRoots: mapped,
 		AttrSource: emptyTreeID(len(in.Tree)),
 	}
 	res, err := gitexec.Commit(ctx, d.Git, gr, in.Message, d.Sign)
 	if err != nil {
-		return CommitResult{}, err
+		return CommitResult{}, public(msgCommitFailed, err)
 	}
 	if res.ExitCode != 0 {
-		return CommitResult{}, fmt.Errorf("%w: exit %d: %s", gate.ErrExitCode, res.ExitCode, strings.TrimSpace(res.Stderr))
+		detail := fmt.Errorf("%w: exit %d: %s", gate.ErrExitCode, res.ExitCode, strings.TrimSpace(res.Stderr))
+		if hooks {
+			if text := hookStderr(res.Stderr); text != "" {
+				return CommitResult{}, public(msgCommitFailed+": "+text, detail)
+			}
+		}
+		return CommitResult{}, public(msgCommitFailed, detail)
 	}
 	rev, err := gitexec.RunHardened(ctx, d.Git, gr, gitexec.HardenedOpts{}, "rev-parse", "--verify", workBranchRef+"^{commit}")
 	if err != nil {
-		return CommitResult{}, fmt.Errorf("reading the new commit failed: %w", err)
+		return CommitResult{}, public(msgCommitFailed, fmt.Errorf("reading the new commit failed: %w", err))
 	}
 	sha := strings.TrimSpace(rev.Stdout)
 	if !isFullObjectID(sha) {
-		return CommitResult{}, errors.New("reading the new commit failed: unexpected output")
+		return CommitResult{}, public(msgCommitFailed, errors.New("reading the new commit failed: unexpected output"))
 	}
 	raw, err := repo.CommitObject(ctx, sha)
 	if err != nil {
-		return CommitResult{}, fmt.Errorf("reading the new commit failed: %w", err)
+		return CommitResult{}, public(msgCommitFailed, fmt.Errorf("reading the new commit failed: %w", err))
 	}
 	tree, parents := parseCommitHeaders(raw)
 	wantParents := 0
@@ -402,10 +564,29 @@ func (d *Deps) runRemoteCommit(ctx context.Context, cfg *policy.Config, sess ses
 		return CommitResult{}, errors.New("the created commit message differs from the requested one (a commit-msg or prepare-commit-msg hook rewrote it), refusing to return it")
 	}
 	if err := repo.RecordSigned(sha, sess.Host, sess.ID, time.Now()); err != nil {
-		return CommitResult{}, fmt.Errorf("recording the signed commit failed: %w", err)
+		return CommitResult{}, public(msgCommitFailed, fmt.Errorf("recording the signed commit failed: %w", err))
 	}
 	if err := repo.MarkKnown(ctx, sha); err != nil {
-		return CommitResult{}, fmt.Errorf("recording the signed commit as a known tip failed: %w", err)
+		return CommitResult{}, public(msgCommitFailed, fmt.Errorf("recording the signed commit as a known tip failed: %w", err))
 	}
+	d.Scratch.Invalidate(sess.Host)
 	return CommitResult{SHA: sha, Object: raw}, nil
+}
+
+func (d *Deps) diffStoreBudget(host string) int64 {
+	if d.DiffStoreBytes != nil {
+		if n := d.DiffStoreBytes(host); n > 0 {
+			return n
+		}
+	}
+	return defaultDiffStoreBytes
+}
+
+func (c *call) rejectPublic(text string, detail error) error {
+	slog.Warn("remote git_commit refused", "host", c.sess.Host, "reason", text, "error", detail)
+	gerr := c.d.Gate.Reject(c.sess, c.tool, c.raw, detail.Error())
+	if errors.Is(gerr, gate.ErrAudit) {
+		return toAgentIn(c.sess, c.wt, gate.ErrAudit)
+	}
+	return toAgentIn(c.sess, c.wt, fmt.Errorf("%w: %s", gate.ErrRejected, text))
 }

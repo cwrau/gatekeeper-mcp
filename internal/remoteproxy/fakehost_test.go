@@ -107,11 +107,28 @@ func writeJSON(w http.ResponseWriter, v any) {
 }
 
 func (f *fakeHost) serve(w http.ResponseWriter, r *http.Request) {
+	rec := httptest.NewRecorder()
+	f.serveInner(rec, r)
+	h := w.Header()
+	for k, v := range rec.Header() {
+		h[k] = v
+	}
+	body := rec.Body.Bytes()
+	if rec.Header().Get("X-Test-Unauthed") == "" && !transient(rec.Code) {
+		h.Set(hostauth.HeaderRespSig, hostauth.SignResponse(testServerPriv, r, rec.Code, hostauth.BodyHash(body)))
+	}
+	h.Del("X-Test-Unauthed")
+	w.WriteHeader(rec.Code)
+	w.Write(body)
+}
+
+func (f *fakeHost) serveInner(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 	if _, err := f.verifier.Verify(r, body); err != nil {
 		f.mu.Lock()
 		f.authFailed++
 		f.mu.Unlock()
+		w.Header().Set("X-Test-Unauthed", "1")
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -320,7 +337,16 @@ func gitCommitObject(t *testing.T, repo string, args hostproto.CommitArgs) ([]by
 	}
 	obj := exec.Command("git", "-C", repo, "cat-file", "commit", strings.TrimSpace(string(out)))
 	obj.Env = cleanEnv()
-	return obj.Output()
+	raw, err := obj.Output()
+	if err != nil {
+		return nil, err
+	}
+	return withFakeSignature(raw), nil
+}
+
+func withFakeSignature(obj []byte) []byte {
+	header, rest, _ := strings.Cut(string(obj), "\n\n")
+	return []byte(header + "\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n fake\n -----END PGP SIGNATURE-----\n\n" + rest)
 }
 
 func cleanEnv() []string {

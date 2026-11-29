@@ -119,9 +119,14 @@ type Gate struct {
 	Tier2Burst           int
 	Now                  func() time.Time
 
-	mu        sync.Mutex // held across the limit and pending-cap checks and approval.Reserve
-	sessions  map[string]*sessionLimits
-	lastSweep time.Time
+	HostTier2PerMinute func(host string) int
+	HostMaxPending     func(host string) int
+
+	mu            sync.Mutex // held across the limit and pending-cap checks and approval.Reserve
+	sessions      map[string]*sessionLimits
+	lastSweep     time.Time
+	hosts         map[string]*hostState
+	lastHostSweep time.Time
 
 	initOnce sync.Once
 	ctx      context.Context
@@ -206,9 +211,23 @@ func (g *Gate) write(rec audit.Record) error {
 	rec.Facts = auditFacts(rec.Facts)
 	rec.PolicyFacts = auditFacts(rec.PolicyFacts)
 	if err := g.Audit.Write(rec); err != nil {
-		return fmt.Errorf("%w: %w", ErrAudit, err)
+		slog.Error("audit write failed", "tool", rec.Tool, "session", rec.SessionID, "error", err)
+		return ErrAudit
 	}
 	return nil
+}
+
+type DetailedError interface {
+	error
+	AuditDetail() string
+}
+
+func auditError(err error) string {
+	var d DetailedError
+	if errors.As(err, &d) {
+		return d.AuditDetail()
+	}
+	return err.Error()
 }
 
 // BoundReason cuts s to at most 500 runes, the bound Reject and Tamper apply to reasons.
@@ -291,6 +310,11 @@ func (g *Gate) PendingRoom(sess session.Session) error {
 	if !s.tier2.has(now, l.tier2) {
 		return ErrRateLimited
 	}
+	if sess.Host != "" {
+		if _, err := g.hostRoomLocked(sess.Host, now, global); err != nil {
+			return err
+		}
+	}
 	return capErr(g.Approval.PendingViews(), sess.ID, s.recentClosed(now), perSession, global)
 }
 
@@ -371,6 +395,15 @@ func (g *Gate) reserveApproval(r Request, l limits, rule string) (*approval.Hand
 	if err := capErr(g.Approval.PendingViews(), r.Session.ID, s.recentClosed(now), perSession, global); err != nil {
 		return nil, err
 	}
+	if host := r.Session.Host; host != "" {
+		hs, err := g.hostRoomLocked(host, now, global)
+		if err != nil {
+			return nil, err
+		}
+		hl, _ := g.hostLimit(host)
+		hs.tier2.take(now, hl)
+		hs.pending++
+	}
 	s.tier2.take(now, l.tier2)
 	return g.Approval.ReserveMeta(r.Session.ID, int(policy.Tier2), r.Desc, approval.Meta{Rule: rule, SessionLabel: r.Session.Label}), nil
 }
@@ -413,6 +446,7 @@ func (g *Gate) Do(ctx context.Context, r Request) (Output, error) {
 	if err := g.write(rec); err != nil {
 		if h != nil {
 			h.Cancel() // never announced: the human is not notified
+			g.hostDone(r.Session.Host, false)
 		}
 		return Output{}, err
 	}
@@ -430,6 +464,7 @@ func (g *Gate) Do(ctx context.Context, r Request) (Output, error) {
 // Verify is set, the freshly computed description still hashes the same.
 func (g *Gate) awaitApproval(ctx context.Context, r Request, id, tier string, h *approval.Handle, l limits) error {
 	res := h.Wait(ctx)
+	g.hostDone(r.Session.Host, res.Outcome != approval.Approved)
 	if res.Outcome != approval.Approved {
 		g.noteClosed(r.Session.ID, l)
 	}
@@ -508,7 +543,7 @@ func (g *Gate) run(ctx context.Context, r Request, id string, dec policy.Decisio
 	code := out.ExitCode
 	res.ExitCode = &code
 	if err != nil {
-		res.Decision, res.Error = "failed", err.Error()
+		res.Decision, res.Error = "failed", auditError(err)
 	} else {
 		res.Decision = "executed"
 	}

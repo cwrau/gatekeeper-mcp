@@ -129,7 +129,7 @@ func lookup[T any](g *Gatherer, ctx context.Context, key string, fetch func() (T
 	v, err := fetch()
 	if err != nil {
 		if ctx.Err() == nil {
-			put(g, g.fails, key, err)
+			put(g, g.fails, key, err, g.failTTL())
 		}
 		return zero, err
 	}
@@ -170,10 +170,30 @@ func get[T any](g *Gatherer, m map[string]cached[T], key string, ttl time.Durati
 	return e.v, true
 }
 
-func put[T any](g *Gatherer, m map[string]cached[T], key string, v T) {
+var maxCacheEntries = 4096
+
+func put[T any](g *Gatherer, m map[string]cached[T], key string, v T, ttl time.Duration) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	m[key] = cached[T]{v: v, at: g.now()}
+	now := g.now()
+	for k, e := range m {
+		if now.Sub(e.at) >= ttl {
+			delete(m, k)
+		}
+	}
+	if _, exists := m[key]; !exists {
+		for len(m) >= maxCacheEntries {
+			oldest, first := "", true
+			var oldestAt time.Time
+			for k, e := range m {
+				if first || e.at.Before(oldestAt) {
+					oldest, oldestAt, first = k, e.at, false
+				}
+			}
+			delete(m, oldest)
+		}
+	}
+	m[key] = cached[T]{v: v, at: now}
 }
 
 // Forget drops everything cached about info's repository (repository and branch
@@ -221,6 +241,9 @@ func (g *Gatherer) Forge(ctx context.Context, host string) (string, error) {
 	if f, ok := get(g, g.forges, host, g.viewerTTL()); ok {
 		return f, nil
 	}
+	if err, ok := get(g, g.fails, "forge:"+host, g.failTTL()); ok {
+		return "", err
+	}
 	ctx, cancel := context.WithTimeout(ctx, gatherTimeout)
 	defer cancel()
 	name := ""
@@ -230,9 +253,13 @@ func (g *Gatherer) Forge(ctx context.Context, host string) (string, error) {
 		name = forgeGitLab
 	}
 	if name == "" {
-		return "", fmt.Errorf("no authenticated gh or glab login for %s", host)
+		err := fmt.Errorf("no authenticated gh or glab login for %s", host)
+		if ctx.Err() == nil {
+			put(g, g.fails, "forge:"+host, err, g.failTTL())
+		}
+		return "", err
 	}
-	put(g, g.forges, host, name)
+	put(g, g.forges, host, name, g.viewerTTL())
 	return name, nil
 }
 
@@ -262,7 +289,7 @@ func (g *Gatherer) Repo(ctx context.Context, info remote.Info) (RepoFacts, error
 	if err != nil {
 		return RepoFacts{}, err
 	}
-	put(g, g.repos, key, rf)
+	put(g, g.repos, key, rf, g.repoTTL())
 	return rf, nil
 }
 
@@ -295,6 +322,6 @@ func (g *Gatherer) Protected(ctx context.Context, info remote.Info, branch strin
 	if err != nil {
 		return false, err
 	}
-	put(g, g.prot, key, p)
+	put(g, g.prot, key, p, g.repoTTL())
 	return p, nil
 }

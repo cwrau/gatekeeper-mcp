@@ -26,6 +26,13 @@ const (
 	defaultImportMemLimit = 2 << 30
 	defaultMaxBundleRefs  = 64
 	defaultMaxRepos       = 256
+
+	defaultMaxTreeEntries = 100000
+	entryFootprint        = 4096
+
+	defaultMaxScratchBytes = 2 << 30
+	evictIdleFor           = 60 * time.Second
+	usageCacheTTL          = 5 * time.Second
 )
 
 var maxHaveTips = 256
@@ -37,6 +44,10 @@ var (
 	ErrNoMemLimit  = errors.New("prlimit not found, refusing to run git import without a memory limit")
 
 	ErrTooManyRepos = errors.New("too many scratch repositories for this host")
+
+	ErrQuotaExceeded = errors.New("host storage quota exceeded")
+	ErrDailyLimit    = errors.New("daily upload limit reached")
+	ErrNoIdentity    = errors.New("no identity is configured for this repository")
 )
 
 type TooManyRefsError struct{ Count, Limit int }
@@ -73,6 +84,22 @@ type Config struct {
 	ImportMemLimitBytes int64
 	MaxBundleRefs       int
 	MaxRepos            int
+	MaxScratchBytes     int64
+	MaxTreeEntries      int
+}
+
+func (c Config) maxTreeEntries() int {
+	if c.MaxTreeEntries > 0 {
+		return c.MaxTreeEntries
+	}
+	return defaultMaxTreeEntries
+}
+
+func (c Config) maxScratch() int64 {
+	if c.MaxScratchBytes > 0 {
+		return c.MaxScratchBytes
+	}
+	return defaultMaxScratchBytes
 }
 
 func (c Config) maxRepos() int {
@@ -124,6 +151,11 @@ type Manager struct {
 	locks   map[string]*sync.Mutex
 	createM sync.Mutex
 
+	now      func() time.Time
+	lastUsed map[string]time.Time
+	pins     map[string]int
+	usage    map[string]usageEntry
+
 	lookPath        func(string) (string, error)
 	requireMemLimit bool
 }
@@ -156,6 +188,13 @@ CREATE TABLE IF NOT EXISTS signed_commits_v2 (
 	session TEXT NOT NULL,
 	at      INTEGER NOT NULL,
 	PRIMARY KEY (sha, host, repo_id)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS host_daily (
+	host TEXT NOT NULL,
+	day  TEXT NOT NULL,
+	kind TEXT NOT NULL,
+	n    INTEGER NOT NULL,
+	PRIMARY KEY (host, day, kind)
 ) WITHOUT ROWID;
 `
 
@@ -208,7 +247,10 @@ func NewManager(stateDir string, resolve func(host string) (Config, bool)) (*Man
 			return nil, fmt.Errorf("migrate %s: %w", path, err)
 		}
 	}
-	return &Manager{db: db, resolve: resolve, locks: map[string]*sync.Mutex{}, lookPath: exec.LookPath, requireMemLimit: true}, nil
+	return &Manager{
+		db: db, resolve: resolve, locks: map[string]*sync.Mutex{}, lookPath: exec.LookPath, requireMemLimit: true,
+		now: time.Now, lastUsed: map[string]time.Time{}, pins: map[string]int{}, usage: map[string]usageEntry{},
+	}, nil
 }
 
 func (m *Manager) Close() error { return m.db.Close() }
@@ -240,7 +282,7 @@ type Repo struct {
 
 func (cfg Config) parentFor(repoURL string) (string, error) {
 	if repoURL == "" {
-		return cfg.Dir, nil
+		return cfg.defaultDir()
 	}
 	info, err := remote.Parse(repoURL)
 	if err != nil {
@@ -251,20 +293,47 @@ func (cfg Config) parentFor(repoURL string) (string, error) {
 		if rule.Match == nil {
 			continue
 		}
-		if loc := rule.Match.FindStringIndex(key); loc != nil && loc[0] == 0 && loc[1] == len(key) {
+		if fullMatch(rule.Match, key) {
 			return rule.Dir, nil
 		}
+	}
+	return cfg.defaultDir()
+}
+
+func (cfg Config) defaultDir() (string, error) {
+	if cfg.Dir == "" {
+		return "", ErrNoIdentity
 	}
 	return cfg.Dir, nil
 }
 
-func (cfg Config) countRepos(host string) int {
-	parents := map[string]bool{cfg.Dir: true}
-	for _, r := range cfg.Rules {
-		parents[r.Dir] = true
+func fullMatch(re *regexp.Regexp, key string) bool {
+	return re.MatchString(key)
+}
+
+func (cfg Config) parents() []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, p := range append([]string{cfg.Dir}, ruleDirs(cfg.Rules)...) {
+		if p != "" && !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
 	}
-	n := 0
-	for p := range parents {
+	return out
+}
+
+func ruleDirs(rules []Rule) []string {
+	out := make([]string, 0, len(rules))
+	for _, r := range rules {
+		out = append(out, r.Dir)
+	}
+	return out
+}
+
+func (cfg Config) repoDirs(host string) []string {
+	var out []string
+	for _, p := range cfg.parents() {
 		entries, err := os.ReadDir(filepath.Join(p, host))
 		if err != nil {
 			continue
@@ -273,13 +342,16 @@ func (cfg Config) countRepos(host string) int {
 			if !e.IsDir() || !idRegex.MatchString(e.Name()) {
 				continue
 			}
-			if _, err := os.Lstat(filepath.Join(p, host, e.Name(), ".git", "HEAD")); err == nil {
-				n++
+			dir := filepath.Join(p, host, e.Name())
+			if _, err := os.Lstat(filepath.Join(dir, ".git", "HEAD")); err == nil {
+				out = append(out, dir)
 			}
 		}
 	}
-	return n
+	return out
 }
+
+func (cfg Config) countRepos(host string) int { return len(cfg.repoDirs(host)) }
 
 func checkParent(p string) error {
 	if p == "" || !filepath.IsAbs(p) || filepath.Clean(p) != p {
@@ -334,6 +406,7 @@ func (m *Manager) Repo(host, repoID, repoURL string) (*Repo, error) {
 	r := &Repo{Dir: dir, host: host, repoID: repoID, cfg: cfg, m: m, mu: m.lockFor(dir)}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	m.touch(dir)
 	if _, err := os.Lstat(filepath.Join(dir, ".git", "HEAD")); err == nil {
 		return r, nil
 	}
@@ -341,6 +414,9 @@ func (m *Manager) Repo(host, repoID, repoURL string) (*Repo, error) {
 	defer m.createM.Unlock()
 	if cfg.countRepos(host) >= cfg.maxRepos() {
 		return nil, fmt.Errorf("%w (limit %d)", ErrTooManyRepos, cfg.maxRepos())
+	}
+	if err := m.ensureRoom(cfg, host, 0, dir); err != nil {
+		return nil, err
 	}
 	if err := os.MkdirAll(hostDir, 0o700); err != nil {
 		return nil, err

@@ -16,8 +16,13 @@ type HostAddRequest struct {
 }
 
 type HostAddResponse struct {
-	Name  string `json:"name"`
-	Token string `json:"token"`
+	Name            string `json:"name"`
+	Token           string `json:"token"`
+	ServerKeySHA256 string `json:"server_key_sha256"`
+}
+
+type ServerKeyResponse struct {
+	ServerKeySHA256 string `json:"server_key_sha256"`
 }
 
 type HostView struct {
@@ -69,8 +74,22 @@ func (a *API) addHost(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		fail(w, http.StatusInternalServerError, "internal error")
 	default:
-		writeJSON(w, http.StatusOK, HostAddResponse{Name: req.Name, Token: token})
+		fp, ferr := a.Sessions.ServerKeyFingerprint()
+		if ferr != nil {
+			fail(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		writeJSON(w, http.StatusOK, HostAddResponse{Name: req.Name, Token: token, ServerKeySHA256: fp})
 	}
+}
+
+func (a *API) serverKey(w http.ResponseWriter, _ *http.Request) {
+	fp, err := a.Sessions.ServerKeyFingerprint()
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	writeJSON(w, http.StatusOK, ServerKeyResponse{ServerKeySHA256: fp})
 }
 
 func (a *API) listHosts(w http.ResponseWriter, _ *http.Request) {
@@ -145,6 +164,12 @@ func (a *API) listHostUpstreams(w http.ResponseWriter, r *http.Request) {
 func (c *Client) AddHost(name string) (HostAddResponse, error) {
 	var out HostAddResponse
 	err := c.do("POST", "/hosts", HostAddRequest{Name: name}, &out)
+	return out, err
+}
+
+func (c *Client) ServerKey() (ServerKeyResponse, error) {
+	var out ServerKeyResponse
+	err := c.do("GET", "/server-key", nil, &out)
 	return out, err
 }
 

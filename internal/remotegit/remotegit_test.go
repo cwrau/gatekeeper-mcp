@@ -103,7 +103,7 @@ func repoFor(t *testing.T, wt string) gitexec.Repo {
 	}
 }
 
-func commitObject(t *testing.T, dir string, tree string, parents []string, msg string) []byte {
+func unsignedCommitObject(t *testing.T, dir string, tree string, parents []string, msg string) []byte {
 	t.Helper()
 	args := []string{"commit-tree", "-m", msg}
 	for _, p := range parents {
@@ -111,6 +111,12 @@ func commitObject(t *testing.T, dir string, tree string, parents []string, msg s
 	}
 	sha := runGit(t, dir, append(args, tree)...)
 	return []byte(runGit(t, dir, "cat-file", "commit", sha) + "\n")
+}
+
+func commitObject(t *testing.T, dir string, tree string, parents []string, msg string) []byte {
+	t.Helper()
+	header, rest, _ := strings.Cut(string(unsignedCommitObject(t, dir, tree, parents, msg)), "\n\n")
+	return []byte(header + "\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n fake\n -----END PGP SIGNATURE-----\n\n" + rest)
 }
 
 func TestSnapshotStaged(t *testing.T) {
