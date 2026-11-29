@@ -139,6 +139,7 @@ type Repo struct {
 	// BareEntries, if set, is parallel to Entries: true marks a key written without `=` (a
 	// boolean true), which is copied as `true` rather than as an empty string.
 	BareEntries []bool
+	AttrSource  string
 }
 
 type Result struct {
@@ -689,7 +690,12 @@ func runShadow(ctx context.Context, r Runner, repo Repo, commit, hooks bool, nam
 	if commit {
 		env = append(env, "GIT_INDEX_FILE="+filepath.Join(repo.GitDir, "index"))
 	}
-	argv := slices.Concat(hk.argsFor(), testProtocolArgs, args)
+	var attrArgs []string
+	if repo.AttrSource != "" {
+		env = append(env, "GIT_ATTR_SOURCE="+repo.AttrSource)
+		attrArgs = []string{"-c", "core.attributesFile=/dev/null"}
+	}
+	argv := slices.Concat(hk.argsFor(), attrArgs, testProtocolArgs, args)
 	if testCheckHook != nil {
 		testCheckHook(checkBeforeExec)
 	}

@@ -31,6 +31,7 @@ type Session struct {
 	TokenHash string     `json:"token_hash"`
 	PathMap   []PathPair `json:"path_map"`
 	Profile   string     `json:"profile,omitempty"`
+	Host      string     `json:"host,omitempty"`
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`
 }
 
@@ -48,6 +49,8 @@ type StoredUpstream struct {
 type Store struct {
 	db  *sql.DB
 	now func() time.Time
+
+	AddHostTTL time.Duration
 	// rename moves the imported legacy file aside; tests replace it.
 	rename func(oldpath, newpath string) error
 	// lastLoadWarn is the unix nano time of the last "session lookup failed"
@@ -122,6 +125,10 @@ func Open(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("init %s: %w", path, err)
 	}
+	if err := migrate(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate %s: %w", path, err)
+	}
 	return &Store{db: db, now: time.Now, rename: os.Rename}, nil
 }
 
@@ -178,8 +185,8 @@ func (s *Store) insert(sess Session, expires any) error {
 
 func (s *Store) insertTx(tx *sql.Tx, sess Session, expires any) error {
 	if _, err := tx.Exec(
-		`INSERT INTO sessions (id, label, token_hash, profile, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
-		sess.ID, sess.Label, sess.TokenHash, sess.Profile, expires, s.now().UnixNano(),
+		`INSERT INTO sessions (id, label, token_hash, profile, host, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		sess.ID, sess.Label, sess.TokenHash, sess.Profile, sess.Host, expires, s.now().UnixNano(),
 	); err != nil {
 		return err
 	}
@@ -216,8 +223,8 @@ func (s *Store) load(where string, arg any) (Session, bool) {
 	var sess Session
 	var expires sql.NullInt64
 	err := s.db.QueryRow(
-		`SELECT id, label, token_hash, profile, expires_at FROM sessions WHERE `+where+` = ?`, arg,
-	).Scan(&sess.ID, &sess.Label, &sess.TokenHash, &sess.Profile, &expires)
+		`SELECT id, label, token_hash, profile, host, expires_at FROM sessions WHERE `+where+` = ?`, arg,
+	).Scan(&sess.ID, &sess.Label, &sess.TokenHash, &sess.Profile, &sess.Host, &expires)
 	if err != nil {
 		if !errors.Is(err, sql.ErrNoRows) {
 			s.warnLoad(err)
@@ -247,9 +254,9 @@ func (s *Store) load(where string, arg any) (Session, bool) {
 		return Session{}, false
 	}
 	// The two queries are not atomic: a concurrent Revoke can delete the paths
-	// in between. A registered session always has at least one path pair, so an
-	// empty map means it is gone and must not be handed out.
-	if len(sess.PathMap) == 0 {
+	// in between. A registered local session always has at least one path pair, so
+	// an empty map means it is gone and must not be handed out.
+	if len(sess.PathMap) == 0 && sess.Host == "" {
 		return Session{}, false
 	}
 	return sess, true
@@ -264,11 +271,13 @@ func (s *Store) Lookup(token string) (Session, bool) {
 		return Session{}, false
 	}
 	sess, ok := s.load("token_hash", HashToken(token))
-	if !ok || s.expired(sess) {
+	if !ok || sess.Host != "" || s.expired(sess) {
 		return Session{}, false
 	}
 	return sess, true
 }
+
+func (s *Store) Get(id string) (Session, bool) { return s.load("id", id) }
 
 // Active reports whether id is a registered, unexpired session.
 func (s *Store) Active(id string) bool {

@@ -27,6 +27,7 @@ type fakeClient struct {
 	calls    []string
 	register admin.RegisterRequest
 	pending  []admin.PendingView
+	hosts    []admin.HostView
 	err      error
 
 	upstreamID   string
@@ -58,6 +59,21 @@ func (f *fakeClient) SetUpstreams(id string, defs map[string]json.RawMessage) ([
 func (f *fakeClient) Upstreams(id string) ([]admin.UpstreamView, error) {
 	f.calls = append(f.calls, "upstreams "+id)
 	return []admin.UpstreamView{{Name: "ha", Type: "stdio", Hash: "abcdef012345"}}, f.err
+}
+
+func (f *fakeClient) AddHost(name string) (admin.HostAddResponse, error) {
+	f.calls = append(f.calls, "add-host "+name)
+	return admin.HostAddResponse{Name: name, Token: tokenV}, f.err
+}
+
+func (f *fakeClient) Hosts() ([]admin.HostView, error) {
+	f.calls = append(f.calls, "hosts")
+	return f.hosts, f.err
+}
+
+func (f *fakeClient) RevokeHost(name string) error {
+	f.calls = append(f.calls, "revoke-host "+name)
+	return f.err
 }
 
 func (f *fakeClient) Pending() ([]admin.PendingView, error) {
@@ -139,6 +155,16 @@ func TestUsageErrorsExitTwo(t *testing.T) {
 		{"approve", "a1/../b"},
 		{"deny", ""},
 		{"deny", "-yes"},
+		{"host"},
+		{"host", "bogus"},
+		{"host", "add"},
+		{"host", "add", "a", "b"},
+		{"host", "add", "Bad_Name"},
+		{"host", "list", "extra"},
+		{"host", "revoke"},
+		{"host", "revoke", "-yes"},
+		{"host", "revoke", "a", "b"},
+		{"host", "revoke", "../x"},
 		{"upstream"},
 		{"upstream", "bogus"},
 		{"upstream", "set"},
@@ -592,5 +618,100 @@ func TestUpstreamList(t *testing.T) {
 	decodeStdout(t, h, &views)
 	if len(views) != 1 || views[0].Type != "stdio" || len(h.client.calls) != 1 || h.client.calls[0] != "upstreams "+sessID {
 		t.Fatalf("views = %+v, calls = %v", views, h.client.calls)
+	}
+}
+
+func TestHostAddPrintsTokenOnce(t *testing.T) {
+	h := newHarness()
+	if got := h.run("host", "add", "example-host"); got != ExitOK {
+		t.Fatalf("exit %d: %s", got, h.stderr.String())
+	}
+	if !strings.Contains(h.stdout.String(), "\n  \"name\"") {
+		t.Fatalf("not pretty printed: %q", h.stdout.String())
+	}
+	var out admin.HostAddResponse
+	decodeStdout(t, h, &out)
+	if out.Name != "example-host" || out.Token != tokenV {
+		t.Fatalf("stdout %+v", out)
+	}
+	if !reflect.DeepEqual(h.client.calls, []string{"add-host example-host"}) {
+		t.Fatalf("calls %q", h.client.calls)
+	}
+	if strings.Contains(h.stderr.String(), tokenV) {
+		t.Fatal("token on stderr")
+	}
+}
+
+func TestHostAddSocketFlagAndError(t *testing.T) {
+	h := newHarness()
+	h.client.err = errors.New("boom")
+	if got := h.run("host", "add", "-socket", "/tmp/x.sock", "example-host"); got != ExitError {
+		t.Fatalf("exit %d", got)
+	}
+	if h.client.socket != "/tmp/x.sock" || h.stdout.Len() != 0 {
+		t.Fatalf("socket %q stdout %q", h.client.socket, h.stdout.String())
+	}
+}
+
+func TestHostList(t *testing.T) {
+	h := newHarness()
+	h.client.hosts = []admin.HostView{{Name: "example-host", Enabled: true, Enrolled: true}}
+	if got := h.run("host", "list"); got != ExitOK {
+		t.Fatalf("exit %d: %s", got, h.stderr.String())
+	}
+	var out []admin.HostView
+	decodeStdout(t, h, &out)
+	if len(out) != 1 || out[0].Name != "example-host" || !out[0].Enrolled {
+		t.Fatalf("stdout %+v", out)
+	}
+}
+
+func TestHostRevokePromptFlow(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		args  []string
+		tty   bool
+		stdin string
+		exit  int
+		calls []string
+		err   string
+	}{
+		{"yes on tty", []string{"host", "revoke", "example-host"}, true, "y\n", ExitOK, []string{"hosts", "revoke-host example-host"}, ""},
+		{"declined", []string{"host", "revoke", "example-host"}, true, "n\n", ExitError, []string{"hosts"}, "aborted, host example-host not revoked"},
+		{"empty answer", []string{"host", "revoke", "example-host"}, true, "\n", ExitError, []string{"hosts"}, "aborted"},
+		{"no tty", []string{"host", "revoke", "example-host"}, false, "y\n", ExitError, []string{"hosts"}, "refusing to revoke without a terminal"},
+		{"-yes no tty", []string{"host", "revoke", "-yes", "example-host"}, false, "", ExitOK, []string{"hosts", "revoke-host example-host"}, ""},
+		{"name then -yes", []string{"host", "revoke", "example-host", "-yes"}, false, "", ExitOK, []string{"hosts", "revoke-host example-host"}, ""},
+		{"unknown host", []string{"host", "revoke", "-yes", "nope"}, true, "y\n", ExitError, []string{"hosts"}, "no host nope"},
+	} {
+		h := newHarness()
+		h.client.hosts = []admin.HostView{{Name: "example-host", Enabled: true}, {Name: "other-host", Enabled: true}}
+		h.tty, h.stdin = tc.tty, tc.stdin
+		got := h.run(tc.args...)
+		if got != tc.exit || !reflect.DeepEqual(h.client.calls, tc.calls) {
+			t.Fatalf("%s: exit %d calls %q, want %d %q (stderr %q)", tc.name, got, h.client.calls, tc.exit, tc.calls, h.stderr.String())
+		}
+		errOut := h.stderr.String()
+		if tc.err != "" && !strings.Contains(errOut, tc.err) {
+			t.Fatalf("%s: stderr %q lacks %q", tc.name, errOut, tc.err)
+		}
+		if tc.name == "unknown host" {
+			continue
+		}
+		if !strings.Contains(errOut, `"name": "example-host"`) || strings.Contains(errOut, "other-host") {
+			t.Fatalf("%s: stderr shows the wrong host: %q", tc.name, errOut)
+		}
+		if prompted, want := strings.Contains(errOut, "? [y/N] "), tc.tty && !strings.Contains(strings.Join(tc.args, " "), "-yes"); prompted != want {
+			t.Fatalf("%s: prompted=%v, want %v", tc.name, prompted, want)
+		}
+		if tc.exit == ExitOK {
+			var st map[string]string
+			decodeStdout(t, h, &st)
+			if !reflect.DeepEqual(st, map[string]string{"name": "example-host", "status": "revoked"}) {
+				t.Fatalf("%s: stdout %v", tc.name, st)
+			}
+		} else if h.stdout.Len() != 0 {
+			t.Fatalf("%s: stdout %q on failure", tc.name, h.stdout.String())
+		}
 	}
 }

@@ -1,0 +1,337 @@
+package cli
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/cwrau/gatekeeper-mcp/internal/hostauth"
+	"github.com/cwrau/gatekeeper-mcp/internal/hostproto"
+	"github.com/cwrau/gatekeeper-mcp/internal/remoteproxy"
+)
+
+type fakeMain struct {
+	srv      *httptest.Server
+	mu       sync.Mutex
+	pub      ed25519.PublicKey
+	token    string
+	sessions map[string]string
+	deleted  []string
+	verifier *hostauth.Verifier
+	maxTTL   time.Duration
+}
+
+func newFakeMain(t *testing.T) *fakeMain {
+	t.Helper()
+	f := &fakeMain{token: "enroll-token", sessions: map[string]string{}}
+	f.verifier = &hostauth.Verifier{Lookup: func(host string) (ed25519.PublicKey, bool, bool) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return f.pub, true, f.pub != nil && host == "example-host"
+	}}
+	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if r.URL.Path == hostproto.PathEnroll {
+			var req hostproto.EnrollRequest
+			if json.Unmarshal(body, &req) != nil || req.Token != f.token {
+				http.Error(w, "no", http.StatusForbidden)
+				return
+			}
+			pub, err := base64.StdEncoding.DecodeString(req.PubKey)
+			if err != nil || len(pub) != ed25519.PublicKeySize {
+				http.Error(w, "no", http.StatusBadRequest)
+				return
+			}
+			f.mu.Lock()
+			f.pub = pub
+			f.mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if _, err := f.verifier.Verify(r, body); err != nil {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == hostproto.PathSessions:
+			f.mu.Lock()
+			id := "rs-" + string(rune('a'+len(f.sessions)))
+			f.sessions[id] = string(body)
+			f.mu.Unlock()
+			resp := hostproto.SessionResponse{ID: id}
+			if f.maxTTL > 0 {
+				var req hostproto.SessionRequest
+				_ = json.Unmarshal(body, &req)
+				ttl := f.maxTTL
+				if d := time.Duration(req.ExpiresInSeconds) * time.Second; d > 0 && d < ttl {
+					ttl = d
+				}
+				at := time.Now().Add(ttl)
+				resp.ExpiresAt = &at
+			}
+			json.NewEncoder(w).Encode(resp)
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, hostproto.PathSessions+"/"):
+			f.mu.Lock()
+			f.deleted = append(f.deleted, strings.TrimPrefix(r.URL.Path, hostproto.PathSessions+"/"))
+			f.mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+type remoteEnv struct {
+	t      *testing.T
+	state  string
+	home   string
+	stdout bytes.Buffer
+	stderr bytes.Buffer
+}
+
+func newRemoteEnv(t *testing.T) *remoteEnv {
+	t.Helper()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &remoteEnv{t: t, home: filepath.Join(root, "home"), state: filepath.Join(root, "state")}
+}
+
+func (e *remoteEnv) run(args ...string) int {
+	e.stdout.Reset()
+	e.stderr.Reset()
+	env := Env{Stdout: &e.stdout, Stderr: &e.stderr, Getenv: func(k string) string {
+		if k == "HOME" {
+			return e.home
+		}
+		return ""
+	}}
+	return Run(append(args, "-state-dir", e.state), env)
+}
+
+func (e *remoteEnv) json(v any) {
+	e.t.Helper()
+	if err := json.Unmarshal(e.stdout.Bytes(), v); err != nil {
+		e.t.Fatalf("stdout is not JSON: %v\n%s", err, e.stdout.String())
+	}
+}
+
+func TestRemoteLifecycle(t *testing.T) {
+	m := newFakeMain(t)
+	e := newRemoteEnv(t)
+	proj := filepath.Join(e.home, "proj")
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if code := e.run("remote", "enroll", "-url", m.srv.URL, "-token", "enroll-token", "-host", "example-host"); code != ExitOK {
+		t.Fatalf("enroll: %d %s", code, e.stderr.String())
+	}
+	if !strings.Contains(e.stdout.String(), "\n  \"host\": \"example-host\"") {
+		t.Fatalf("not pretty JSON: %q", e.stdout.String())
+	}
+	if strings.Contains(e.stdout.String(), "enroll-token") {
+		t.Fatal("token echoed")
+	}
+	if code := e.run("remote", "enroll", "-url", m.srv.URL, "-token", "enroll-token", "-host", "example-host"); code != ExitError {
+		t.Fatalf("second enroll: %d", code)
+	}
+
+	if code := e.run("remote", "session", "register", "-label", "lab", "-expires", "24h", "-map", "/workspace="+proj); code != ExitOK {
+		t.Fatalf("register: %d %s", code, e.stderr.String())
+	}
+	var reg struct {
+		ID        string                             `json:"id"`
+		Token     string                             `json:"token"`
+		RemoteID  string                             `json:"remote_id"`
+		ExpiresAt string                             `json:"expires_at"`
+		PathMap   []struct{ Container, Host string } `json:"path_map"`
+	}
+	e.json(&reg)
+	if len(reg.Token) != 64 || reg.RemoteID != "rs-a" || reg.ExpiresAt == "" || reg.PathMap[0].Container != "/workspace" {
+		t.Fatalf("register output: %+v", reg)
+	}
+	raw, _ := os.ReadFile(filepath.Join(e.state, "sessions.json"))
+	if strings.Contains(string(raw), reg.Token) {
+		t.Fatal("token stored in clear")
+	}
+
+	if code := e.run("remote", "session", "list"); code != ExitOK || strings.Contains(e.stdout.String(), reg.Token) {
+		t.Fatalf("list: %d %s", code, e.stdout.String())
+	}
+	var listed []struct{ ID string }
+	e.json(&listed)
+	if len(listed) != 1 || listed[0].ID != reg.ID {
+		t.Fatalf("list = %+v", listed)
+	}
+
+	if code := e.run("remote", "session", "revoke", reg.ID); code != ExitOK {
+		t.Fatalf("revoke: %d %s", code, e.stderr.String())
+	}
+	if len(m.deleted) != 1 || m.deleted[0] != "rs-a" {
+		t.Fatalf("deleted = %v", m.deleted)
+	}
+	if code := e.run("remote", "session", "revoke", reg.ID); code != ExitError {
+		t.Fatalf("second revoke: %d", code)
+	}
+}
+
+func TestRemoteRegisterRefusesForbiddenMap(t *testing.T) {
+	m := newFakeMain(t)
+	e := newRemoteEnv(t)
+	if err := os.MkdirAll(filepath.Join(e.home, ".ssh"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if code := e.run("remote", "enroll", "-url", m.srv.URL, "-token", "enroll-token", "-host", "example-host"); code != ExitOK {
+		t.Fatalf("enroll: %d %s", code, e.stderr.String())
+	}
+	for _, host := range []string{e.home, filepath.Join(e.home, ".ssh"), e.state, "/"} {
+		if code := e.run("remote", "session", "register", "-map", "/w="+host); code != ExitError {
+			t.Errorf("%s: code %d", host, code)
+		}
+	}
+	if len(m.sessions) != 0 {
+		t.Fatal("main gatekeeper contacted for a refused map")
+	}
+}
+
+func TestRemoteRegisterWithoutEnrollment(t *testing.T) {
+	e := newRemoteEnv(t)
+	if err := os.MkdirAll(e.home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if code := e.run("remote", "session", "register", "-map", "/w="+e.home); code != ExitError || !strings.Contains(e.stderr.String(), "enroll") {
+		t.Fatalf("code %d %s", code, e.stderr.String())
+	}
+}
+
+func TestRemoteUsageErrors(t *testing.T) {
+	e := newRemoteEnv(t)
+	for _, args := range [][]string{
+		{"remote"},
+		{"remote", "bogus"},
+		{"remote", "session"},
+		{"remote", "session", "bogus"},
+		{"remote", "enroll"},
+		{"remote", "enroll", "-url", "https://x", "-token", "t"},
+		{"remote", "session", "register"},
+		{"remote", "session", "revoke"},
+		{"remote", "session", "revoke", "../x"},
+		{"remote", "serve"},
+	} {
+		if code := e.run(args...); code != ExitUsage {
+			t.Errorf("%v: code %d", args, code)
+		}
+	}
+}
+
+func TestRemoteEnrollRejectsPlainHTTPRemote(t *testing.T) {
+	e := newRemoteEnv(t)
+	if code := e.run("remote", "enroll", "-url", "http://gk.example.com", "-token", "t", "-host", "example-host"); code != ExitError {
+		t.Fatalf("code %d", code)
+	}
+	if _, err := os.Stat(e.state); err == nil {
+		t.Fatal("state dir created")
+	}
+}
+
+func TestRemoteServeRefusesNonLoopback(t *testing.T) {
+	m := newFakeMain(t)
+	e := newRemoteEnv(t)
+	if code := e.run("remote", "enroll", "-url", m.srv.URL, "-token", "enroll-token", "-host", "example-host"); code != ExitOK {
+		t.Fatalf("enroll: %d %s", code, e.stderr.String())
+	}
+	if code := e.run("remote", "serve", "-listen", "0.0.0.0:0"); code != ExitError {
+		t.Fatalf("code %d", code)
+	}
+}
+
+func registerOutput(t *testing.T, e *remoteEnv, args ...string) (expiresAt time.Time) {
+	t.Helper()
+	if code := e.run(append([]string{"remote", "session", "register", "-map", "/w=" + filepath.Join(e.home, "proj")}, args...)...); code != ExitOK {
+		t.Fatalf("register: %d %s", code, e.stderr.String())
+	}
+	var out struct {
+		ExpiresAt time.Time `json:"expires_at"`
+	}
+	e.json(&out)
+	return out.ExpiresAt
+}
+
+func enrolled(t *testing.T, m *fakeMain) *remoteEnv {
+	t.Helper()
+	e := newRemoteEnv(t)
+	if err := os.MkdirAll(filepath.Join(e.home, "proj"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if code := e.run("remote", "enroll", "-url", m.srv.URL, "-token", "enroll-token", "-host", "example-host"); code != ExitOK {
+		t.Fatalf("enroll: %d %s", code, e.stderr.String())
+	}
+	return e
+}
+
+func TestRemoteRegisterAdoptsTheServersShorterLifetime(t *testing.T) {
+	m := newFakeMain(t)
+	m.maxTTL = time.Hour
+	e := enrolled(t, m)
+	at := registerOutput(t, e, "-expires", "48h")
+	if d := time.Until(at); d <= 0 || d > time.Hour+time.Minute {
+		t.Fatalf("expires in %s, want at most the server cap of 1h", d)
+	}
+	var sent hostproto.SessionRequest
+	for _, body := range m.sessions {
+		_ = json.Unmarshal([]byte(body), &sent)
+	}
+	if sent.ExpiresInSeconds != 48*3600 {
+		t.Fatalf("requested %d seconds", sent.ExpiresInSeconds)
+	}
+}
+
+func TestRemoteRegisterKeepsTheOwnShorterLifetime(t *testing.T) {
+	m := newFakeMain(t)
+	m.maxTTL = 24 * time.Hour
+	e := enrolled(t, m)
+	at := registerOutput(t, e, "-expires", "2h")
+	if d := time.Until(at); d <= 0 || d > 2*time.Hour+time.Minute {
+		t.Fatalf("expires in %s", d)
+	}
+}
+
+func TestRemoteRegisterWithoutExpiresFollowsTheServer(t *testing.T) {
+	m := newFakeMain(t)
+	m.maxTTL = 24 * time.Hour
+	e := enrolled(t, m)
+	at := registerOutput(t, e)
+	if d := time.Until(at); d <= 23*time.Hour || d > 24*time.Hour+time.Minute {
+		t.Fatalf("expires in %s, want the server default of 24h", d)
+	}
+}
+
+func TestRemoteServeAllowFlag(t *testing.T) {
+	var f stringFlags
+	if err := f.Set("pushrules.*"); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"", " ", "a\nb"} {
+		if err := f.Set(bad); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+	c := newRemoteCommitter(remoteproxy.Identity{Host: "example-host"}, remoteproxy.OpenStore(t.TempDir()), f)
+	if len(c.ConfigAllow) != 1 || c.ConfigAllow[0] != "pushrules.*" || c.Host != "example-host" {
+		t.Fatalf("%+v", c)
+	}
+}

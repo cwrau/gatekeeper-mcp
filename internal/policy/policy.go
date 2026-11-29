@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -83,8 +84,10 @@ type Config struct {
 		MCP         string `yaml:"mcp"`
 		Approval    string `yaml:"approval"`
 		AdminSocket string `yaml:"admin_socket"`
+		Hosts       string `yaml:"hosts"`
 	} `yaml:"listen"`
-	Approval struct {
+	RemoteHosts map[string]RemoteHost `yaml:"remote_hosts"`
+	Approval    struct {
 		Timeout           time.Duration `yaml:"timeout"`
 		BaseURL           string        `yaml:"base_url"`
 		NotifyURLTemplate string        `yaml:"notify_url_template"`
@@ -130,6 +133,118 @@ const (
 	DefaultMaxUpstreamProcesses = 32
 	maxUpstreamProcesses        = 1024
 )
+
+var hostNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
+
+const (
+	DefaultMaxUploadMiB = 256
+	DefaultMaxDiffKiB   = 4096
+	DefaultSessionTTL   = 24 * time.Hour
+	DefaultMaxSessions  = 32
+	DefaultMaxRepos     = 256
+	maxUploadMiB        = 4096
+	maxDiffKiB          = 65536
+	maxSessionTTL       = 720 * time.Hour
+	maxSessionsPerHost  = 1024
+	maxReposPerHost     = 65536
+)
+
+type RemoteHost struct {
+	ScratchDir   string        `yaml:"scratch_dir"`
+	ScratchRules []ScratchRule `yaml:"scratch_rules"`
+	MaxUploadMiB Int           `yaml:"max_upload_mib"`
+	MaxDiffKiB   Int           `yaml:"max_diff_kib"`
+	Profile      string        `yaml:"profile"`
+	SessionTTL   time.Duration `yaml:"session_ttl"`
+	MaxSessions  Int           `yaml:"max_sessions"`
+	MaxRepos     Int           `yaml:"max_repos"`
+	GitHooks     string        `yaml:"git_hooks"`
+}
+
+type ScratchRule struct {
+	Match string `yaml:"match"`
+	Dir   string `yaml:"dir"`
+	re    *regexp.Regexp
+}
+
+func (r ScratchRule) Regexp() *regexp.Regexp { return r.re }
+
+func cleanAbs(p string) bool { return filepath.IsAbs(p) && filepath.Clean(p) == p && p != "/" }
+
+func (c *Config) validateRemoteHosts() error {
+	if c.Listen.Hosts != "" {
+		host, port, err := splitListen("listen.hosts", c.Listen.Hosts)
+		if err != nil {
+			return err
+		}
+		if !isLoopbackHost(host) {
+			return fmt.Errorf("listen.hosts must bind a loopback address, got %q", c.Listen.Hosts)
+		}
+		for _, o := range []struct{ name, addr string }{{"listen.mcp", c.Listen.MCP}, {"listen.approval", c.Listen.Approval}} {
+			oh, op, err := splitListen(o.name, o.addr)
+			if err != nil {
+				return err
+			}
+			if op == port && bindsOverlap(oh, host) {
+				return fmt.Errorf("listen.hosts and %s must be different addresses, both claim %q and %q", o.name, c.Listen.Hosts, o.addr)
+			}
+		}
+	}
+	stateDir := filepath.Dir(c.StateDB)
+	for name, h := range c.RemoteHosts {
+		if !hostNameRe.MatchString(name) {
+			return fmt.Errorf("remote_hosts: invalid host name %q", name)
+		}
+		dirs := []struct{ what, p string }{}
+		if h.ScratchDir != "" {
+			dirs = append(dirs, struct{ what, p string }{"scratch_dir", h.ScratchDir})
+		}
+		for i := range h.ScratchRules {
+			r := &h.ScratchRules[i]
+			if r.Match == "" {
+				return fmt.Errorf("remote_hosts.%s.scratch_rules[%d].match must not be empty", name, i)
+			}
+			re, err := regexp.Compile(r.Match)
+			if err != nil {
+				return fmt.Errorf("remote_hosts.%s.scratch_rules[%d].match: %w", name, i, err)
+			}
+			r.re = re
+			dirs = append(dirs, struct{ what, p string }{fmt.Sprintf("scratch_rules[%d].dir", i), r.Dir})
+		}
+		for _, d := range dirs {
+			if !cleanAbs(d.p) {
+				return fmt.Errorf("remote_hosts.%s.%s must be an absolute, clean path other than /, got %q", name, d.what, d.p)
+			}
+			if d.p == stateDir || strings.HasPrefix(stateDir, d.p+"/") {
+				return fmt.Errorf("remote_hosts.%s.%s must not be the state directory %q or one of its parents", name, d.what, stateDir)
+			}
+		}
+		if len(h.Profile) > 64 || strings.ContainsFunc(h.Profile, func(r rune) bool {
+			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '-')
+		}) {
+			return fmt.Errorf("remote_hosts.%s.profile may only contain letters, digits, '.', '_' and '-' (at most 64)", name)
+		}
+		if h.GitHooks != "" && h.GitHooks != "inherit" && h.GitHooks != GitHooksNone {
+			return fmt.Errorf("remote_hosts.%s.git_hooks must be inherit or none, got %q", name, h.GitHooks)
+		}
+		if h.MaxUploadMiB < 0 || h.MaxUploadMiB > maxUploadMiB {
+			return fmt.Errorf("remote_hosts.%s.max_upload_mib must be between 1 and %d (0 or unset: default), got %d", name, maxUploadMiB, h.MaxUploadMiB)
+		}
+		if h.SessionTTL < 0 || h.SessionTTL > maxSessionTTL {
+			return fmt.Errorf("remote_hosts.%s.session_ttl must be between 1s and %s (unset: %s), got %s", name, maxSessionTTL, DefaultSessionTTL, h.SessionTTL)
+		}
+		if h.MaxSessions < 0 || h.MaxSessions > maxSessionsPerHost {
+			return fmt.Errorf("remote_hosts.%s.max_sessions must be between 1 and %d (0 or unset: %d), got %d", name, maxSessionsPerHost, DefaultMaxSessions, h.MaxSessions)
+		}
+		if h.MaxRepos < 0 || h.MaxRepos > maxReposPerHost {
+			return fmt.Errorf("remote_hosts.%s.max_repos must be between 1 and %d (0 or unset: %d), got %d", name, maxReposPerHost, DefaultMaxRepos, h.MaxRepos)
+		}
+		if h.MaxDiffKiB < 0 || h.MaxDiffKiB > maxDiffKiB {
+			return fmt.Errorf("remote_hosts.%s.max_diff_kib must be between 1 and %d (0 or unset: default), got %d", name, maxDiffKiB, h.MaxDiffKiB)
+		}
+	}
+	return nil
+}
 
 // UpstreamSettings tunes the upstream MCP pool. A nil IdleTimeout means the
 // default; an explicit 0s disables idle reaping.
@@ -199,6 +314,27 @@ func Load(file string) (*Config, error) {
 	}
 	if c.Upstreams.MaxProcesses == 0 {
 		c.Upstreams.MaxProcesses = DefaultMaxUpstreamProcesses
+	}
+	for name, h := range c.RemoteHosts {
+		if h.GitHooks == "" {
+			h.GitHooks = "inherit"
+		}
+		if h.MaxUploadMiB == 0 {
+			h.MaxUploadMiB = DefaultMaxUploadMiB
+		}
+		if h.MaxDiffKiB == 0 {
+			h.MaxDiffKiB = DefaultMaxDiffKiB
+		}
+		if h.SessionTTL == 0 {
+			h.SessionTTL = DefaultSessionTTL
+		}
+		if h.MaxSessions == 0 {
+			h.MaxSessions = DefaultMaxSessions
+		}
+		if h.MaxRepos == 0 {
+			h.MaxRepos = DefaultMaxRepos
+		}
+		c.RemoteHosts[name] = h
 	}
 	if err := c.validate(); err != nil {
 		return nil, fmt.Errorf("%s: %w", file, err)
@@ -339,6 +475,9 @@ func (c *Config) validate() error {
 	}
 	if mcpPort == apprPort && bindsOverlap(mcpHost, apprHost) {
 		return fmt.Errorf("listen.mcp and listen.approval must be different addresses, both claim %q and %q", c.Listen.MCP, c.Listen.Approval)
+	}
+	if err := c.validateRemoteHosts(); err != nil {
+		return err
 	}
 	for i, a := range c.NotifyCommand {
 		if a == "" {

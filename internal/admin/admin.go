@@ -58,6 +58,7 @@ type SessionView struct {
 	ID        string             `json:"id"`
 	Label     string             `json:"label"`
 	Profile   string             `json:"profile,omitempty"`
+	Host      string             `json:"host,omitempty"`
 	PathMap   []session.PathPair `json:"path_map"`
 	ExpiresAt *time.Time         `json:"expires_at,omitempty"`
 }
@@ -318,7 +319,7 @@ func (a *API) register(w http.ResponseWriter, r *http.Request) {
 func (a *API) list(w http.ResponseWriter, _ *http.Request) {
 	out := []SessionView{}
 	for _, s := range a.Sessions.List() {
-		out = append(out, SessionView{ID: s.ID, Label: s.Label, Profile: s.Profile, PathMap: s.PathMap, ExpiresAt: s.ExpiresAt})
+		out = append(out, SessionView{ID: s.ID, Label: s.Label, Profile: s.Profile, Host: s.Host, PathMap: s.PathMap, ExpiresAt: s.ExpiresAt})
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -579,6 +580,9 @@ func (a *API) Handler() http.Handler {
 		{"POST", "/sessions", a.register},
 		{"GET", "/sessions", a.list},
 		{"DELETE", "/sessions/{id}", a.revoke},
+		{"POST", "/hosts", a.addHost},
+		{"GET", "/hosts", a.listHosts},
+		{"DELETE", "/hosts/{name}", a.revokeHost},
 		{"PUT", "/sessions/{id}/upstreams", a.setUpstreams},
 		{"GET", "/sessions/{id}/upstreams", a.listUpstreams},
 		{"GET", "/pending", a.pending},

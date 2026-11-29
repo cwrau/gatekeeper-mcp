@@ -3,6 +3,7 @@ listen:
   mcp: 172.17.0.1:8787
   approval: 127.0.0.1:8788
   admin_socket: /run/user/1000/gatekeeper/admin.sock
+  # hosts: 127.0.0.1:8789   # remote host listener, loopback only, needs a restart (see README "Remote hosts")
 approval:
   timeout: 10m
   base_url: https://gate.example.com
@@ -28,6 +29,20 @@ sessions_path: /home/me/.local/state/gatekeeper/sessions.json
 #   idle_timeout: 30m   # 0s disables stopping idle stdio upstreams
 #   max_processes: 32
 #   path: /home/me/.local/bin:/usr/bin   # PATH for stdio upstreams
+# Remote hosts (see README "Remote hosts"). listen.hosts is loopback only and needs a restart.
+# listen.hosts goes into the listen block at the top (see the commented line there).
+# remote_hosts:            # limits per host name; the identity comes from `gatekeeper host add`
+#   example-host:
+#     scratch_dir: /home/me/work/.gatekeeper-remote
+#     scratch_rules:       # first whole match of host/path of the repo URL wins
+#       - match: 'github\.com/example-org/.*'
+#         dir: /home/me/projects/.gatekeeper-remote
+#     max_upload_mib: 256
+#     max_diff_kib: 4096
+#     profile: remote      # session profile of this host's sessions, never taken from the host
+#     session_ttl: 24h     # longest session lifetime, default 24h, at most 720h
+#     max_sessions: 32     # live sessions per host
+#     max_repos: 256       # scratch repositories per host
 # git_hooks: none (the default) or host.
 #   none: gatekeeper adds no hook (core.hooksPath=/dev/null, --no-verify). Real git still
 #     reads the host's global config natively, so a global hook.* for another event

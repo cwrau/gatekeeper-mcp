@@ -30,6 +30,7 @@ import (
 	"github.com/cwrau/gatekeeper-mcp/internal/forge"
 	"github.com/cwrau/gatekeeper-mcp/internal/gate"
 	"github.com/cwrau/gatekeeper-mcp/internal/gitexec"
+	"github.com/cwrau/gatekeeper-mcp/internal/hostlink"
 	"github.com/cwrau/gatekeeper-mcp/internal/mcpserver"
 	"github.com/cwrau/gatekeeper-mcp/internal/policy"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
@@ -59,6 +60,7 @@ const (
 // Addrs are the addresses actually bound, so callers can use port 0.
 type Addrs struct {
 	MCP, Approval, AdminSocket string
+	Hosts                      string
 }
 
 // Options configures RunWith. Zero values select the production behavior.
@@ -102,6 +104,7 @@ type app struct {
 	mgr      *approval.Manager
 	notifier approval.Notifier
 	facts    forge.FactSource
+	hostlink *hostlink.Server
 
 	alertSem chan struct{}
 	bgMu     sync.Mutex
@@ -206,14 +209,15 @@ func RunWith(ctx context.Context, o Options) (err error) {
 		a.facts = forge.NewGatherer(forge.OSRunner{})
 	}
 	deps := &tools.Deps{
-		Gate: g, Policy: a.policy, Git: git, Forges: forges, Facts: a.facts, Sign: true, OnTamper: a.onTamper,
+		Gate: g, Policy: a.policy, Git: git, Forges: forges, Facts: a.facts, Sign: true, OnTamper: a.onTamper, AllRoots: a.allRoots,
 	}
 
-	listen := Addrs{MCP: cfg.Listen.MCP, Approval: cfg.Listen.Approval, AdminSocket: cfg.Listen.AdminSocket}
+	listen := Addrs{MCP: cfg.Listen.MCP, Approval: cfg.Listen.Approval, AdminSocket: cfg.Listen.AdminSocket, Hosts: cfg.Listen.Hosts}
 	if ov := o.Listen; ov != nil {
 		listen.MCP = cmp.Or(ov.MCP, listen.MCP)
 		listen.Approval = cmp.Or(ov.Approval, listen.Approval)
 		listen.AdminSocket = cmp.Or(ov.AdminSocket, listen.AdminSocket)
+		listen.Hosts = cmp.Or(ov.Hosts, listen.Hosts)
 	}
 	var lns []net.Listener
 	closeListeners := func() error {
@@ -248,14 +252,30 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	track := &inflight{}
 	mcpSrv := mcpServer(track.wrap(mcpserver.Handler(deps, a.sessions, mcpserver.WithUpstreams(a.pool))), base)
 	apprSrv := approvalServer(track.wrap(a.mgr.PageHandler(approval.NewRateLimiter(int(cfg.Approval.RateLimit), pageWindow), cfg.Approval.ClientIPHeader)), base)
-	adminSrv := adminServer(a.adminAPI(forbiddenRoots(listen.AdminSocket, cfg.SessionsPath, cfg.StateDB, cfg.AuditPath, cfgPath), []string{upstreamDir(cfg)}), base)
+	roots := forbiddenRoots(listen.AdminSocket, cfg.SessionsPath, cfg.StateDB, cfg.AuditPath, cfgPath)
+	adminSrv := adminServer(a.adminAPI(roots, []string{upstreamDir(cfg)}), base)
 
 	servers := []*http.Server{mcpSrv, apprSrv, adminSrv}
+	addrs := Addrs{MCP: mcpLn.Addr().String(), Approval: apprLn.Addr().String(), AdminSocket: listen.AdminSocket}
+	if listen.Hosts != "" {
+		hl, herr := a.startHostLink(cfg, deps, listen.Hosts, base, track)
+		if herr != nil {
+			return errors.Join(herr, closeListeners())
+		}
+		a.hostlink = hl.server
+		defer func() {
+			if cerr := hl.close(inflightWait); cerr != nil {
+				err = errors.Join(err, fmt.Errorf("close hostlink: %w", cerr))
+			}
+		}()
+		lns = append(lns, hl.ln)
+		servers = append(servers, hl.srv)
+		addrs.Hosts = hl.ln.Addr().String()
+	}
 	errc := make(chan error, len(servers))
 	for i, s := range servers {
 		go func(s *http.Server, ln net.Listener) { errc <- s.Serve(ln) }(s, lns[i])
 	}
-	addrs := Addrs{MCP: mcpLn.Addr().String(), Approval: apprLn.Addr().String(), AdminSocket: listen.AdminSocket}
 	slog.Info("gatekeeper listening", "mcp", addrs.MCP, "approval", addrs.Approval, "admin_socket", addrs.AdminSocket)
 
 	loopCtx, stopLoops := context.WithCancel(context.Background())
@@ -354,7 +374,7 @@ func (a *app) poolOptions(cfg *policy.Config) upstream.Options {
 func (a *app) adminAPI(roots, trees []string) *admin.API {
 	return &admin.API{
 		Sessions: a.sessions, Approvals: a.mgr, ForbiddenRoots: roots, ForbiddenTrees: trees,
-		DynamicForbidden: a.hookRoots, OnRevoke: a.onRevoke, OnUpstreamsSet: a.onUpstreamsSet,
+		DynamicForbidden: a.dynamicForbidden, OnRevoke: a.onRevoke, OnUpstreamsSet: a.onUpstreamsSet,
 	}
 }
 
@@ -500,6 +520,7 @@ func restartOnly(prev, next *policy.Config) []string {
 		{"listen.mcp", prev.Listen.MCP != next.Listen.MCP},
 		{"listen.approval", prev.Listen.Approval != next.Listen.Approval},
 		{"listen.admin_socket", prev.Listen.AdminSocket != next.Listen.AdminSocket},
+		{"listen.hosts", prev.Listen.Hosts != next.Listen.Hosts},
 		{"audit_path", prev.AuditPath != next.AuditPath},
 		{"sessions_path", prev.SessionsPath != next.SessionsPath},
 		{"state_db", prev.StateDB != next.StateDB},
@@ -618,6 +639,9 @@ func (a *app) sweepUpstreams() {
 // when the handler returns). Shutdown waits for it.
 func (a *app) onRevoke(id string) {
 	// Dropped after shutdown began: the pool is closed right after anyway.
+	if a.hostlink != nil {
+		a.hostlink.CancelSession(id)
+	}
 	a.goBackground(func() { a.pool.CloseSession(id) })
 }
 

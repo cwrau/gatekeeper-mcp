@@ -38,6 +38,7 @@ import (
 	"github.com/cwrau/gatekeeper-mcp/internal/pathmap"
 	"github.com/cwrau/gatekeeper-mcp/internal/policy"
 	"github.com/cwrau/gatekeeper-mcp/internal/remote"
+	"github.com/cwrau/gatekeeper-mcp/internal/scratch"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
 )
 
@@ -74,6 +75,8 @@ type Deps struct {
 	Sign     bool
 	AllRoots func() []string
 	OnTamper func(sess session.Session, reason string)
+	Scratch  *scratch.Manager
+	DiffDir  string
 }
 
 type CommitInput struct {
@@ -464,7 +467,7 @@ func (d *Deps) factsFor(ctx context.Context, cfg *policy.Config, info remote.Inf
 // agent-sent top-level values as canonical text; branch is the branch the
 // `protected` fact refers to ("" for tools without one).
 func (d *Deps) action(ctx context.Context, cfg *policy.Config, tool string, sess session.Session, t target, branch string, args map[string]string) policy.Action {
-	return policy.Action{Tool: tool, Profile: sess.Profile, Args: args, Facts: d.factsFor(ctx, cfg, t.info, branch)}
+	return policy.Action{Tool: tool, Profile: sess.Profile, SessionHost: sess.Host, Args: args, Facts: d.factsFor(ctx, cfg, t.info, branch)}
 }
 
 // policyFacts is what the approver sees and what a re-check compares: the rule
@@ -644,7 +647,7 @@ func (d *Deps) GitCommit(ctx context.Context, sess session.Session, in CommitInp
 	if err != nil {
 		return gate.Output{}, err
 	}
-	a := policy.Action{Tool: tool, Profile: sess.Profile, Args: map[string]string{"repo_path": in.RepoPath, "message": in.Message}}
+	a := policy.Action{Tool: tool, Profile: sess.Profile, SessionHost: sess.Host, Args: map[string]string{"repo_path": in.RepoPath, "message": in.Message}}
 	return c.do(ctx, cfg, gate.Request{
 		Action: a,
 		Desc:   approval.Desc{Tool: tool, Facts: withPolicy(map[string]string{"repo": rc.repo.WorkTree, "message": in.Message}, cfg.Evaluate(a))},

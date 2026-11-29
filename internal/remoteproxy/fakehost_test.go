@@ -1,0 +1,274 @@
+package remoteproxy
+
+import (
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/cwrau/gatekeeper-mcp/internal/hostauth"
+	"github.com/cwrau/gatekeeper-mcp/internal/hostproto"
+)
+
+const (
+	testHost   = "example-host"
+	testUpload = "0123456789abcdef0123456789abcdef"
+)
+
+type fakeUpload struct {
+	chunks map[int][]byte
+	repoID string
+}
+
+type fakeHost struct {
+	t        *testing.T
+	srv      *httptest.Server
+	pub      ed25519.PublicKey
+	verifier *hostauth.Verifier
+
+	mu          sync.Mutex
+	counts      map[string]int
+	authFailed  int
+	tips        []string
+	uploads     map[string]*fakeUpload
+	committed   map[string]hostproto.UploadCommit
+	lastArgs    hostproto.CommitArgs
+	lastSession string
+	runningN    int
+	polls       int
+	failWith    string
+	statusFor   map[string][]int
+	buildCommit func(args hostproto.CommitArgs) ([]byte, error)
+	bundle      []byte
+
+	haveURL, uploadURL string
+	sessionReq         hostproto.SessionRequest
+	maxTTL             time.Duration
+	deadlineSeconds    int
+	commitDelay        time.Duration
+	errorBody          string
+}
+
+func newFakeHost(t *testing.T, pub ed25519.PublicKey) *fakeHost {
+	t.Helper()
+	f := &fakeHost{
+		t: t, pub: pub, counts: map[string]int{}, uploads: map[string]*fakeUpload{},
+		committed: map[string]hostproto.UploadCommit{}, statusFor: map[string][]int{},
+	}
+	f.verifier = &hostauth.Verifier{Lookup: func(host string) (ed25519.PublicKey, bool, bool) {
+		return pub, true, host == testHost
+	}}
+	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func (f *fakeHost) count(key string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.counts[key]
+}
+
+func (f *fakeHost) forced(key string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	codes := f.statusFor[key]
+	if len(codes) == 0 {
+		return 0
+	}
+	f.statusFor[key] = codes[1:]
+	return codes[0]
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(v)
+}
+
+func (f *fakeHost) serve(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	if _, err := f.verifier.Verify(r, body); err != nil {
+		f.mu.Lock()
+		f.authFailed++
+		f.mu.Unlock()
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	path := r.URL.Path
+	var key string
+	switch {
+	case r.Method == "POST" && path == hostproto.PathSessions:
+		key = "create-session"
+	case r.Method == "DELETE" && strings.HasPrefix(path, hostproto.PathSessions+"/"):
+		key = "delete-session"
+	case r.Method == "GET" && strings.HasSuffix(path, "/have"):
+		key = "have"
+	case r.Method == "POST" && strings.HasSuffix(path, "/uploads"):
+		key = "upload-create"
+	case r.Method == "PUT" && strings.Contains(path, "/chunks/"):
+		key = "chunk"
+	case r.Method == "POST" && strings.HasSuffix(path, "/commit"):
+		key = "upload-commit"
+	case r.Method == "POST" && path == hostproto.PathCalls:
+		key = "call"
+	case r.Method == "GET" && strings.HasPrefix(path, hostproto.PathCalls+"/"):
+		key = "poll"
+	default:
+		http.NotFound(w, r)
+		return
+	}
+	f.mu.Lock()
+	f.counts[key]++
+	f.mu.Unlock()
+	if code := f.forced(key); code != 0 {
+		if f.errorBody != "" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(code)
+			json.NewEncoder(w).Encode(map[string]string{"error": f.errorBody})
+			return
+		}
+		http.Error(w, "forced", code)
+		return
+	}
+	switch key {
+	case "create-session":
+		var req hostproto.SessionRequest
+		_ = json.Unmarshal(body, &req)
+		resp := hostproto.SessionResponse{ID: "rs-1"}
+		f.mu.Lock()
+		f.sessionReq = req
+		if req.ExpiresInSeconds > 0 {
+			d := time.Duration(req.ExpiresInSeconds) * time.Second
+			if f.maxTTL > 0 && d > f.maxTTL {
+				d = f.maxTTL
+			}
+			at := time.Now().Add(d)
+			resp.ExpiresAt = &at
+		}
+		f.mu.Unlock()
+		writeJSON(w, resp)
+	case "delete-session":
+		w.WriteHeader(http.StatusNoContent)
+	case "have":
+		f.mu.Lock()
+		f.haveURL = r.URL.Query().Get("repo_url")
+		f.mu.Unlock()
+		writeJSON(w, hostproto.HaveResponse{Tips: f.tips})
+	case "upload-create":
+		repoID := strings.Split(path, "/")[4]
+		f.mu.Lock()
+		f.uploadURL = r.URL.Query().Get("repo_url")
+		f.uploads[testUpload] = &fakeUpload{chunks: map[int][]byte{}, repoID: repoID}
+		f.mu.Unlock()
+		writeJSON(w, hostproto.UploadCreateResponse{UploadID: testUpload})
+	case "chunk":
+		parts := strings.Split(path, "/")
+		n, _ := strconv.Atoi(parts[len(parts)-1])
+		f.mu.Lock()
+		f.uploads[parts[len(parts)-3]].chunks[n] = body
+		f.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	case "upload-commit":
+		var uc hostproto.UploadCommit
+		if json.Unmarshal(body, &uc) != nil {
+			http.Error(w, "bad", 400)
+			return
+		}
+		id := strings.Split(path, "/")[4]
+		time.Sleep(f.commitDelay)
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		up := f.uploads[id]
+		var all []byte
+		for i := 0; i < uc.Chunks; i++ {
+			c, ok := up.chunks[i]
+			if !ok {
+				http.Error(w, "missing chunk", 400)
+				return
+			}
+			all = append(all, c...)
+		}
+		sum := sha256.Sum256(all)
+		if hex.EncodeToString(sum[:]) != uc.SHA256 {
+			http.Error(w, "sha mismatch", 400)
+			return
+		}
+		f.committed[id] = uc
+		f.bundle = all
+		w.WriteHeader(http.StatusNoContent)
+	case "call":
+		var cr hostproto.CallRequest
+		if json.Unmarshal(body, &cr) != nil || cr.Tool != "git_commit" {
+			http.Error(w, "bad", 400)
+			return
+		}
+		var args hostproto.CommitArgs
+		if json.Unmarshal(cr.Args, &args) != nil {
+			http.Error(w, "bad", 400)
+			return
+		}
+		f.mu.Lock()
+		f.lastArgs, f.lastSession = args, cr.Session
+		f.mu.Unlock()
+		writeJSON(w, hostproto.CallResponse{CallID: "call-1", DeadlineSeconds: f.deadlineSeconds})
+	case "poll":
+		f.mu.Lock()
+		f.polls++
+		running := f.polls <= f.runningN
+		failWith := f.failWith
+		args := f.lastArgs
+		f.mu.Unlock()
+		switch {
+		case running:
+			writeJSON(w, hostproto.CallStatus{State: hostproto.StateRunning})
+		case failWith != "":
+			writeJSON(w, hostproto.CallStatus{State: hostproto.StateFailed, Error: failWith})
+		default:
+			obj, err := f.buildCommit(args)
+			if err != nil {
+				f.t.Errorf("build commit: %v", err)
+				http.Error(w, "x", 500)
+				return
+			}
+			writeJSON(w, hostproto.CallStatus{State: hostproto.StateDone, Output: &hostproto.CallOutput{CommitObject: obj}})
+		}
+	}
+}
+
+func gitCommitObject(t *testing.T, repo string, args hostproto.CommitArgs) ([]byte, error) {
+	t.Helper()
+	argv := []string{"-C", repo, "commit-tree", "-m", args.Message}
+	if args.Base != "" {
+		argv = append(argv, "-p", args.Base)
+	}
+	cmd := exec.Command("git", append(argv, args.Tree)...)
+	cmd.Env = append(cleanEnv(), "GIT_AUTHOR_NAME=Main", "GIT_AUTHOR_EMAIL=main@example.com",
+		"GIT_COMMITTER_NAME=Main", "GIT_COMMITTER_EMAIL=main@example.com", "GIT_CONFIG_NOSYSTEM=1")
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, err
+	}
+	obj := exec.Command("git", "-C", repo, "cat-file", "commit", strings.TrimSpace(string(out)))
+	obj.Env = cleanEnv()
+	return obj.Output()
+}
+
+func cleanEnv() []string {
+	var out []string
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "GIT_") {
+			out = append(out, kv)
+		}
+	}
+	return out
+}

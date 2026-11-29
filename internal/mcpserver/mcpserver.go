@@ -50,7 +50,7 @@ func Handler(d *tools.Deps, sessions *session.Store, opts ...Option) http.Handle
 	}
 	deps := *d
 	if deps.AllRoots == nil {
-		deps.AllRoots = func() []string { return hostRoots(sessions) }
+		deps.AllRoots = func() []string { return HostRoots(sessions) }
 	}
 	px := &proxy{deps: &deps, sessions: sessions, pool: o.pool}
 	sdk := mcp.NewStreamableHTTPHandler(serverFor(&deps, px), &mcp.StreamableHTTPOptions{
@@ -66,7 +66,7 @@ func Handler(d *tools.Deps, sessions *session.Store, opts ...Option) http.Handle
 	return noOrigin(auth(sessions, postOnly(limitBody(px.route(sdk)))))
 }
 
-func hostRoots(sessions *session.Store) []string {
+func HostRoots(sessions *session.Store) []string {
 	var roots []string
 	for _, s := range sessions.List() {
 		for _, p := range s.PathMap {

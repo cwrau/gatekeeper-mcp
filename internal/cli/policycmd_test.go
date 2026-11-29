@@ -221,3 +221,36 @@ func TestPolicyUsageErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestPolicyTestSessionHost(t *testing.T) {
+	cfg := writeConfig(t, `
+version: 2
+rules:
+  - name: remote commits
+    tier: 1
+    match:
+      tools:
+        git_commit:
+          facts: {session_host: 'example-host'}
+`)
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"matching host", []string{"-session-host", "example-host"}, "remote commits"},
+		{"other host", []string{"-session-host", "other-host"}, "default"},
+		{"local session", nil, "default"},
+	}
+	for _, c := range cases {
+		args := append([]string{"policy", "test", "-config", cfg, "-tool", "git_commit"}, c.args...)
+		out, code := runCLI(t, args...)
+		if code != ExitOK || !strings.Contains(out, c.want) {
+			t.Errorf("%s: exit %d, output:\n%s", c.name, code, out)
+		}
+	}
+	out, _ := runCLI(t, "policy", "test", "-config", cfg, "-tool", "git_commit", "-session-host", "example-host")
+	if !strings.Contains(out, "fact session_host = example-host") {
+		t.Errorf("fact not shown:\n%s", out)
+	}
+}

@@ -333,3 +333,36 @@ func TestDecisionReportsUnknownFacts(t *testing.T) {
 		t.Errorf("no fact consulted, unknown %q", d.Unknown)
 	}
 }
+
+func TestSessionHostFact(t *testing.T) {
+	cfg := loadV2(t, `
+version: 2
+rules:
+  - tier: 1
+    match:
+      tools:
+        'git_commit':
+          facts: {session_host: 'example-host'}
+  - tier: 0
+    match:
+      tools:
+        'git_commit':
+          facts: {session_host: '()'}
+`)
+	cases := []struct {
+		name string
+		a    Action
+		tier Tier
+	}{
+		{"remote session matches", Action{Tool: "git_commit", SessionHost: "example-host"}, Tier1},
+		{"other host falls through", Action{Tool: "git_commit", SessionHost: "other-host"}, Deny},
+		{"local session never matches the host rule", Action{Tool: "git_commit"}, Tier0},
+		{"known with a gathered fact source", Action{Tool: "git_commit", SessionHost: "example-host", Facts: facts(map[string]string{"repo": "x"})}, Tier1},
+		{"mcp call falls to mcp_default", Action{Tool: "mcp:m/x", SessionHost: "example-host"}, Tier2},
+	}
+	for _, c := range cases {
+		if d := cfg.Evaluate(c.a); d.Tier != c.tier {
+			t.Errorf("%s: tier %v (%s), want %v", c.name, d.Tier, d.Reason, c.tier)
+		}
+	}
+}

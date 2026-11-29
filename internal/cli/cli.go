@@ -39,6 +39,9 @@ type Client interface {
 	Register(admin.RegisterRequest) (admin.RegisterResponse, error)
 	Sessions() ([]admin.SessionView, error)
 	Revoke(id string) error
+	AddHost(name string) (admin.HostAddResponse, error)
+	Hosts() ([]admin.HostView, error)
+	RevokeHost(name string) error
 	Pending() ([]admin.PendingView, error)
 	Decide(id string, approve bool) error
 	SetUpstreams(id string, defs map[string]json.RawMessage) ([]admin.UpstreamView, error)
@@ -66,16 +69,24 @@ const usageText = `usage:
   gatekeeper session register [-socket S] -label L [-profile P] [-expires 24h] -map CONTAINER=HOST [-map ...]
   gatekeeper session list [-socket S]
   gatekeeper session revoke [-socket S] ID
+  gatekeeper host add [-socket S] NAME                       (prints the one-shot enrollment token as JSON, once)
+  gatekeeper host list [-socket S]
+  gatekeeper host revoke [-socket S] [-yes] NAME            (ends all sessions of the host; the name stays taken)
+  gatekeeper remote enroll -url URL -token T -host NAME [-state-dir D]   (on a remote host: one-shot enrollment with the main gatekeeper)
+  gatekeeper remote session register [-state-dir D] [-label L] [-expires 24h] -map CONTAINER=HOST [-map ...]
+  gatekeeper remote session list [-state-dir D]
+  gatekeeper remote session revoke [-state-dir D] ID
+  gatekeeper remote serve -listen 127.0.0.1:PORT [-state-dir D] [-repo-config-allow GLOB ...]   (MCP endpoint for sandboxes on this host)
   gatekeeper upstream set [-socket S] [-f FILE] SESSION     (definitions as JSON on stdin or in FILE)
   gatekeeper upstream list [-socket S] SESSION
   gatekeeper pending [-socket S]
   gatekeeper approve [-socket S] [-yes] ID
   gatekeeper deny [-socket S] [-yes] ID
-  gatekeeper policy test [-config FILE] -tool T [-profile P] [-arg k=v ...] [-fact k=v ...] [-live URL [-branch B]]
+  gatekeeper policy test [-config FILE] -tool T [-profile P] [-session-host H] [-arg k=v ...] [-fact k=v ...] [-live URL [-branch B]]
   gatekeeper policy list [-config FILE]
 
 The admin socket is -socket, else $GATEKEEPER_SOCKET, else
-$XDG_RUNTIME_DIR/gatekeeper/admin.sock. approve and deny print the pending
+$XDG_RUNTIME_DIR/gatekeeper/admin.sock. approve, deny and host revoke print the pending
 action to stderr and ask for confirmation on the terminal unless -yes is given.`
 
 var errUsage = errors.New("usage")
@@ -123,6 +134,10 @@ func run(args []string, env Env) error {
 			return revoke(rest[1:], env)
 		}
 		return usageErr("session: unknown subcommand %q", rest[0])
+	case "host":
+		return hostCmd(rest, env)
+	case "remote":
+		return remoteCmd(rest, env)
 	case "upstream":
 		if len(rest) == 0 {
 			return usageErr("upstream: missing subcommand")
@@ -405,18 +420,8 @@ func decide(args []string, env Env, approve bool) error {
 		return err
 	}
 	if !*yes {
-		if env.Interactive == nil || !env.Interactive() {
-			return fmt.Errorf("refusing to %s without a terminal to confirm on; pass -yes after reading the action above", verb)
-		}
-		fmt.Fprintf(env.Stderr, "%s? [y/N] ", strings.ToUpper(verb[:1])+verb[1:])
-		line, err := readAnswer(env.Stdin)
-		if err != nil {
-			return fmt.Errorf("read confirmation: %w", err)
-		}
-		switch strings.ToLower(strings.TrimSpace(line)) {
-		case "y", "yes":
-		default:
-			return fmt.Errorf("aborted, approval %s not %s", id, past)
+		if err := confirm(env, verb, fmt.Sprintf("approval %s not %s", id, past)); err != nil {
+			return err
 		}
 	}
 	if err := c.Decide(id, approve); err != nil {
@@ -579,4 +584,132 @@ func upstreamList(args []string, env Env) error {
 		return err
 	}
 	return writeJSON(env.Stdout, views)
+}
+
+func confirm(env Env, verb, notDone string) error {
+	if env.Interactive == nil || !env.Interactive() {
+		return fmt.Errorf("refusing to %s without a terminal to confirm on; pass -yes after reading the action above", verb)
+	}
+	fmt.Fprintf(env.Stderr, "%s? [y/N] ", strings.ToUpper(verb[:1])+verb[1:])
+	line, err := readAnswer(env.Stdin)
+	if err != nil {
+		return fmt.Errorf("read confirmation: %w", err)
+	}
+	switch strings.ToLower(strings.TrimSpace(line)) {
+	case "y", "yes":
+		return nil
+	}
+	return fmt.Errorf("aborted, %s", notDone)
+}
+
+func oneHostName(cmd string, pos []string) (string, error) {
+	if len(pos) != 1 {
+		return "", usageErr("%s: exactly one NAME is required", cmd)
+	}
+	if !session.ValidHostName(pos[0]) {
+		return "", usageErr("%s: invalid NAME %q (a-z, 0-9 and '-', starting with a letter or digit, at most 32 characters)", cmd, pos[0])
+	}
+	return pos[0], nil
+}
+
+func hostCmd(args []string, env Env) error {
+	if len(args) == 0 {
+		return usageErr("host: missing subcommand")
+	}
+	switch args[0] {
+	case "add":
+		return hostAdd(args[1:], env)
+	case "list":
+		return hostList(args[1:], env)
+	case "revoke":
+		return hostRevoke(args[1:], env)
+	}
+	return usageErr("host: unknown subcommand %q", args[0])
+}
+
+func hostAdd(args []string, env Env) error {
+	fs := newFlags("host add")
+	dial := adminFlags(fs, env)
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	name, err := oneHostName("host add", pos)
+	if err != nil {
+		return err
+	}
+	c, err := dial()
+	if err != nil {
+		return err
+	}
+	resp, err := c.AddHost(name)
+	if err != nil {
+		return err
+	}
+	return writeJSON(env.Stdout, resp)
+}
+
+func hostList(args []string, env Env) error {
+	fs := newFlags("host list")
+	dial := adminFlags(fs, env)
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 0 {
+		return usageErr("host list takes no arguments")
+	}
+	c, err := dial()
+	if err != nil {
+		return err
+	}
+	l, err := c.Hosts()
+	if err != nil {
+		return err
+	}
+	return writeJSON(env.Stdout, l)
+}
+
+func hostRevoke(args []string, env Env) error {
+	fs := newFlags("host revoke")
+	dial := adminFlags(fs, env)
+	yes := fs.Bool("yes", false, "do not ask for confirmation")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	name, err := oneHostName("host revoke", pos)
+	if err != nil {
+		return err
+	}
+	c, err := dial()
+	if err != nil {
+		return err
+	}
+	all, err := c.Hosts()
+	if err != nil {
+		return err
+	}
+	var found *admin.HostView
+	for i := range all {
+		if all[i].Name == name {
+			found = &all[i]
+		}
+	}
+	if found == nil {
+		return fmt.Errorf("no host %s", name)
+	}
+	fmt.Fprintf(env.Stderr, "Revoke host %s (all its sessions end, the name stays taken):\n", name)
+	if err := writeJSON(env.Stderr, found); err != nil {
+		return err
+	}
+	if !*yes {
+		if err := confirm(env, "revoke", fmt.Sprintf("host %s not revoked", name)); err != nil {
+			return err
+		}
+	}
+	if err := c.RevokeHost(name); err != nil {
+		return err
+	}
+	return writeJSON(env.Stdout, map[string]string{"name": name, "status": "revoked"})
 }

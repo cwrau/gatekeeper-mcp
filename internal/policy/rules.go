@@ -7,12 +7,12 @@ import (
 	"strings"
 )
 
-// factNames is the catalogue of facts a rule may reference. profile comes from
+// factNames is the catalogue of facts a rule may reference. profile and session_host come from
 // the session, the others are gathered from the forge by the tools package.
 var factNames = map[string]bool{
 	"host": true, "repo": true, "owner": true, "forge": true, "is_fork": true, "parent": true,
 	"own_fork": true, "has_own_fork": true, "protected": true, "default_branch": true,
-	"archived": true, "profile": true,
+	"archived": true, "profile": true, "session_host": true,
 }
 
 // FactFunc returns a gathered fact. ok=false means unknown: a rule that needs
@@ -22,10 +22,11 @@ type FactFunc func(name string) (value string, ok bool)
 // Action is what a rule is matched against. Tool is "git_push" and so on, or
 // "mcp:<server>/<tool>" for a proxied call.
 type Action struct {
-	Tool    string
-	Profile string
-	Args    map[string]string
-	Facts   FactFunc
+	Tool        string
+	Profile     string
+	SessionHost string
+	Args        map[string]string
+	Facts       FactFunc
 }
 
 // Decision is the outcome of Evaluate. Its zero value is Tier0, the most
@@ -180,11 +181,14 @@ func (r Rule) label(i int) string {
 	return fmt.Sprintf("rule %d", i)
 }
 
-// fact returns a fact of a. profile is always known; a proxied MCP call has no
+// fact returns a fact of a. profile and session_host are always known; a proxied MCP call has no
 // repository, so every gathered fact is unknown for it.
 func (a Action) fact(name string) (string, bool) {
 	if name == "profile" {
 		return a.Profile, true
+	}
+	if name == "session_host" {
+		return a.SessionHost, true
 	}
 	if a.Facts == nil || IsMCPTool(a.Tool) {
 		return "", false

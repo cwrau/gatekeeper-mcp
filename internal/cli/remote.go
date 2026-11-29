@@ -1,0 +1,282 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/signal"
+	"slices"
+	"strings"
+	"syscall"
+	"time"
+	"unicode"
+
+	"github.com/cwrau/gatekeeper-mcp/internal/gitexec"
+	"github.com/cwrau/gatekeeper-mcp/internal/remoteproxy"
+	"github.com/cwrau/gatekeeper-mcp/internal/session"
+)
+
+const maxRemoteExpiry = 720 * time.Hour
+
+var remoteServeContext = func() (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+}
+
+func remoteCmd(args []string, env Env) error {
+	if len(args) == 0 {
+		return usageErr("remote: missing subcommand")
+	}
+	switch args[0] {
+	case "enroll":
+		return remoteEnroll(args[1:], env)
+	case "serve":
+		return remoteServe(args[1:], env)
+	case "session":
+		if len(args) == 1 {
+			return usageErr("remote session: missing subcommand")
+		}
+		switch args[1] {
+		case "register":
+			return remoteRegister(args[2:], env)
+		case "revoke":
+			return remoteRevoke(args[2:], env)
+		case "list":
+			return remoteList(args[2:], env)
+		}
+		return usageErr("remote session: unknown subcommand %q", args[1])
+	}
+	return usageErr("remote: unknown subcommand %q", args[0])
+}
+
+func remoteEnroll(args []string, env Env) error {
+	fs := newFlags("remote enroll")
+	url := fs.String("url", "", "base URL of the main gatekeeper host listener")
+	token := fs.String("token", "", "one-shot enrollment token from `gatekeeper host add`")
+	host := fs.String("host", "", "host name given to `gatekeeper host add`")
+	stateFlag := fs.String("state-dir", "", "state directory")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 0 || *url == "" || *token == "" || *host == "" {
+		return usageErr("remote enroll: -url, -token and -host are required, no positional arguments")
+	}
+	dir, err := remoteproxy.StateDir(*stateFlag, env.Getenv)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	res, err := remoteproxy.Enroll(ctx, nil, *url, *token, *host, dir)
+	if err != nil {
+		return err
+	}
+	return writeJSON(env.Stdout, res)
+}
+
+func remoteIdentity(stateFlag string, env Env) (string, remoteproxy.Identity, error) {
+	dir, err := remoteproxy.StateDir(stateFlag, env.Getenv)
+	if err != nil {
+		return "", remoteproxy.Identity{}, err
+	}
+	id, err := remoteproxy.LoadIdentity(dir)
+	return dir, id, err
+}
+
+type remoteSessionView struct {
+	ID        string             `json:"id"`
+	Label     string             `json:"label"`
+	PathMap   []session.PathPair `json:"path_map"`
+	RemoteID  string             `json:"remote_id"`
+	CreatedAt time.Time          `json:"created_at"`
+	ExpiresAt *time.Time         `json:"expires_at,omitempty"`
+}
+
+type remoteRegisterResponse struct {
+	remoteSessionView
+	Token string `json:"token"`
+}
+
+func viewOf(s remoteproxy.Session) remoteSessionView {
+	return remoteSessionView{ID: s.ID, Label: s.Label, PathMap: s.PathMap, RemoteID: s.RemoteID, CreatedAt: s.CreatedAt, ExpiresAt: s.ExpiresAt}
+}
+
+func remoteRegister(args []string, env Env) error {
+	fs := newFlags("remote session register")
+	label := fs.String("label", "remote", "session label")
+	expires := fs.String("expires", "", "token lifetime, e.g. 24h (default: the main gatekeeper's session lifetime)")
+	stateFlag := fs.String("state-dir", "", "state directory")
+	var maps mapFlags
+	fs.Var(&maps, "map", "CONTAINER=HOST path pair on the remote host (repeatable)")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 0 || len(maps) == 0 {
+		return usageErr("remote session register: at least one -map is required, no positional arguments")
+	}
+	var requested time.Duration
+	if *expires != "" {
+		d, err := time.ParseDuration(*expires)
+		if err != nil || d <= 0 || d > maxRemoteExpiry {
+			return errors.New("-expires must be a duration greater than zero and at most 720h")
+		}
+		requested = d
+	}
+	if *label == "" || len(*label) > 128 {
+		return errors.New("-label must be 1 to 128 bytes")
+	}
+	dir, id, err := remoteIdentity(*stateFlag, env)
+	if err != nil {
+		return err
+	}
+	pm, err := remoteproxy.ValidatePathMap(maps, remoteproxy.DefaultForbidden(dir, env.Getenv("HOME")))
+	if err != nil {
+		return err
+	}
+	token, err := remoteproxy.NewToken()
+	if err != nil {
+		return err
+	}
+	localID, err := remoteproxy.NewID()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	client := remoteproxy.NewClient(id)
+	created, err := client.CreateSession(ctx, *label, "", requested)
+	if err != nil {
+		return err
+	}
+	remoteID := created.ID
+	sess := remoteproxy.Session{
+		ID: localID, Label: *label, PathMap: pm, RemoteID: remoteID,
+		TokenHash: remoteproxy.HashToken(token), CreatedAt: time.Now(), ExpiresAt: sessionExpiry(requested, created.ExpiresAt),
+	}
+	if err := remoteproxy.OpenStore(dir).Add(sess); err != nil {
+		cctx, ccancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer ccancel()
+		return errors.Join(err, client.DeleteSession(cctx, remoteID))
+	}
+	return writeJSON(env.Stdout, remoteRegisterResponse{remoteSessionView: viewOf(sess), Token: token})
+}
+
+func sessionExpiry(requested time.Duration, server *time.Time) *time.Time {
+	var local *time.Time
+	if requested > 0 {
+		t := time.Now().Add(requested)
+		local = &t
+	}
+	switch {
+	case local == nil:
+		return server
+	case server != nil && server.Before(*local):
+		return server
+	}
+	return local
+}
+
+func remoteRevoke(args []string, env Env) error {
+	fs := newFlags("remote session revoke")
+	stateFlag := fs.String("state-dir", "", "state directory")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 || !validID(pos[0]) {
+		return usageErr("remote session revoke: exactly one valid session id is required")
+	}
+	dir, id, err := remoteIdentity(*stateFlag, env)
+	if err != nil {
+		return err
+	}
+	sess, err := remoteproxy.OpenStore(dir).Remove(pos[0])
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	if err := remoteproxy.NewClient(id).DeleteSession(ctx, sess.RemoteID); err != nil {
+		fmt.Fprintln(env.Stderr, "gatekeeper: the local session is revoked, but the main gatekeeper could not be told:", err)
+		return errors.New("remote session not deleted on the main gatekeeper; revoke it there with `gatekeeper session revoke`")
+	}
+	return writeJSON(env.Stdout, map[string]any{"revoked": sess.ID})
+}
+
+func remoteList(args []string, env Env) error {
+	fs := newFlags("remote session list")
+	stateFlag := fs.String("state-dir", "", "state directory")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 0 {
+		return usageErr("remote session list: no positional arguments")
+	}
+	dir, err := remoteproxy.StateDir(*stateFlag, env.Getenv)
+	if err != nil {
+		return err
+	}
+	list, err := remoteproxy.OpenStore(dir).List()
+	if err != nil {
+		return err
+	}
+	views := make([]remoteSessionView, 0, len(list))
+	for _, s := range list {
+		views = append(views, viewOf(s))
+	}
+	return writeJSON(env.Stdout, views)
+}
+
+type stringFlags []string
+
+func (f *stringFlags) String() string { return "" }
+
+func (f *stringFlags) Set(v string) error {
+	if strings.TrimSpace(v) == "" || strings.ContainsFunc(v, unicode.IsControl) {
+		return errors.New("must be a non-empty glob without control characters")
+	}
+	*f = append(*f, v)
+	return nil
+}
+
+func newRemoteCommitter(id remoteproxy.Identity, store *remoteproxy.Store, allow []string) *remoteproxy.Committer {
+	return &remoteproxy.Committer{
+		Host: id.Host, Link: remoteproxy.NewClient(id), Git: gitexec.OSRunner{}, Roots: store.Roots, ConfigAllow: slices.Clone(allow),
+	}
+}
+
+func remoteServe(args []string, env Env) error {
+	fs := newFlags("remote serve")
+	listen := fs.String("listen", "", "loopback address, e.g. 127.0.0.1:8790")
+	stateFlag := fs.String("state-dir", "", "state directory")
+	var allow stringFlags
+	fs.Var(&allow, "repo-config-allow", "glob of a custom repository git config key to send to the main gatekeeper, e.g. pushrules.* (repeatable)")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 0 || *listen == "" {
+		return usageErr("remote serve: -listen is required, no positional arguments")
+	}
+	if err := remoteproxy.ValidateListen(*listen); err != nil {
+		return err
+	}
+	dir, id, err := remoteIdentity(*stateFlag, env)
+	if err != nil {
+		return err
+	}
+	store := remoteproxy.OpenStore(dir)
+	committer := newRemoteCommitter(id, store, allow)
+	ln, err := net.Listen("tcp", *listen)
+	if err != nil {
+		return err
+	}
+	ctx, stop := remoteServeContext()
+	defer stop()
+	fmt.Fprintln(env.Stderr, "gatekeeper: remote proxy listening on", ln.Addr())
+	return remoteproxy.Serve(ctx, ln, remoteproxy.NewServer(store, committer).Handler())
+}
