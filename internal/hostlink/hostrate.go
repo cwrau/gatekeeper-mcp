@@ -13,6 +13,8 @@ const (
 	DefaultCallsPerMinute    = 120
 	DefaultDailyUploadBytes  = 2 << 30
 
+	DefaultDailyDownloadBytes = 2 << 30
+
 	requestBurst = 60
 	sessionBurst = 3
 	uploadBurst  = 10
@@ -22,6 +24,7 @@ const (
 
 	msgHostRate    = "rate limit exceeded for this host"
 	msgDailyUpload = "daily upload limit reached"
+	msgDailyDown   = "daily download limit reached"
 	msgDailySess   = "daily session limit reached"
 	msgQuota       = "host storage quota exceeded"
 	msgStoreUpload = "could not store the upload"
@@ -34,6 +37,8 @@ type HostRates struct {
 	UploadsPerMinute  int
 	CallsPerMinute    int
 	DailyUploadBytes  int64
+
+	DailyDownloadBytes int64
 }
 
 func (r HostRates) withDefaults() HostRates {
@@ -54,6 +59,9 @@ func (r HostRates) withDefaults() HostRates {
 	}
 	if r.DailyUploadBytes <= 0 {
 		r.DailyUploadBytes = DefaultDailyUploadBytes
+	}
+	if r.DailyDownloadBytes <= 0 {
+		r.DailyDownloadBytes = DefaultDailyDownloadBytes
 	}
 	return r
 }

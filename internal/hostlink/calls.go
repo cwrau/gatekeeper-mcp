@@ -153,6 +153,7 @@ func (s *Server) CancelSession(id string) {
 	for _, c := range cancels {
 		c()
 	}
+	s.removeSessionDownloads(id)
 }
 
 func (s *Server) lookupCall(host, id string) (*callEntry, bool) {
@@ -184,6 +185,10 @@ func (s *Server) createCall(w http.ResponseWriter, _ *http.Request, host string,
 	switch {
 	case req.Tool == hostproto.ToolGitCommit:
 		s.callCommit(w, host, sess, req)
+	case req.Tool == hostproto.ToolGitPush && s.o.Git != nil:
+		s.callPush(w, host, sess, req)
+	case req.Tool == hostproto.ToolGitFetch && s.o.Git != nil:
+		s.callFetch(w, host, sess, req)
 	case isPRTool(req.Tool) && s.o.PRs != nil:
 		s.callPR(w, host, sess, req)
 	case strings.HasPrefix(req.Tool, hostproto.MCPToolPrefix) && s.o.Upstreams != nil:
@@ -310,7 +315,11 @@ func outputBytes(st hostproto.CallStatus) int64 {
 		return 0
 	}
 	o := st.Output
-	return int64(len(o.Stdout) + len(o.Stderr) + len(o.CommitObject) + len(o.Result))
+	n := int64(len(o.Stdout) + len(o.Stderr) + len(o.CommitObject) + len(o.Result))
+	for _, r := range o.Resigned {
+		n += int64(len(r.Object))
+	}
+	return n
 }
 
 func (s *Server) enforceResultBudgetLocked(host string) {

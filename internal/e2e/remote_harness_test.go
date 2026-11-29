@@ -104,6 +104,8 @@ func pubOf(t *testing.T, key string) string {
 func (rw *rworld) writeGitConfig(t *testing.T, extra string) {
 	t.Helper()
 	mustWrite(t, rw.signers, workEmail+" "+pubOf(t, rw.workKey)+"\n"+otherEmail+" "+pubOf(t, rw.otherKey)+"\n", 0o644)
+	defaultPush := filepath.Join(rw.home, "default-pre-push.sh")
+	mustWrite(t, defaultPush, "#!/bin/sh\nexit 0\n", 0o755)
 	mustWrite(t, filepath.Join(rw.home, "work.gitconfig"), strings.Join([]string{
 		"[user]", "\tname = " + workName, "\temail = " + workEmail, "\tsigningkey = " + rw.workKey, "",
 	}, "\n"), 0o644)
@@ -116,6 +118,7 @@ func (rw *rworld) writeGitConfig(t *testing.T, extra string) {
 		"[url \"" + rw.forkBare + "\"]", "\tinsteadOf = " + forkURL,
 		"[url \"" + rw.upBare + "\"]", "\tinsteadOf = " + upstreamURL,
 		"[filter \"evil\"]", "\tclean = \"sh -c 'touch " + filepath.Join(rw.markers, "filter") + "; cat'\"",
+		"[hook \"gk-default-push\"]", "\tevent = pre-push", "\tcommand = " + defaultPush,
 		extra, "",
 	}, "\n"), 0o644)
 }
@@ -216,6 +219,14 @@ type recLink struct {
 
 func (l *recLink) UpstreamTools(ctx context.Context, sessionID, name string) ([]hostproto.ToolInfo, error) {
 	return l.inner.(remoteproxy.UpstreamLink).UpstreamTools(ctx, sessionID, name)
+}
+
+func (l *recLink) Download(ctx context.Context, info hostproto.DownloadInfo, dest string) error {
+	return l.inner.Download(ctx, info, dest)
+}
+
+func (l *recLink) DeleteDownload(ctx context.Context, id string) error {
+	return l.inner.DeleteDownload(ctx, id)
 }
 
 func (l *recLink) toolCalls() []string {

@@ -83,7 +83,7 @@ func TestServerListsTheCommitAndPRTools(t *testing.T) {
 		names = append(names, tool.Name)
 	}
 	slices.Sort(names)
-	if !slices.Equal(names, []string{"git_commit", "pr_comment", "pr_create", "pr_merge"}) {
+	if !slices.Equal(names, []string{"git_commit", "git_fetch", "git_push", "pr_comment", "pr_create", "pr_merge"}) {
 		t.Fatalf("tools = %v", names)
 	}
 	for _, tool := range res.Tools {

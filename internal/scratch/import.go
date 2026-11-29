@@ -7,25 +7,9 @@ import (
 	"fmt"
 	"os"
 	"strings"
-)
 
-var fsckArgs = []string{
-	"-c", "transfer.fsckObjects=true",
-	"-c", "fetch.fsck.badFilemode=error",
-	"-c", "fetch.fsck.gitattributesSymlink=error",
-	"-c", "fetch.fsck.gitignoreSymlink=error",
-	"-c", "fetch.fsck.mailmapSymlink=error",
-	"-c", "fetch.fsck.gitmodulesParse=error",
-	"-c", "fetch.fsck.nulInCommit=error",
-	"-c", "fetch.fsck.emptyName=error",
-	"-c", "fetch.fsck.largePathname=error",
-	"-c", "fetch.fsck.hasDot=error",
-	"-c", "fetch.fsck.hasDotdot=error",
-	"-c", "fetch.fsck.hasDotgit=error",
-	"-c", "fetch.fsck.fullPathname=error",
-	"-c", "fetch.fsck.zeroPaddedFilemode=error",
-	"-c", "fetch.fsck.nullSha1=error",
-}
+	"github.com/cwrau/gatekeeper-mcp/internal/gitexec"
+)
 
 var importConfigArgs = []string{
 	"-c", "pack.threads=1",
@@ -50,9 +34,11 @@ func (r *Repo) Import(ctx context.Context, bundlePath string) error {
 	defer r.mu.Unlock()
 	r.m.touch(r.Dir)
 	defer r.m.Invalidate(r.host)
-	if err := r.m.ensureRoom(r.cfg, r.host, fi.Size(), r.Dir); err != nil {
+	releaseRoom, err := r.m.reserveRoom(r.cfg, r.host, fi.Size(), r.Dir)
+	if err != nil {
 		return err
 	}
+	defer releaseRoom()
 
 	var raw [8]byte
 	if _, err := rand.Read(raw[:]); err != nil {
@@ -74,7 +60,7 @@ func (r *Repo) Import(ctx context.Context, bundlePath string) error {
 	}
 
 	o := runOpts{timeout: r.cfg.importTimeout(), memLimit: r.cfg.importMemLimit(), limiter: limiter}
-	args := append(append(append([]string{}, importConfigArgs...), fsckArgs...), importFetchArgs...)
+	args := append(append(append([]string{}, importConfigArgs...), gitexec.FsckArgs()...), importFetchArgs...)
 	args = append(args, "--", bundlePath, "+refs/heads/*:"+prefix+"*")
 	if _, err := r.git(ctx, o, args...); err != nil {
 		return fmt.Errorf("import bundle: %w", err)

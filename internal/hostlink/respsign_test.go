@@ -72,6 +72,7 @@ func TestEveryAuthenticatedRouteIsSigned(t *testing.T) {
 		{"upload create", "POST", hostproto.UploadsPath(repoID, ""), []byte("{}"), 0},
 		{"chunk unknown", "PUT", hostproto.ChunkPath("0123456789abcdef0123456789abcdef", 0), []byte("x"), 0},
 		{"commit unknown", "POST", hostproto.UploadCommitPath("0123456789abcdef0123456789abcdef"), []byte("{}"), 0},
+		{"download unknown", "GET", hostproto.DownloadChunkPath("0123456789abcdef0123456789abcdef", 0), nil, http.StatusNotFound},
 		{"delete session 204", "DELETE", hostproto.SessionPath(sessID), nil, http.StatusNoContent},
 	}
 	for _, c := range cases {

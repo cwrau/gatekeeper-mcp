@@ -18,6 +18,7 @@ import (
 
 	"github.com/cwrau/gatekeeper-mcp/internal/hostauth"
 	"github.com/cwrau/gatekeeper-mcp/internal/hostproto"
+	"github.com/cwrau/gatekeeper-mcp/internal/remotegit"
 	"github.com/cwrau/gatekeeper-mcp/internal/remoteproxy"
 )
 
@@ -282,6 +283,8 @@ func TestRemoteUsageErrors(t *testing.T) {
 		{"remote", "session", "revoke"},
 		{"remote", "session", "revoke", "../x"},
 		{"remote", "serve"},
+		{"remote", "serve", "-listen", "127.0.0.1:0", "-max-download-mib", "0"},
+		{"remote", "serve", "-listen", "127.0.0.1:0", "-max-download-mib", "65537"},
 	} {
 		if code := e.run(args...); code != ExitUsage {
 			t.Errorf("%v: code %d", args, code)
@@ -520,5 +523,24 @@ func TestRemoteRegisterSurfacesAnUnknownUpstream(t *testing.T) {
 	}
 	if list, _ := remoteproxy.OpenStore(e.state).List(); len(list) != 0 {
 		t.Fatalf("session stored: %+v", list)
+	}
+}
+
+func TestServeOptionsApplyToTheCommitter(t *testing.T) {
+	c := &remoteproxy.Committer{Link: &remoteproxy.Client{}}
+	applyServeOptions(c, remotegit.Verifier{}, 7, true)
+	if !c.RequireMemLimit || c.Link.(*remoteproxy.Client).MaxDownload != 7<<20 {
+		t.Fatalf("%+v", c)
+	}
+	applyServeOptions(c, remotegit.Verifier{}, 7, false)
+	if c.RequireMemLimit {
+		t.Fatal("require-mem-limit stuck")
+	}
+}
+
+func TestRemoteServeRejectsANonBooleanRequireMemLimit(t *testing.T) {
+	e := newRemoteEnv(t)
+	if code := e.run("remote", "serve", "-listen", "127.0.0.1:0", "-require-mem-limit=maybe"); code != ExitUsage {
+		t.Fatalf("code %d", code)
 	}
 }

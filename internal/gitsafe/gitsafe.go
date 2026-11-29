@@ -383,3 +383,28 @@ func RemoteURLs(entries []Entry) map[string]string {
 	}
 	return out
 }
+
+// CustomKey reports whether key is a plain variable of a custom section (such as pushrules.skip):
+// a literal section that is not one git defines, a dotted name of letters, digits and '-', and no
+// subsection. These are the only keys copied into a shadow config for a hook to read.
+func CustomKey(key string) bool {
+	sec, name, found := strings.Cut(key, ".")
+	if !found || sec == "" || name == "" || strings.Contains(name, ".") || hardDeny != nil && matchAny(hardDeny, key) {
+		return false
+	}
+	if slices.Contains(copyReservedSections, strings.ToLower(sec)) {
+		return false
+	}
+	ok := func(s string, first bool) bool {
+		for i, r := range s {
+			switch {
+			case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z':
+			case (r >= '0' && r <= '9' || r == '-') && !(first && i == 0):
+			default:
+				return false
+			}
+		}
+		return true
+	}
+	return ok(sec, true) && ok(name, true)
+}

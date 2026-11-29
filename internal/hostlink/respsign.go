@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 
@@ -79,4 +80,19 @@ func (rw *respWriter) finish() {
 	if len(body) > 0 {
 		_, _ = rw.w.Write(body)
 	}
+}
+
+func (rw *respWriter) stream(status int, contentType string, size int64, bodyHashHex string, body io.Reader) error {
+	if rw.done {
+		return errors.New("hostlink: response already sent")
+	}
+	rw.done = true
+	h := rw.Header()
+	h.Set("Content-Type", contentType)
+	h.Set("Content-Length", strconv.FormatInt(size, 10))
+	h.Set(hostauth.HeaderBodySHA256, bodyHashHex)
+	signResponseHeader(rw.w, rw.r, rw.key, status, bodyHashHex)
+	rw.w.WriteHeader(status)
+	_, err := io.Copy(rw.w, body)
+	return err
 }

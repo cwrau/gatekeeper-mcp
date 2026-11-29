@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -194,8 +195,12 @@ func (c *countingRunner) subcommands() []string {
 	return append([]string(nil), c.subs...)
 }
 
-// subcommand returns the first argument after gitexec's "-c k=v" safety prefix.
+// subcommand returns the first argument after gitexec's "-c k=v" safety prefix
+// and after a prlimit wrapper's "--fsize=N ... -- git" prefix.
 func subcommand(args []string) string {
+	if i := slices.Index(args, "--"); i > 0 && i+2 < len(args) && strings.HasPrefix(args[0], "--fsize=") && args[i+1] == "git" {
+		args = args[i+2:]
+	}
 	for i := 0; i < len(args); i++ {
 		if args[i] == "-c" {
 			i++

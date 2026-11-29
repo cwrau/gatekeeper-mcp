@@ -39,11 +39,11 @@ func TestScratchConfigHasNoImplicitDefaultDirAndCarriesTheQuota(t *testing.T) {
 }
 
 func TestHostRatesAndGateLimitsComeFromTheHostConfig(t *testing.T) {
-	cfg := quotaConfig(t, "  h:\n    calls_per_minute: 30\n    max_upload_mib_per_day: 10\n    tier2_per_minute: 4\n    max_pending: 2\n    max_diff_store_mib: 7\n")
+	cfg := quotaConfig(t, "  h:\n    calls_per_minute: 30\n    max_upload_mib_per_day: 10\n    max_download_mib_per_day: 12\n    tier2_per_minute: 4\n    max_pending: 2\n    max_diff_store_mib: 7\n")
 	a := &app{}
 	a.cfg.Store(cfg)
 	r := a.hostRates("h")
-	if r.CallsPerMinute != 30 || r.DailyUploadBytes != 10<<20 {
+	if r.CallsPerMinute != 30 || r.DailyUploadBytes != 10<<20 || r.DailyDownloadBytes != 12<<20 {
 		t.Fatalf("%+v", r)
 	}
 	if r := a.hostRates("unknown"); r.CallsPerMinute != 0 || r.DailyUploadBytes != 0 {
@@ -97,5 +97,14 @@ func TestPruneHookMapsAHostWithoutAConfigEntryToUnknownHost(t *testing.T) {
 	_, _, err = a.pruneHostScratch("example-host")
 	if !errors.Is(err, admin.ErrUnknownHost) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestDiffByteCapAndResignLimitComeFromTheHostConfig(t *testing.T) {
+	cfg := quotaConfig(t, "  h:\n    max_diff_kib: 9\n    max_resign: 7\n")
+	a := &app{}
+	a.cfg.Store(cfg)
+	if a.maxDiffBytes("h") != 9<<10 {
+		t.Fatalf("diff cap %d", a.maxDiffBytes("h"))
 	}
 }

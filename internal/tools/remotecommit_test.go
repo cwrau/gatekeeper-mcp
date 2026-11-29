@@ -33,6 +33,7 @@ type remoteFx struct {
 	maxDiff    int64
 
 	maxTreeEntries int
+	maxScratch     int64
 }
 
 func newRemoteFixture(t *testing.T, maxDiff int64) *remoteFx {
@@ -46,7 +47,7 @@ func newRemoteFixture(t *testing.T, maxDiff int64) *remoteFx {
 	}
 	sh(t, rf.src, "init", "-q", "-b", "main")
 	mgr, err := scratch.NewManager(rf.state, func(string) (scratch.Config, bool) {
-		return scratch.Config{Dir: rf.scratchDir, MaxDiffBytes: rf.maxDiff, MaxTreeEntries: rf.maxTreeEntries}, true
+		return scratch.Config{Dir: rf.scratchDir, MaxDiffBytes: rf.maxDiff, MaxTreeEntries: rf.maxTreeEntries, MaxScratchBytes: rf.maxScratch}, true
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -50,7 +50,7 @@ func scratchConfig(cfg *policy.Config, host string) scratch.Config {
 
 func (a *app) hostRates(host string) hostlink.HostRates {
 	h := a.policy().RemoteHosts[host]
-	return hostlink.HostRates{CallsPerMinute: int(h.CallsPerMinute), DailyUploadBytes: int64(h.MaxUploadMiBPerDay) << 20}
+	return hostlink.HostRates{CallsPerMinute: int(h.CallsPerMinute), DailyUploadBytes: int64(h.MaxUploadMiBPerDay) << 20, DailyDownloadBytes: int64(h.MaxDownloadMiBPerDay) << 20}
 }
 
 func (a *app) limitGate(g *gate.Gate) {
@@ -146,9 +146,10 @@ func (a *app) startHostLink(cfg *policy.Config, deps *tools.Deps, addr string, b
 	a.scratch = mgr
 	deps.DiffDir = diffDir(cfg)
 	deps.DiffStoreBytes = a.diffStoreBytes
+	deps.MaxDiffBytes = a.maxDiffBytes
 	warnClientIPHeader(cfg)
 	srv, err := hostlink.New(hostlink.Options{
-		Store: a.sessions, Committer: deps, PRs: deps, Upstreams: mcpserver.NewUpstreams(deps, a.sessions, a.pool),
+		Store: a.sessions, Committer: deps, Git: deps, PRs: deps, DownloadDir: filepath.Join(hostlinkDir(cfg), "downloads"), Upstreams: mcpserver.NewUpstreams(deps, a.sessions, a.pool),
 		OnRevoke: a.onHostSessionRevoked, Scratch: mgr, UploadDir: filepath.Join(hostlinkDir(cfg), "uploads"),
 		ClientIPHeader: cfg.Approval.ClientIPHeader,
 		Limits: func(host string) hostlink.HostLimits {
@@ -195,4 +196,8 @@ func closeHostLink(server shutdowner, db interface{ Close() error }, timeout tim
 		return fmt.Errorf("hostlink calls still running, scratch database left open: %w", err)
 	}
 	return db.Close()
+}
+
+func (a *app) maxDiffBytes(host string) int64 {
+	return scratchConfig(a.policy(), host).MaxDiffBytes
 }

@@ -479,6 +479,14 @@ func localSchemas(t *testing.T) map[string]*mcp.Tool {
 		func(context.Context, *mcp.CallToolRequest, tools.PRCreateInput) (*mcp.CallToolResult, gate.Output, error) {
 			return nil, gate.Output{}, nil
 		})
+	mcp.AddTool(srv, &mcp.Tool{Name: "git_push", Description: "Push a local branch to the same-named branch of a configured remote." + note},
+		func(context.Context, *mcp.CallToolRequest, tools.PushInput) (*mcp.CallToolResult, gate.Output, error) {
+			return nil, gate.Output{}, nil
+		})
+	mcp.AddTool(srv, &mcp.Tool{Name: "git_fetch", Description: "Fetch all branches of a configured remote into refs/remotes/<remote>/." + note},
+		func(context.Context, *mcp.CallToolRequest, tools.FetchInput) (*mcp.CallToolResult, gate.Output, error) {
+			return nil, gate.Output{}, nil
+		})
 	mcp.AddTool(srv, &mcp.Tool{Name: "pr_comment", Description: "Comment on a pull request or merge request." + note},
 		func(context.Context, *mcp.CallToolRequest, tools.PRCommentInput) (*mcp.CallToolResult, gate.Output, error) {
 			return nil, gate.Output{}, nil

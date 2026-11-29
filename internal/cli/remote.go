@@ -307,6 +307,14 @@ func verifierFor(gnupgHome, sshSigners string) (remotegit.Verifier, error) {
 	return remotegit.Verifier{}, nil
 }
 
+func applyServeOptions(c *remoteproxy.Committer, verify remotegit.Verifier, maxDownloadMiB int64, requireMemLimit bool) {
+	c.Verify = verify
+	c.RequireMemLimit = requireMemLimit
+	if cl, ok := c.Link.(*remoteproxy.Client); ok {
+		cl.MaxDownload = maxDownloadMiB << 20
+	}
+}
+
 func remoteServe(args []string, env Env) error {
 	fs := newFlags("remote serve")
 	listen := fs.String("listen", "", "loopback address, e.g. 127.0.0.1:8790")
@@ -315,12 +323,17 @@ func remoteServe(args []string, env Env) error {
 	fs.Var(&allow, "repo-config-allow", "glob of a custom repository git config key to send to the main gatekeeper, e.g. pushrules.* (repeatable)")
 	gnupgHome := fs.String("verify-gnupghome", "", "GNUPGHOME directory holding the public key that must have signed every commit the main gatekeeper returns")
 	sshSigners := fs.String("verify-ssh-signers", "", "allowed signers file that must contain the key that signed every commit the main gatekeeper returns")
+	maxDownload := fs.Int64("max-download-mib", 256, "largest fetch download to accept from the main gatekeeper, in MiB (1-65536)")
+	requireMemLimit := fs.Bool("require-mem-limit", false, "refuse to import fetched objects when prlimit is not installed instead of running without a memory limit")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) != 0 || *listen == "" {
-		return usageErr("remote serve: -listen is required, no positional arguments")
+		return usageErr("remote serve:-listen is required, no positional arguments")
+	}
+	if *maxDownload < 1 || *maxDownload > 65536 {
+		return usageErr("remote serve: -max-download-mib must be between 1 and 65536")
 	}
 	if *gnupgHome != "" && *sshSigners != "" {
 		return usageErr("remote serve: -verify-gnupghome and -verify-ssh-signers exclude each other")
@@ -338,7 +351,7 @@ func remoteServe(args []string, env Env) error {
 	}
 	store := remoteproxy.OpenStore(dir)
 	committer := newRemoteCommitter(id, store, allow)
-	committer.Verify = verify
+	applyServeOptions(committer, verify, *maxDownload, *requireMemLimit)
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
 		return err

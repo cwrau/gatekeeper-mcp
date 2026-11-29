@@ -25,6 +25,7 @@ const (
 	defaultImportTimeout  = 120 * time.Second
 	defaultImportMemLimit = 2 << 30
 	defaultMaxBundleRefs  = 64
+	defaultMaxFetchRefs   = 1000
 	defaultMaxRepos       = 256
 
 	defaultMaxTreeEntries = 100000
@@ -83,6 +84,7 @@ type Config struct {
 
 	ImportMemLimitBytes int64
 	MaxBundleRefs       int
+	MaxFetchRefs        int
 	MaxRepos            int
 	MaxScratchBytes     int64
 	MaxTreeEntries      int
@@ -123,6 +125,13 @@ func (c Config) maxBundleRefs() int {
 	return defaultMaxBundleRefs
 }
 
+func (c Config) maxFetchRefs() int {
+	if c.MaxFetchRefs > 0 {
+		return c.MaxFetchRefs
+	}
+	return defaultMaxFetchRefs
+}
+
 func (c Config) maxDiff() int64 {
 	if c.MaxDiffBytes > 0 {
 		return c.MaxDiffBytes
@@ -151,10 +160,15 @@ type Manager struct {
 	locks   map[string]*sync.Mutex
 	createM sync.Mutex
 
-	now      func() time.Time
-	lastUsed map[string]time.Time
-	pins     map[string]int
-	usage    map[string]usageEntry
+	now        func() time.Time
+	lastUsed   map[string]time.Time
+	pins       map[string]int
+	usage      map[string]usageEntry
+	reserved   map[string]int64
+	roomMu     sync.Mutex
+	signMu     sync.Mutex
+	signing    map[string]int
+	rejections map[string][]time.Time
 
 	lookPath        func(string) (string, error)
 	requireMemLimit bool
@@ -189,6 +203,7 @@ CREATE TABLE IF NOT EXISTS signed_commits_v2 (
 	at      INTEGER NOT NULL,
 	PRIMARY KEY (sha, host, repo_id)
 ) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS signed_commits_v2_host_at ON signed_commits_v2 (host, at);
 CREATE TABLE IF NOT EXISTS host_daily (
 	host TEXT NOT NULL,
 	day  TEXT NOT NULL,
@@ -249,7 +264,7 @@ func NewManager(stateDir string, resolve func(host string) (Config, bool)) (*Man
 	}
 	return &Manager{
 		db: db, resolve: resolve, locks: map[string]*sync.Mutex{}, lookPath: exec.LookPath, requireMemLimit: true,
-		now: time.Now, lastUsed: map[string]time.Time{}, pins: map[string]int{}, usage: map[string]usageEntry{},
+		now: time.Now, lastUsed: map[string]time.Time{}, pins: map[string]int{}, usage: map[string]usageEntry{}, reserved: map[string]int64{}, signing: map[string]int{},
 	}, nil
 }
 
@@ -572,8 +587,73 @@ func (r *Repo) MarkKnown(ctx context.Context, sha string) error {
 	return r.pruneKnown(ctx)
 }
 
+func (m *Manager) SignedSince(host string, since time.Time) (int, error) {
+	var n int
+	err := m.db.QueryRow(`SELECT COUNT(*) FROM signed_commits_v2 WHERE host = ? AND at >= ?`, host, since.Unix()).Scan(&n)
+	return n, err
+}
+
 func (r *Repo) IsSigned(sha, host, repoID string) bool {
 	var one int
 	err := r.m.db.QueryRow(`SELECT 1 FROM signed_commits_v2 WHERE sha = ? AND host = ? AND repo_id = ?`, sha, host, repoID).Scan(&one)
 	return err == nil
+}
+
+// ErrSignBudget means a host has no signature left in its window.
+var ErrSignBudget = errors.New("signature budget used up")
+
+// ReserveSignature takes one signature of host's budget before it is made: it fails with
+// ErrSignBudget when the signatures recorded since `since` plus the reservations of signatures
+// still being made reach limit. The check and the reservation are one step, so concurrent pushes
+// of one host cannot overshoot. The caller records the signature, then calls release.
+func (m *Manager) ReserveSignature(host string, since time.Time, limit int) (release func(), err error) {
+	m.signMu.Lock()
+	defer m.signMu.Unlock()
+	used, err := m.SignedSince(host, since)
+	if err != nil {
+		return nil, err
+	}
+	if used+m.signing[host] >= limit {
+		return nil, fmt.Errorf("%w: %d signatures in the window, limit %d", ErrSignBudget, used+m.signing[host], limit)
+	}
+	m.signing[host]++
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			m.signMu.Lock()
+			defer m.signMu.Unlock()
+			if m.signing[host]--; m.signing[host] <= 0 {
+				delete(m.signing, host)
+			}
+		})
+	}, nil
+}
+
+// AddRejection records that a push of host was rejected by the push rules.
+func (m *Manager) AddRejection(host string) {
+	m.signMu.Lock()
+	defer m.signMu.Unlock()
+	if m.rejections == nil {
+		m.rejections = map[string][]time.Time{}
+	}
+	m.rejections[host] = append(m.rejections[host], m.now())
+}
+
+// Rejections counts the rejections of host inside the window and forgets older ones.
+func (m *Manager) Rejections(host string, window time.Duration) int {
+	m.signMu.Lock()
+	defer m.signMu.Unlock()
+	now := m.now()
+	kept := m.rejections[host][:0]
+	for _, t := range m.rejections[host] {
+		if now.Sub(t) < window {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) == 0 {
+		delete(m.rejections, host)
+	} else {
+		m.rejections[host] = kept
+	}
+	return len(kept)
 }

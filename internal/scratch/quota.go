@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -165,7 +166,33 @@ func (m *Manager) removeRepoDir(dir string) bool {
 	return true
 }
 
+func (m *Manager) reserveRoom(cfg Config, host string, need int64, keep string) (func(), error) {
+	m.roomMu.Lock()
+	defer m.roomMu.Unlock()
+	if err := m.ensureRoom(cfg, host, need, keep); err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	m.reserved[host] += need
+	m.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			if m.reserved[host] -= need; m.reserved[host] <= 0 {
+				delete(m.reserved, host)
+			}
+		})
+	}, nil
+}
+
 func (m *Manager) ensureRoom(cfg Config, host string, need int64, keep string) error {
+	if need > 0 {
+		m.mu.Lock()
+		need += m.reserved[host]
+		m.mu.Unlock()
+	}
 	limit := cfg.maxScratch()
 	usage := m.hostUsage(cfg, host, false)
 	if usage+need <= limit {

@@ -75,6 +75,17 @@ func prTool[In any](s *Server, srv *mcp.Server, sess Session, reqCtx context.Con
 		})
 }
 
+func serialized[In any](s *Server, kind, busy string, fn func(context.Context, Session, In) (string, error)) func(context.Context, Session, In) (string, error) {
+	return func(ctx context.Context, sess Session, in In) (string, error) {
+		mu, _ := s.inflight.LoadOrStore(kind+"\x00"+sess.ID, new(sync.Mutex))
+		if !mu.(*sync.Mutex).TryLock() {
+			return "", errors.New(busy)
+		}
+		defer mu.(*sync.Mutex).Unlock()
+		return fn(ctx, sess, in)
+	}
+}
+
 func (s *Server) serverFor(r *http.Request) *mcp.Server {
 	sess, ok := r.Context().Value(ctxKey{}).(Session)
 	if !ok {
@@ -92,6 +103,12 @@ func (s *Server) serverFor(r *http.Request) *mcp.Server {
 		"Comment on a pull request or merge request."+policyNote, s.Committer.PRComment)
 	prTool(s, srv, sess, reqCtx, hostproto.ToolPRMerge,
 		"Merge a pull request or merge request. Requires an approving review from someone other than the author and the host user on the current head commit."+policyNote, s.Committer.PRMerge)
+	prTool(s, srv, sess, reqCtx, ToolPush,
+		"Push a local branch to the same-named branch of a configured remote."+policyNote,
+		serialized(s, "push", "another push of this session is still in progress", s.Committer.Push))
+	prTool(s, srv, sess, reqCtx, hostproto.ToolGitFetch,
+		"Fetch all branches of a configured remote into refs/remotes/<remote>/."+policyNote,
+		serialized(s, "fetch", "another fetch of this session is still in progress", s.Committer.Fetch))
 	mcp.AddTool(srv, &mcp.Tool{Name: ToolCommit, Description: desc},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in CommitInput) (res *mcp.CallToolResult, out gate.Output, err error) {
 			defer func() {

@@ -79,6 +79,7 @@ type Deps struct {
 	DiffDir  string
 
 	DiffStoreBytes func(host string) int64
+	MaxDiffBytes   func(host string) int64
 }
 
 type CommitInput struct {

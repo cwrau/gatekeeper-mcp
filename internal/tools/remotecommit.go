@@ -43,7 +43,7 @@ type CommitResult struct {
 }
 
 type repoLock struct {
-	mu   sync.Mutex
+	slot chan struct{}
 	refs int
 }
 
@@ -52,24 +52,33 @@ var remoteRepoLocks = struct {
 	m map[string]*repoLock
 }{m: map[string]*repoLock{}}
 
-func lockRemoteRepo(dir string) func() {
+func releaseRepoLockRef(dir string, l *repoLock) {
+	remoteRepoLocks.Lock()
+	defer remoteRepoLocks.Unlock()
+	if l.refs--; l.refs <= 0 {
+		delete(remoteRepoLocks.m, dir)
+	}
+}
+
+func lockRemoteRepo(ctx context.Context, dir string) (func(), error) {
 	remoteRepoLocks.Lock()
 	l := remoteRepoLocks.m[dir]
 	if l == nil {
-		l = &repoLock{}
+		l = &repoLock{slot: make(chan struct{}, 1)}
 		remoteRepoLocks.m[dir] = l
 	}
 	l.refs++
 	remoteRepoLocks.Unlock()
-	l.mu.Lock()
-	return func() {
-		l.mu.Unlock()
-		remoteRepoLocks.Lock()
-		defer remoteRepoLocks.Unlock()
-		if l.refs--; l.refs <= 0 {
-			delete(remoteRepoLocks.m, dir)
-		}
+	select {
+	case l.slot <- struct{}{}:
+	case <-ctx.Done():
+		releaseRepoLockRef(dir, l)
+		return nil, ctx.Err()
 	}
+	return func() {
+		<-l.slot
+		releaseRepoLockRef(dir, l)
+	}, nil
 }
 
 func remoteRepoLockCount() int {
@@ -124,6 +133,7 @@ const (
 	defaultDiffStoreBytes = 512 << 20
 	msgQuota              = "host storage quota exceeded"
 	msgRepoUnavailable    = "repository not available"
+	msgRepoBusy           = "the repository is busy, try again later"
 	msgCommitFailed       = "could not create the commit"
 )
 
@@ -171,23 +181,83 @@ func dirBytes(dir string) int64 {
 func storeDiff(dir string, p scratch.Patch, budget int64) error {
 	diffStoreMu.Lock()
 	defer diffStoreMu.Unlock()
+	final, _, err := storeDiffLocked(dir, p, budget)
+	if pin := diffPins[final]; err == nil && pin != nil {
+		pin.kept = true
+	}
+	return err
+}
+
+type diffPin struct {
+	n       int
+	created bool
+	kept    bool
+}
+
+var diffPins = map[string]*diffPin{}
+
+type heldDiff struct{ path string }
+
+func storeDiffHeld(dir string, p scratch.Patch, budget int64) (heldDiff, error) {
+	diffStoreMu.Lock()
+	defer diffStoreMu.Unlock()
+	final, created, err := storeDiffLocked(dir, p, budget)
+	if err != nil {
+		return heldDiff{}, err
+	}
+	pin := diffPins[final]
+	if pin == nil {
+		pin = &diffPin{}
+		diffPins[final] = pin
+	}
+	pin.n++
+	pin.created = pin.created || created
+	return heldDiff{path: final}, nil
+}
+
+func releaseDiffs(held []heldDiff, keep bool) {
+	diffStoreMu.Lock()
+	defer diffStoreMu.Unlock()
+	for _, h := range held {
+		pin := diffPins[h.path]
+		if pin == nil {
+			continue
+		}
+		pin.kept = pin.kept || keep
+		if pin.n--; pin.n > 0 {
+			continue
+		}
+		delete(diffPins, h.path)
+		if pin.created && !pin.kept {
+			if err := os.Remove(h.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				slog.Warn("diff of a call that signed nothing could not be removed", "error", err)
+			}
+		}
+	}
+}
+
+func storeDiffLocked(dir string, p scratch.Patch, budget int64) (final string, created bool, err error) {
 	sum := sha256.Sum256(p.Bytes)
 	if hex.EncodeToString(sum[:]) != p.SHA256 {
-		return errors.New("diff hash does not match its content")
+		return "", false, errors.New("diff hash does not match its content")
 	}
 	if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
-		return err
+		return "", false, err
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
+		return "", false, err
 	}
 	if err := os.Chmod(dir, 0o700); err != nil {
-		return err
+		return "", false, err
 	}
-	final := filepath.Join(dir, p.SHA256+".patch.gz")
+	final = filepath.Join(dir, p.SHA256+".patch.gz")
 	if fi, err := os.Lstat(final); err == nil && fi.Mode().IsRegular() {
-		return nil
+		return final, false, nil
 	}
+	return final, true, writeDiffFile(dir, final, p, budget)
+}
+
+func writeDiffFile(dir, final string, p scratch.Patch, budget int64) error {
 	used := dirBytes(dir)
 	tmp, err := os.CreateTemp(dir, ".tmp-*")
 	if err != nil {
@@ -486,7 +556,10 @@ func (d *Deps) RemoteCommit(ctx context.Context, sess session.Session, in hostpr
 		Action: a,
 		Desc:   approval.Desc{Tool: tool, Facts: withPolicy(facts, dec)},
 		Run: func(ctx context.Context) (gate.Output, error) {
-			unlock := lockRemoteRepo(workTree)
+			unlock, err := lockRemoteRepo(ctx, workTree)
+			if err != nil {
+				return gate.Output{}, public(msgRepoBusy, err)
+			}
 			defer unlock()
 			res, err := d.runRemoteCommit(ctx, cfg, sess, repo, workTree, shadow, others, entries, in)
 			if err != nil {
@@ -583,7 +656,7 @@ func (d *Deps) diffStoreBudget(host string) int64 {
 }
 
 func (c *call) rejectPublic(text string, detail error) error {
-	slog.Warn("remote git_commit refused", "host", c.sess.Host, "reason", text, "error", detail)
+	slog.Warn("remote "+c.tool+" refused", "host", c.sess.Host, "reason", text, "error", detail)
 	gerr := c.d.Gate.Reject(c.sess, c.tool, c.raw, detail.Error())
 	if errors.Is(gerr, gate.ErrAudit) {
 		return toAgentIn(c.sess, c.wt, gate.ErrAudit)

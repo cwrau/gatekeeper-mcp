@@ -72,6 +72,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/cwrau/gatekeeper-mcp/internal/gitsafe"
 )
@@ -714,4 +715,71 @@ func (h hostHooks) argsFor() []string {
 		}
 	}
 	return out
+}
+
+// ErrNoPrePush means a push that must run a pre-push hook found none in the host's global and
+// system config. The push did not start.
+var ErrNoPrePush = fmt.Errorf("%w: no pre-push hook is configured on the main gatekeeper host", ErrHooks)
+
+// hasPrePush reports whether a pre-push hook can run: a runnable hook.<name> for the pre-push
+// event, or an executable pre-push file in core.hooksPath.
+func (h hostHooks) hasPrePush() bool {
+	for _, kv := range h.kv {
+		if strings.HasPrefix(kv[0], "hook.") && strings.HasSuffix(kv[0], ".event") && kv[1] == "pre-push" {
+			return true
+		}
+	}
+	if h.path == "" {
+		return false
+	}
+	fi, err := os.Stat(filepath.Join(h.path, "pre-push"))
+	return err == nil && fi.Mode().IsRegular() && fi.Mode().Perm()&0o111 != 0
+}
+
+// ErrInvalidAuthor means an author email that cannot be given to a hook as the user's identity.
+var ErrInvalidAuthor = errors.New("invalid author email")
+
+// PrePushAs runs the host's pre-push hook for pushing sha to refs/heads/<branch> of the remote
+// called name (URL url, tip remoteTip, "" for a new branch) the way PushRemote would, but with the
+// repository identity user.email set to authorEmail. A hook that only lints the commits of the
+// user's own identities (the common push-rules shape) then lints the commits that email wrote,
+// which is how a push of a remote host gets every commit checked although the host picks the
+// author. Nothing is sent anywhere. Like PushRemote it needs a pre-push hook (ErrNoPrePush).
+func PrePushAs(ctx context.Context, r Runner, repo Repo, name, url, branch, sha, remoteTip, authorEmail string) (Result, error) {
+	argErr := errors.Join(checkURL(url), checkSHA("commit", sha))
+	if err := gitsafe.ValidRef(branch); err != nil {
+		argErr = errors.Join(argErr, fmt.Errorf("%w: %w", ErrInvalidArgument, err))
+	}
+	if err := gitsafe.ValidRemoteName(name); err != nil || strings.HasSuffix(name, ".") {
+		argErr = errors.Join(argErr, fmt.Errorf("%w: invalid remote name %q", ErrInvalidArgument, name))
+	}
+	if remoteTip == "" {
+		remoteTip = strings.Repeat("0", len(sha))
+	} else {
+		argErr = errors.Join(argErr, checkSHA("remote tip", remoteTip))
+	}
+	if authorEmail == "" || len(authorEmail) > 254 || strings.ContainsAny(authorEmail, "<>") || strings.ContainsFunc(authorEmail, unicode.IsControl) {
+		argErr = errors.Join(argErr, ErrInvalidAuthor)
+	}
+	if argErr != nil {
+		return Result{}, newScrubber(repo, "").err(argErr)
+	}
+	base, err := prepareBase(repo)
+	if err != nil {
+		return Result{}, err
+	}
+	f, err := os.CreateTemp(base, "stdin-")
+	if err != nil {
+		return Result{}, fmt.Errorf("hook input: %w", osCause(err))
+	}
+	defer os.Remove(f.Name())
+	if _, err := fmt.Fprintf(f, "%s %s refs/heads/%s %s\n", sha, sha, branch, remoteTip); err != nil {
+		f.Close()
+		return Result{}, fmt.Errorf("hook input: %w", osCause(err))
+	}
+	if err := f.Close(); err != nil {
+		return Result{}, fmt.Errorf("hook input: %w", osCause(err))
+	}
+	args := []string{"-c", "user.email=" + authorEmail, "hook", "run", "--to-stdin=" + f.Name(), "pre-push", "--", name, url}
+	return runNamed(ctx, r, repo, false, true, &namedRemote{name: name, url: url}, args, nil)
 }

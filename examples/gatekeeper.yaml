@@ -48,10 +48,16 @@ sessions_path: /home/me/.local/state/gatekeeper/sessions.json
 #     max_scratch_mib: 2048          # scratch repositories of the host, idle ones are evicted, else refused
 #     max_diff_store_mib: 512        # <state>/diffs/<host>, evidence is never deleted, over it a commit is refused
 #     max_upload_mib_per_day: 2048   # uploaded bytes per UTC day
-#     calls_per_minute: 120          # call submissions per minute (burst 30)
+#     max_download_mib_per_day: 2048 # fetch bundle bytes served per UTC day
+#     max_resign: 50                 # commits one git_push may re-sign (default and hard maximum 50)
+#     max_signatures_per_day: 500    # commits main signs for this host in a rolling 24 h (re-signs of pushes)
+#     calls_per_minute: 120         # call submissions per minute (burst 30)
 #     tier2_per_minute: 12           # tier 2 requests per minute of the host's sessions together
 #     max_pending: 6                 # pending tier 2 approvals (plus recently closed) of the host
-#     git_hooks: none                # inherit = opt in to the global git_hooks: host; the hook must never run repo content
+#     git_hooks: none                # inherit = opt in to the global git_hooks: host for commits; the hook must never run repo content
+#                                    # pushes always run the global pre-push hook (none configured: push refused)
+#     push_config:                   # git config for that hook, from here only (a host's call config never reaches it)
+#       pushrules.allowDefaultPush: 'true'
 # git_hooks: none (the default) or host.
 #   none: gatekeeper adds no hook (core.hooksPath=/dev/null, --no-verify). Real git still
 #     reads the host's global config natively, so a global hook.* for another event

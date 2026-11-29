@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/cwrau/gatekeeper-mcp/internal/approval"
+	"github.com/cwrau/gatekeeper-mcp/internal/gitsafe"
 	"gopkg.in/yaml.v3"
 )
 
@@ -143,6 +144,7 @@ const (
 	DefaultMaxSessions      = 32
 	DefaultMaxRepos         = 256
 	DefaultMaxHostProcesses = 8
+	DefaultMaxResign        = 50
 	maxHostProcesses        = 256
 	maxUploadMiB            = 4096
 	maxDiffKiB              = 65536
@@ -150,16 +152,21 @@ const (
 	maxSessionsPerHost      = 1024
 	maxReposPerHost         = 65536
 
-	DefaultMaxScratchMiB      = 2048
-	DefaultMaxDiffStoreMiB    = 512
-	DefaultMaxUploadMiBPerDay = 2048
-	DefaultHostCallsPerMinute = 120
-	DefaultHostTier2PerMinute = 12
-	DefaultHostMaxPending     = 6
-	maxHostMiB                = 65536
-	maxHostCallsPerMinute     = 6000
-	maxHostTier2PerMinute     = 600
-	maxHostPending            = 20
+	DefaultMaxScratchMiB        = 2048
+	DefaultMaxDiffStoreMiB      = 512
+	DefaultMaxUploadMiBPerDay   = 2048
+	DefaultMaxDownloadMiBPerDay = 2048
+	DefaultMaxSignaturesPerDay  = 500
+	maxSignaturesPerDay         = 100000
+	maxPushConfig               = 32
+	maxPushConfigValue          = 1024
+	DefaultHostCallsPerMinute   = 120
+	DefaultHostTier2PerMinute   = 12
+	DefaultHostMaxPending       = 6
+	maxHostMiB                  = 65536
+	maxHostCallsPerMinute       = 6000
+	maxHostTier2PerMinute       = 600
+	maxHostPending              = 20
 )
 
 type RemoteHost struct {
@@ -172,14 +179,21 @@ type RemoteHost struct {
 	MaxSessions  Int           `yaml:"max_sessions"`
 	MaxRepos     Int           `yaml:"max_repos"`
 	MaxProcesses Int           `yaml:"max_processes"`
+	MaxResign    Int           `yaml:"max_resign"`
 	GitHooks     string        `yaml:"git_hooks"`
+	// PushConfig is git config the main gatekeeper gives the global pre-push hook of this host's
+	// pushes (custom sections such as pushrules.* only). It is the only source of such keys for a
+	// remote push: whatever the host sends in its call config is dropped.
+	PushConfig map[string]string `yaml:"push_config"`
 
-	MaxScratchMiB      Int `yaml:"max_scratch_mib"`
-	MaxDiffStoreMiB    Int `yaml:"max_diff_store_mib"`
-	MaxUploadMiBPerDay Int `yaml:"max_upload_mib_per_day"`
-	CallsPerMinute     Int `yaml:"calls_per_minute"`
-	Tier2PerMinute     Int `yaml:"tier2_per_minute"`
-	MaxPending         Int `yaml:"max_pending"`
+	MaxScratchMiB        Int `yaml:"max_scratch_mib"`
+	MaxDiffStoreMiB      Int `yaml:"max_diff_store_mib"`
+	MaxUploadMiBPerDay   Int `yaml:"max_upload_mib_per_day"`
+	MaxDownloadMiBPerDay Int `yaml:"max_download_mib_per_day"`
+	MaxSignaturesPerDay  Int `yaml:"max_signatures_per_day"`
+	CallsPerMinute       Int `yaml:"calls_per_minute"`
+	Tier2PerMinute       Int `yaml:"tier2_per_minute"`
+	MaxPending           Int `yaml:"max_pending"`
 }
 
 type ScratchRule struct {
@@ -251,6 +265,14 @@ func (c *Config) validateRemoteHosts() error {
 		if h.GitHooks != "" && h.GitHooks != "inherit" && h.GitHooks != GitHooksNone {
 			return fmt.Errorf("remote_hosts.%s.git_hooks must be inherit or none, got %q", name, h.GitHooks)
 		}
+		if len(h.PushConfig) > maxPushConfig {
+			return fmt.Errorf("remote_hosts.%s.push_config has more than %d keys", name, maxPushConfig)
+		}
+		for k, v := range h.PushConfig {
+			if !gitsafe.CustomKey(k) || len(v) > maxPushConfigValue || strings.ContainsAny(v, "\x00\n\r") {
+				return fmt.Errorf("remote_hosts.%s.push_config: %q is not a key of a custom section such as pushrules.<name>, or its value is longer than %d bytes or has a line break", name, k, maxPushConfigValue)
+			}
+		}
 		if h.MaxUploadMiB < 0 || h.MaxUploadMiB > maxUploadMiB {
 			return fmt.Errorf("remote_hosts.%s.max_upload_mib must be between 1 and %d (0 or unset: default), got %d", name, maxUploadMiB, h.MaxUploadMiB)
 		}
@@ -266,6 +288,9 @@ func (c *Config) validateRemoteHosts() error {
 		if h.MaxProcesses < 0 || h.MaxProcesses > maxHostProcesses {
 			return fmt.Errorf("remote_hosts.%s.max_processes must be between 1 and %d (0 or unset: %d), got %d", name, maxHostProcesses, DefaultMaxHostProcesses, h.MaxProcesses)
 		}
+		if h.MaxResign < 0 || h.MaxResign > DefaultMaxResign {
+			return fmt.Errorf("remote_hosts.%s.max_resign must be between 1 and %d (0 or unset: %d), got %d", name, DefaultMaxResign, DefaultMaxResign, h.MaxResign)
+		}
 		if h.MaxDiffKiB < 0 || h.MaxDiffKiB > maxDiffKiB {
 			return fmt.Errorf("remote_hosts.%s.max_diff_kib must be between 1 and %d (0 or unset: default), got %d", name, maxDiffKiB, h.MaxDiffKiB)
 		}
@@ -277,6 +302,8 @@ func (c *Config) validateRemoteHosts() error {
 			{"max_scratch_mib", h.MaxScratchMiB, maxHostMiB, DefaultMaxScratchMiB},
 			{"max_diff_store_mib", h.MaxDiffStoreMiB, maxHostMiB, DefaultMaxDiffStoreMiB},
 			{"max_upload_mib_per_day", h.MaxUploadMiBPerDay, maxHostMiB, DefaultMaxUploadMiBPerDay},
+			{"max_download_mib_per_day", h.MaxDownloadMiBPerDay, maxHostMiB, DefaultMaxDownloadMiBPerDay},
+			{"max_signatures_per_day", h.MaxSignaturesPerDay, maxSignaturesPerDay, DefaultMaxSignaturesPerDay},
 			{"calls_per_minute", h.CallsPerMinute, maxHostCallsPerMinute, DefaultHostCallsPerMinute},
 			{"tier2_per_minute", h.Tier2PerMinute, maxHostTier2PerMinute, DefaultHostTier2PerMinute},
 			{"max_pending", h.MaxPending, maxHostPending, DefaultHostMaxPending},
@@ -371,6 +398,12 @@ func Load(file string) (*Config, error) {
 		if h.MaxUploadMiBPerDay == 0 {
 			h.MaxUploadMiBPerDay = DefaultMaxUploadMiBPerDay
 		}
+		if h.MaxDownloadMiBPerDay == 0 {
+			h.MaxDownloadMiBPerDay = DefaultMaxDownloadMiBPerDay
+		}
+		if h.MaxSignaturesPerDay == 0 {
+			h.MaxSignaturesPerDay = DefaultMaxSignaturesPerDay
+		}
 		if h.CallsPerMinute == 0 {
 			h.CallsPerMinute = DefaultHostCallsPerMinute
 		}
@@ -397,6 +430,9 @@ func Load(file string) (*Config, error) {
 		}
 		if h.MaxProcesses == 0 {
 			h.MaxProcesses = DefaultMaxHostProcesses
+		}
+		if h.MaxResign == 0 {
+			h.MaxResign = DefaultMaxResign
 		}
 		c.RemoteHosts[name] = h
 	}

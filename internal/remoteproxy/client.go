@@ -101,6 +101,7 @@ type Client struct {
 	MaxPollFailures int
 	RequestTimeout  time.Duration
 	CommitTimeout   time.Duration
+	MaxDownload     int64
 }
 
 func NewClient(id Identity) *Client {
@@ -162,6 +163,10 @@ func (c *Client) do(ctx context.Context, method, path string, body []byte, conte
 	if len(data) > maxResponseBytes {
 		return nil, errors.New("main gatekeeper response too large")
 	}
+	return c.classify(req, resp, data)
+}
+
+func (c *Client) classify(req *http.Request, resp *http.Response, data []byte) ([]byte, error) {
 	signed, err := c.verified(req, resp, data)
 	if err != nil {
 		return nil, err

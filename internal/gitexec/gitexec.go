@@ -130,6 +130,10 @@ type Repo struct {
 	// HostHooks lets Commit and Push run the host user's global and system git hooks (see
 	// hooks.go). The zero value keeps every hook off.
 	HostHooks bool
+	// RequirePrePush makes Push (PushRemote) run the host's global pre-push hook whatever HostHooks
+	// says, and fail with ErrNoPrePush before git starts when there is none. The hook cannot be
+	// switched off through the repository entries: see RepoConfigAllow.
+	RequirePrePush bool
 	// RepoConfigAllow is the policy's repo_config_allow: the repo keys it allows (and that no
 	// generated value covers) are copied into the shadow config while host hooks are active.
 	RepoConfigAllow []string
@@ -290,7 +294,8 @@ var safeArgs = []string{
 	"-c", "protocol.allow=never",
 	"-c", "protocol.https.allow=always",
 	"-c", "protocol.ssh.allow=always",
-}
+	"-c", "http.lowSpeedLimit=1000",
+	"-c", "http.lowSpeedTime=60"}
 
 func hasControl(s string) bool { return strings.ContainsFunc(s, unicode.IsControl) }
 
@@ -612,13 +617,16 @@ func runShadow(ctx context.Context, r Runner, repo Repo, commit, hooks bool, nam
 	// --no-verify and core.hooksPath=/dev/null.
 	var hk hostHooks
 	var extra [][2]string
-	if hooks && repo.HostHooks {
+	if hooks && (repo.HostHooks || repo.RequirePrePush && !commit) {
 		remoteName := ""
 		if named != nil {
 			remoteName = named.name
 		}
 		if hk, err = discoverHooks(ctx, repo, remoteName); err != nil {
 			return Result{}, err
+		}
+		if repo.RequirePrePush && !commit && !hk.hasPrePush() {
+			return Result{}, ErrNoPrePush
 		}
 		if extra, err = hk.shadowExtra(repo); err != nil {
 			return Result{}, err

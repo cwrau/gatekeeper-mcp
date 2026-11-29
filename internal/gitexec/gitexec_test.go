@@ -281,6 +281,8 @@ var wantPrefix = []string{
 	"-c", "protocol.allow=never",
 	"-c", "protocol.https.allow=always",
 	"-c", "protocol.ssh.allow=always",
+	"-c", "http.lowSpeedLimit=1000",
+	"-c", "http.lowSpeedTime=60",
 }
 
 func ctx(t *testing.T) context.Context {

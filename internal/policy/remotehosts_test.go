@@ -189,3 +189,49 @@ func TestRemoteHostScratchRuleMatchesTheWholeKey(t *testing.T) {
 func TestRemoteHostScratchRuleCannotBreakOutOfItsAnchors(t *testing.T) {
 	loadErr(t, hostsBase+"remote_hosts:\n  h:\n    scratch_rules:\n      - match: 'a)|(b'\n        dir: /x\n", "match")
 }
+
+func TestRemoteHostMaxResignDefaultAndHardMaximum(t *testing.T) {
+	c := load(t, hostsBase+"remote_hosts:\n  h:\n    max_resign: 7\n  g: {}\n")
+	if c.RemoteHosts["h"].MaxResign != 7 || c.RemoteHosts["g"].MaxResign != DefaultMaxResign || DefaultMaxResign != 50 {
+		t.Fatalf("%+v", c.RemoteHosts)
+	}
+	load(t, hostsBase+"remote_hosts:\n  h:\n    max_resign: 50\n")
+	loadErr(t, hostsBase+"remote_hosts:\n  h:\n    max_resign: 51\n", "max_resign")
+	loadErr(t, hostsBase+"remote_hosts:\n  h:\n    max_resign: -1\n", "max_resign")
+}
+
+func TestRemoteHostMaxDownloadMiBPerDay(t *testing.T) {
+	c := load(t, hostsBase+"remote_hosts:\n  h:\n    max_download_mib_per_day: 70\n  g: {}\n")
+	if c.RemoteHosts["h"].MaxDownloadMiBPerDay != 70 || c.RemoteHosts["g"].MaxDownloadMiBPerDay != 2048 {
+		t.Fatalf("%+v", c.RemoteHosts)
+	}
+	load(t, hostsBase+"remote_hosts:\n  h:\n    max_download_mib_per_day: 65536\n")
+	loadErr(t, hostsBase+"remote_hosts:\n  h:\n    max_download_mib_per_day: 65537\n", "max_download_mib_per_day")
+	loadErr(t, hostsBase+"remote_hosts:\n  h:\n    max_download_mib_per_day: -1\n", "max_download_mib_per_day")
+}
+
+func TestRemoteHostMaxSignaturesPerDay(t *testing.T) {
+	c := load(t, hostsBase+"remote_hosts:\n  h:\n    max_signatures_per_day: 70\n  g: {}\n")
+	if c.RemoteHosts["h"].MaxSignaturesPerDay != 70 || c.RemoteHosts["g"].MaxSignaturesPerDay != DefaultMaxSignaturesPerDay {
+		t.Fatalf("%+v", c.RemoteHosts)
+	}
+	load(t, hostsBase+"remote_hosts:\n  h:\n    max_signatures_per_day: 100000\n")
+	loadErr(t, hostsBase+"remote_hosts:\n  h:\n    max_signatures_per_day: 100001\n", "max_signatures_per_day")
+	loadErr(t, hostsBase+"remote_hosts:\n  h:\n    max_signatures_per_day: -1\n", "max_signatures_per_day")
+}
+
+func TestRemoteHostPushConfig(t *testing.T) {
+	c := load(t, hostsBase+`
+remote_hosts:
+  example-host:
+    push_config:
+      pushrules.allowDefaultPush: 'true'
+      myrules.mode: strict
+`)
+	if got := c.RemoteHosts["example-host"].PushConfig["pushrules.allowDefaultPush"]; got != "true" {
+		t.Fatalf("push_config = %+v", c.RemoteHosts["example-host"].PushConfig)
+	}
+	for _, key := range []string{"core.hooksPath", "hook.x.command", "user.name", "pushrules", "pushrules.a.b", "url.x.insteadOf", "pushrules.bad key"} {
+		loadErr(t, hostsBase+"remote_hosts:\n  example-host:\n    push_config:\n      '"+key+"': x\n", "push_config")
+	}
+}

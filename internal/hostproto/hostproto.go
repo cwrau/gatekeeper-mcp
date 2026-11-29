@@ -98,6 +98,11 @@ type CallOutput struct {
 	CommitSHA    string `json:"commit_sha,omitempty"`
 
 	Result json.RawMessage `json:"result,omitempty"`
+
+	NewTip   string           `json:"new_tip,omitempty"`
+	Resigned []ResignedCommit `json:"resigned,omitempty"`
+	Download *DownloadInfo    `json:"download,omitempty"`
+	Branches []string         `json:"branches,omitempty"`
 }
 
 type CallStatus struct {
@@ -198,4 +203,57 @@ type PRMergeArgs struct {
 	Remote   string `json:"remote,omitempty"`
 	Number   int    `json:"number"`
 	Method   string `json:"method"`
+}
+
+const (
+	ToolGitPush  = "git_push"
+	ToolGitFetch = "git_fetch"
+
+	PatternDownloadChunk = Base + "/downloads/{download_id}/chunks/{n}"
+	PatternDownload      = Base + "/downloads/{download_id}"
+
+	MaxBranches = 1000
+)
+
+func DownloadPath(downloadID string) string { return Base + "/downloads/" + downloadID }
+
+var downloadIDRe = regexp.MustCompile(`^[a-f0-9]{32}$`)
+
+func ValidDownloadID(s string) bool { return downloadIDRe.MatchString(s) }
+
+func DownloadChunkPath(downloadID string, n int) string {
+	return Base + "/downloads/" + downloadID + "/chunks/" + strconv.Itoa(n)
+}
+
+type PushArgs struct {
+	RepoID   string            `json:"repo_id"`
+	RepoURL  string            `json:"repo_url"`
+	UploadID string            `json:"upload_id"`
+	RepoPath string            `json:"repo_path,omitempty"`
+	Remote   string            `json:"remote"`
+	Branch   string            `json:"branch"`
+	Tip      string            `json:"tip"`
+	Force    bool              `json:"force,omitempty"`
+	Config   map[string]string `json:"config,omitempty"`
+}
+
+type FetchArgs struct {
+	RepoID   string   `json:"repo_id"`
+	RepoURL  string   `json:"repo_url"`
+	RepoPath string   `json:"repo_path,omitempty"`
+	Remote   string   `json:"remote"`
+	Have     []string `json:"have,omitempty"`
+}
+
+type ResignedCommit struct {
+	Old    string `json:"old"`
+	New    string `json:"new"`
+	Object []byte `json:"object"`
+}
+
+type DownloadInfo struct {
+	ID     string `json:"id"`
+	Size   int64  `json:"size"`
+	Chunks int    `json:"chunks"`
+	SHA256 string `json:"sha256"`
 }

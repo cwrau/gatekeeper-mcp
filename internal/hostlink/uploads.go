@@ -83,25 +83,29 @@ func (s *Server) repoUnavailable(w http.ResponseWriter, host string, err error) 
 }
 
 func (s *Server) takeUpload(host string, args hostproto.CommitArgs) (doneUpload, int, string) {
-	if args.UploadID == "" {
+	return s.takeUploadFor(host, args.UploadID, args.RepoID, args.RepoURL)
+}
+
+func (s *Server) takeUploadFor(host, uploadID, repoID, repoURL string) (doneUpload, int, string) {
+	if uploadID == "" {
 		return doneUpload{}, http.StatusBadRequest, "upload_id is required: upload the objects first"
 	}
-	if !hostproto.ValidUploadID(args.UploadID) {
+	if !hostproto.ValidUploadID(uploadID) {
 		return doneUpload{}, http.StatusBadRequest, "invalid upload_id"
 	}
 	s.umu.Lock()
 	defer s.umu.Unlock()
-	d, ok := s.done[args.UploadID]
+	d, ok := s.done[uploadID]
 	if !ok || d.host != host {
 		return doneUpload{}, http.StatusUnprocessableEntity, "unknown upload: upload the objects again"
 	}
-	if d.repoID != args.RepoID {
+	if d.repoID != repoID {
 		return doneUpload{}, http.StatusUnprocessableEntity, "repo_id differs from the one the upload was created with"
 	}
-	if d.repoURL != args.RepoURL {
+	if d.repoURL != repoURL {
 		return doneUpload{}, http.StatusUnprocessableEntity, "repo_url differs from the one the upload was created with"
 	}
-	delete(s.done, args.UploadID)
+	delete(s.done, uploadID)
 	return d, 0, ""
 }
 

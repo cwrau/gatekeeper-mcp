@@ -67,6 +67,33 @@ type fakeHost struct {
 	handle        func(hostproto.CallRequest) hostproto.CallStatus
 	rawTools      map[string]string
 	toolsDown     atomic.Bool
+
+	downloads  map[string][]byte
+	dlChunk    int
+	dlMangle   func(n int, part []byte) []byte
+	dlHash     func(n int, hash string) string
+	dlNoHash   bool
+	dlUnsigned bool
+	deleted    []string
+}
+
+const testDownload = "fedcba9876543210fedcba9876543210"
+
+func (f *fakeHost) serveDownload(data []byte, chunk int) hostproto.DownloadInfo {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.downloads == nil {
+		f.downloads = map[string][]byte{}
+	}
+	f.downloads[testDownload] = data
+	f.dlChunk = chunk
+	if chunk <= 0 {
+		chunk = hostproto.ChunkSize
+	}
+	sum := sha256.Sum256(data)
+	return hostproto.DownloadInfo{
+		ID: testDownload, Size: int64(len(data)), Chunks: (len(data) + chunk - 1) / chunk, SHA256: hex.EncodeToString(sum[:]),
+	}
 }
 
 func newFakeHost(t *testing.T, pub ed25519.PublicKey) *fakeHost {
@@ -115,9 +142,14 @@ func (f *fakeHost) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	body := rec.Body.Bytes()
 	if rec.Header().Get("X-Test-Unauthed") == "" && !transient(rec.Code) {
-		h.Set(hostauth.HeaderRespSig, hostauth.SignResponse(testServerPriv, r, rec.Code, hostauth.BodyHash(body)))
+		signHash := hostauth.BodyHash(body)
+		if sh := rec.Header().Get("X-Test-Sig-Hash"); sh != "" {
+			signHash = sh
+		}
+		h.Set(hostauth.HeaderRespSig, hostauth.SignResponse(testServerPriv, r, rec.Code, signHash))
 	}
 	h.Del("X-Test-Unauthed")
+	h.Del("X-Test-Sig-Hash")
 	w.WriteHeader(rec.Code)
 	w.Write(body)
 }
@@ -153,6 +185,10 @@ func (f *fakeHost) serveInner(w http.ResponseWriter, r *http.Request) {
 		key = "upstreams"
 	case r.Method == "POST" && path == hostproto.PathCalls:
 		key = "call"
+	case r.Method == "GET" && strings.HasPrefix(path, hostproto.Base+"/downloads/"):
+		key = "download"
+	case r.Method == "DELETE" && strings.HasPrefix(path, hostproto.Base+"/downloads/"):
+		key = "delete-download"
 	case r.Method == "GET" && strings.HasPrefix(path, hostproto.PathCalls+"/"):
 		key = "poll"
 	default:
@@ -190,6 +226,11 @@ func (f *fakeHost) serveInner(w http.ResponseWriter, r *http.Request) {
 		f.mu.Unlock()
 		writeJSON(w, resp)
 	case "delete-session":
+		w.WriteHeader(http.StatusNoContent)
+	case "delete-download":
+		f.mu.Lock()
+		f.deleted = append(f.deleted, path)
+		f.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
 	case "have":
 		f.mu.Lock()
@@ -285,6 +326,38 @@ func (f *fakeHost) serveInner(w http.ResponseWriter, r *http.Request) {
 		f.lastArgs, f.lastSession = args, cr.Session
 		f.mu.Unlock()
 		writeJSON(w, hostproto.CallResponse{CallID: "call-1", DeadlineSeconds: f.deadlineSeconds})
+	case "download":
+		parts := strings.Split(path, "/")
+		n, _ := strconv.Atoi(parts[len(parts)-1])
+		f.mu.Lock()
+		data, ok := f.downloads[parts[len(parts)-3]]
+		chunk := f.dlChunk
+		f.mu.Unlock()
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		if chunk <= 0 {
+			chunk = hostproto.ChunkSize
+		}
+		lo := min(n*chunk, len(data))
+		hi := min(lo+chunk, len(data))
+		part := data[lo:hi]
+		signedHash := hostauth.BodyHash(part)
+		if f.dlMangle != nil {
+			part = f.dlMangle(n, part)
+		}
+		if f.dlHash != nil {
+			signedHash = f.dlHash(n, signedHash)
+		}
+		if !f.dlNoHash {
+			w.Header().Set(hostauth.HeaderBodySHA256, signedHash)
+			w.Header().Set("X-Test-Sig-Hash", signedHash)
+		}
+		if f.dlUnsigned {
+			w.Header().Set("X-Test-Unauthed", "1")
+		}
+		w.Write(part)
 	case "poll":
 		id := path[strings.LastIndex(path, "/")+1:]
 		f.mu.Lock()

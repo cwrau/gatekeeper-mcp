@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -30,6 +31,10 @@ const (
 	DefaultUploadTTL         = 30 * time.Minute
 	DefaultMaxRunning        = 8
 	DefaultMaxUploads        = 8
+	DefaultDownloadTTL       = 30 * time.Minute
+	DefaultDeliveredGrace    = 2 * time.Minute
+	DefaultMaxDownloads      = 4
+	DefaultDownloadBytes     = 1 << 30
 	DefaultMaxSessions       = 32
 	DefaultMaxPolls          = 16
 	DefaultMaxSessionCalls   = 4
@@ -65,6 +70,11 @@ type Committer interface {
 	RemoteCommit(ctx context.Context, sess session.Session, in hostproto.CommitArgs) (tools.CommitResult, error)
 }
 
+type GitTools interface {
+	RemotePush(ctx context.Context, sess session.Session, in hostproto.PushArgs) (tools.PushResult, error)
+	RemoteFetch(ctx context.Context, sess session.Session, in hostproto.FetchArgs) (tools.FetchResult, error)
+}
+
 type HostLimits struct {
 	MaxUploadBytes int64
 	SessionTTL     time.Duration
@@ -76,8 +86,15 @@ type Options struct {
 	Committer Committer
 	Scratch   *scratch.Manager
 	UploadDir string
+	Git       GitTools
 	Limits    func(host string) HostLimits
 	Rates     func(host string) HostRates
+
+	DownloadDir             string
+	DownloadTTL             time.Duration
+	DeliveredGrace          time.Duration
+	MaxDownloadsPerHost     int
+	MaxDownloadBytesPerHost int64
 
 	Profile              func(host string) string
 	ClientIPHeader       string
@@ -128,6 +145,10 @@ type Server struct {
 
 	smu sync.Mutex
 
+	dmu       sync.Mutex
+	downloads map[string]*download
+	dlPending map[string]int
+
 	pmu   sync.Mutex
 	polls map[string]int
 }
@@ -172,7 +193,25 @@ func New(o Options) (*Server, error) {
 	if o.Now == nil {
 		o.Now = time.Now
 	}
+	if o.DownloadDir == "" {
+		o.DownloadDir = filepath.Join(filepath.Dir(o.UploadDir), "downloads")
+	}
+	if o.DownloadTTL <= 0 {
+		o.DownloadTTL = DefaultDownloadTTL
+	}
+	if o.DeliveredGrace <= 0 {
+		o.DeliveredGrace = DefaultDeliveredGrace
+	}
+	if o.MaxDownloadsPerHost <= 0 {
+		o.MaxDownloadsPerHost = DefaultMaxDownloads
+	}
+	if o.MaxDownloadBytesPerHost <= 0 {
+		o.MaxDownloadBytesPerHost = DefaultDownloadBytes
+	}
 	if err := prepareUploadDir(o.UploadDir); err != nil {
+		return nil, err
+	}
+	if err := prepareDownloadDir(o.DownloadDir); err != nil {
 		return nil, err
 	}
 	s := &Server{
@@ -199,6 +238,8 @@ func New(o Options) (*Server, error) {
 		sessRunning: map[string]int{},
 		uploads:     map[string]*upload{},
 		done:        map[string]doneUpload{},
+		downloads:   map[string]*download{},
+		dlPending:   map[string]int{},
 		polls:       map[string]int{},
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
@@ -240,6 +281,7 @@ func (s *Server) janitor() {
 
 func (s *Server) sweep() {
 	s.sweepUploads()
+	s.sweepDownloads()
 	s.cmu.Lock()
 	s.sweepCallsLocked()
 	s.cmu.Unlock()
@@ -271,6 +313,8 @@ func (s *Server) routes() {
 		{"POST " + hostproto.PatternUploads, true, jsonLimit, 15 * time.Second, 60 * time.Second, s.createUpload},
 		{"PUT " + hostproto.PatternChunk, true, chunk, 10 * time.Minute, 10 * time.Minute, s.putChunk},
 		{"POST " + hostproto.PatternUploadCommit, true, jsonLimit, 15 * time.Second, 5 * time.Minute, s.commitUpload},
+		{"GET " + hostproto.PatternDownloadChunk, true, jsonLimit, 15 * time.Second, 10 * time.Minute, s.getDownloadChunk},
+		{"DELETE " + hostproto.PatternDownload, true, jsonLimit, 15 * time.Second, 15 * time.Second, s.deleteDownload},
 	}
 	for _, rt := range specs {
 		s.mux.HandleFunc(rt.pattern, func(w http.ResponseWriter, r *http.Request) { s.serve(rt, w, r) })

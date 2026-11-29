@@ -51,6 +51,8 @@ type Link interface {
 	Upload(ctx context.Context, repoID, repoURL, bundlePath string) (string, error)
 	Call(ctx context.Context, session, tool string, args any) (string, time.Duration, error)
 	Poll(ctx context.Context, callID string, deadline time.Duration) (hostproto.CallStatus, error)
+	Download(ctx context.Context, info hostproto.DownloadInfo, dest string) error
+	DeleteDownload(ctx context.Context, id string) error
 }
 
 type Committer struct {
@@ -59,9 +61,11 @@ type Committer struct {
 	Git     gitexec.Runner
 	TempDir string
 	Roots   func() []string
+	Ops     GitOps
 
-	ConfigAllow []string
-	Verify      remotegit.Verifier
+	ConfigAllow     []string
+	Verify          remotegit.Verifier
+	RequireMemLimit bool
 }
 
 func checkMessage(s string) error {
