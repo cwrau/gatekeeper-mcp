@@ -202,3 +202,31 @@ func (s *Store) Roots() []string {
 	}
 	return roots
 }
+
+// Update changes the session with the given id under the store lock. fn returns the new value;
+// ErrNoSession when there is none.
+func (s *Store) Update(id string, fn func(Session) (Session, error)) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	unlock, err := s.lockExclusive()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	list, err := s.load()
+	if err != nil {
+		return err
+	}
+	for i, e := range list {
+		if e.ID == id {
+			upd, err := fn(e)
+			if err != nil {
+				return err
+			}
+			upd.ID, upd.TokenHash, upd.CreatedAt = e.ID, e.TokenHash, e.CreatedAt
+			list[i] = upd
+			return s.save(list)
+		}
+	}
+	return ErrNoSession
+}

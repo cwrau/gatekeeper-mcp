@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/cwrau/gatekeeper-mcp/internal/admin"
 	"github.com/cwrau/gatekeeper-mcp/internal/gitexec"
 	"github.com/cwrau/gatekeeper-mcp/internal/mcpname"
 	"github.com/cwrau/gatekeeper-mcp/internal/remotegit"
@@ -178,14 +179,14 @@ func remoteRegister(args []string, env Env) error {
 		return err
 	}
 	remoteID := created.ID
-	if !sameNames(ups, created.Upstreams) {
+	if !remoteproxy.SameNames(ups, created.Upstreams) {
 		cctx, ccancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer ccancel()
 		return errors.Join(errors.New("the main gatekeeper did not confirm the requested upstreams"), client.DeleteSession(cctx, remoteID))
 	}
 	sess := remoteproxy.Session{
 		ID: localID, Label: *label, PathMap: pm, RemoteID: remoteID,
-		TokenHash: remoteproxy.HashToken(token), CreatedAt: time.Now(), ExpiresAt: sessionExpiry(requested, created.ExpiresAt),
+		TokenHash: remoteproxy.HashToken(token), CreatedAt: time.Now(), ExpiresAt: remoteproxy.SessionExpiry(time.Now(), requested, created.ExpiresAt),
 		Upstreams: slices.Clone(ups),
 	}
 	if err := remoteproxy.OpenStore(dir).Add(sess); err != nil {
@@ -194,25 +195,6 @@ func remoteRegister(args []string, env Env) error {
 		return errors.Join(err, client.DeleteSession(cctx, remoteID))
 	}
 	return writeJSON(env.Stdout, remoteRegisterResponse{remoteSessionView: viewOf(sess), Token: token})
-}
-
-func sameNames(a, b []string) bool {
-	return slices.Equal(slices.Sorted(slices.Values(a)), slices.Sorted(slices.Values(b)))
-}
-
-func sessionExpiry(requested time.Duration, server *time.Time) *time.Time {
-	var local *time.Time
-	if requested > 0 {
-		t := time.Now().Add(requested)
-		local = &t
-	}
-	switch {
-	case local == nil:
-		return server
-	case server != nil && server.Before(*local):
-		return server
-	}
-	return local
 }
 
 func remoteRevoke(args []string, env Env) error {
@@ -323,6 +305,7 @@ func remoteServe(args []string, env Env) error {
 	fs.Var(&allow, "repo-config-allow", "glob of a custom repository git config key to send to the main gatekeeper, e.g. pushrules.* (repeatable)")
 	gnupgHome := fs.String("verify-gnupghome", "", "GNUPGHOME directory holding the public key that must have signed every commit the main gatekeeper returns")
 	sshSigners := fs.String("verify-ssh-signers", "", "allowed signers file that must contain the key that signed every commit the main gatekeeper returns")
+	adminSocket := fs.String("admin-socket", "", "unix socket of the local admin API (default $XDG_RUNTIME_DIR/gatekeeper-remote/admin.sock)")
 	maxDownload := fs.Int64("max-download-mib", 256, "largest fetch download to accept from the main gatekeeper, in MiB (1-65536)")
 	requireMemLimit := fs.Bool("require-mem-limit", false, "refuse to import fetched objects when prlimit is not installed instead of running without a memory limit")
 	pos, err := parse(fs, args)
@@ -337,6 +320,10 @@ func remoteServe(args []string, env Env) error {
 	}
 	if *gnupgHome != "" && *sshSigners != "" {
 		return usageErr("remote serve: -verify-gnupghome and -verify-ssh-signers exclude each other")
+	}
+	adminSet := *adminSocket != ""
+	if adminSet && !filepath.IsAbs(*adminSocket) {
+		return usageErr("remote serve: -admin-socket must be an absolute path")
 	}
 	if err := remoteproxy.ValidateListen(*listen); err != nil {
 		return err
@@ -358,6 +345,52 @@ func remoteServe(args []string, env Env) error {
 	}
 	ctx, stop := remoteServeContext()
 	defer stop()
+	adminLn, err := remoteAdminListener(*adminSocket, adminSet, env)
+	if err != nil {
+		_ = ln.Close()
+		return err
+	}
 	fmt.Fprintln(env.Stderr, "gatekeeper: remote proxy listening on", ln.Addr())
-	return remoteproxy.Serve(ctx, ln, remoteproxy.NewServer(store, committer).Handler())
+	if adminLn == nil {
+		return remoteproxy.Serve(ctx, ln, remoteproxy.NewServer(store, committer).Handler())
+	}
+	fmt.Fprintln(env.Stderr, "gatekeeper: remote admin socket listening on", adminLn.Addr())
+	adminAPI := &remoteproxy.Admin{Store: store, Link: remoteproxy.NewClient(id), Forbidden: remoteproxy.DefaultForbidden(dir, env.Getenv("HOME"))}
+	sctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	errc := make(chan error, 2)
+	go func() { errc <- remoteproxy.Serve(sctx, adminLn, adminAPI.Handler()); cancel() }()
+	if remoteServeReady != nil {
+		remoteServeReady()
+	}
+	err = remoteproxy.Serve(sctx, ln, remoteproxy.NewServer(store, committer).Handler())
+	cancel()
+	return errors.Join(err, <-errc)
+}
+
+// remoteServeReady is called once the listeners are up; tests use it.
+var remoteServeReady func()
+
+// defaultRemoteAdminSocket is $XDG_RUNTIME_DIR/gatekeeper-remote/admin.sock; without an absolute
+// XDG_RUNTIME_DIR there is no default (never a relative path).
+func defaultRemoteAdminSocket(getenv func(string) string) (string, bool) {
+	dir := getenv("XDG_RUNTIME_DIR")
+	if dir == "" || !filepath.IsAbs(dir) {
+		return "", false
+	}
+	return filepath.Join(dir, "gatekeeper-remote", "admin.sock"), true
+}
+
+// remoteAdminListener opens the admin socket (directory 0700, socket 0600, connections of other
+// users refused, see admin.Listen), or returns nil when no path is given and there is no default.
+func remoteAdminListener(path string, given bool, env Env) (net.Listener, error) {
+	if !given {
+		def, ok := defaultRemoteAdminSocket(env.Getenv)
+		if !ok {
+			fmt.Fprintln(env.Stderr, "gatekeeper: no admin socket: XDG_RUNTIME_DIR is not set, pass -admin-socket PATH to enable it")
+			return nil, nil
+		}
+		path = def
+	}
+	return admin.Listen(path)
 }
