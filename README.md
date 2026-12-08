@@ -6,6 +6,77 @@ Gatekeeper can also proxy the host's existing MCP servers (stdio, http and sse),
 
 One static Go binary. Three listeners: MCP over streamable HTTP for the sandbox, a loopback-only approval page, and an admin API on a unix socket used by the CLI.
 
+## Architecture
+
+```text
+sandbox agent --MCP/HTTP (bearer token)--> gatekeeper --> policy (rules, forge facts) --> tier 0/1: run + audit
+                                                                                     \-> tier 2: notify, wait for a human
+host user: git identity, signing key, gh/glab logins, upstream MCP servers  (never enter the sandbox)
+```
+
+The sandbox only sends requests. Gatekeeper decides on the host from the policy and from facts it gathers itself from the forge, never from what the agent claims, and writes every decision to an append-only audit log.
+
+## Quick start
+
+```sh
+go install github.com/cwrau/gatekeeper-mcp/cmd/gatekeeper@latest
+mkdir -p ~/.config/gatekeeper
+cp examples/gatekeeper.yaml ~/.config/gatekeeper/config.yaml   # adjust listen addresses, paths and rules
+gatekeeper serve
+gatekeeper session register -label demo -map /workspace=/path/to/checkout
+```
+
+The last command prints the session `id` and a bearer token, shown once. Point the sandbox's MCP client at `listen.mcp` with `Authorization: Bearer <token>`. Details: [Integration contract](#integration-contract) and [Deployment](#deployment). From a checkout, `go-task ci` runs vet, gofmt, the race tests and the build.
+
+The config is one YAML file. A minimal shape (placeholders, see `examples/gatekeeper.yaml` for the full commented one):
+
+```yaml
+version: 2
+listen:
+  mcp: 127.0.0.1:8787
+  approval: 127.0.0.1:8788
+  admin_socket: /run/user/1000/gatekeeper/admin.sock
+approval:
+  timeout: 10m
+  base_url: https://gate.example.com
+audit_path: /home/me/.local/state/gatekeeper/audit.jsonl
+sessions_path: /home/me/.local/state/gatekeeper/sessions.json
+notify_command:
+  - my-notifier
+default: deny
+mcp_default: 2
+rules:
+  - name: local commits
+    tier: 0
+    match:
+      tools:
+        git_commit: {}
+  - name: pushes to our namespace
+    tier: 1
+    match:
+      tools:
+        git_push:
+          facts:
+            repo: 'github\.com/example-user/[^/]+'
+            protected: false
+```
+
+## Screenshots
+
+A tier 2 action waits on the loopback approval page until a human decides. Both pages below come from a scratch instance with a fake forge and placeholder data.
+
+A push to a protected branch, with the facts the policy used and the rule that required approval:
+
+![Approval page for a git_push to a protected branch](docs/screenshots/approval-git-push.png)
+
+A merge that passed the four-eyes check (a reviewer other than the author approved), pinned to the head commit that was reviewed:
+
+![Approval page for a pr_merge](docs/screenshots/approval-pr-merge.png)
+
+## Remote hosts in short
+
+A machine without a local checkout (a remote AoE host, a VM) can use the same policy and approvals. It runs `gatekeeper remote serve` locally, which gives its agents a local MCP endpoint and forwards calls over a signed connection to the main gatekeeper. The main gatekeeper stays the only place that holds credentials and signs commits. The remote machine enrolls once with a one-shot token and a pinned server key fingerprint, git objects travel as verified bundles into a scratch repository, and per-host limits cap sessions, uploads and pending approvals. See [Remote hosts](#remote-hosts) for the protocol and limits.
+
 ## Tools and default tiers
 
 Tiers: 0 runs and is logged, 1 runs, is logged and sends an info notification, 2 waits for human approval, deny refuses. The first matching rule wins, and a git or PR call that no rule matches is denied (`default: deny`). There is no separate allowlist: a rule that names a repository is both the permission and the tier (see [Policy](#policy)). With `examples/gatekeeper.yaml`:
