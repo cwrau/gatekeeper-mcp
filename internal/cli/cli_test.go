@@ -13,6 +13,7 @@ import (
 
 	"github.com/cwrau/gatekeeper-mcp/internal/admin"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
+	"github.com/cwrau/gatekeeper-mcp/internal/web"
 )
 
 const (
@@ -92,15 +93,6 @@ func (f *fakeClient) Pending() ([]admin.PendingView, error) {
 	return f.pending, f.err
 }
 
-func (f *fakeClient) Decide(id string, approve bool) error {
-	if approve {
-		f.calls = append(f.calls, "approve "+id)
-	} else {
-		f.calls = append(f.calls, "deny "+id)
-	}
-	return f.err
-}
-
 type harness struct {
 	client         *fakeClient
 	stdout, stderr bytes.Buffer
@@ -161,11 +153,6 @@ func TestUsageErrorsExitTwo(t *testing.T) {
 		{"session", "revoke", "ABCDEF"},
 		{"session", "revoke", strings.Repeat("a", 65)},
 		{"pending", "x"},
-		{"approve"},
-		{"approve", "a1", "b2"},
-		{"approve", "a1/../b"},
-		{"deny", ""},
-		{"deny", "-yes"},
 		{"host"},
 		{"host", "bogus"},
 		{"host", "add"},
@@ -331,73 +318,6 @@ func pendingHarness() *harness {
 		}},
 	}
 	return h
-}
-
-func TestDecidePromptFlow(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		args  []string
-		tty   bool
-		stdin string
-		exit  int
-		calls []string
-		err   string
-	}{
-		{"approve yes on tty", []string{"approve", apprID}, true, "y\n", ExitOK, []string{"pending", "approve " + apprID}, ""},
-		{"approve YES on tty", []string{"approve", apprID}, true, " YES \n", ExitOK, []string{"pending", "approve " + apprID}, ""},
-		{"deny yes on tty", []string{"deny", apprID}, true, "yes\n", ExitOK, []string{"pending", "deny " + apprID}, ""},
-		{"approve declined", []string{"approve", apprID}, true, "n\n", ExitError, []string{"pending"}, "aborted, approval " + apprID + " not approved"},
-		{"approve empty answer", []string{"approve", apprID}, true, "\n", ExitError, []string{"pending"}, "aborted"},
-		{"approve eof", []string{"approve", apprID}, true, "", ExitError, []string{"pending"}, "aborted"},
-		{"approve no tty", []string{"approve", apprID}, false, "y\n", ExitError, []string{"pending"}, "refusing to approve without a terminal"},
-		{"deny no tty", []string{"deny", apprID}, false, "y\n", ExitError, []string{"pending"}, "refusing to deny without a terminal"},
-		{"approve -yes no tty", []string{"approve", "-yes", apprID}, false, "", ExitOK, []string{"pending", "approve " + apprID}, ""},
-		{"approve id -yes", []string{"approve", apprID, "-yes"}, false, "", ExitOK, []string{"pending", "approve " + apprID}, ""},
-		{"unknown id", []string{"approve", "-yes", "abcabcabcabc"}, true, "y\n", ExitError, []string{"pending"}, "no pending approval abcabcabcabc"},
-		{"answer too long", []string{"approve", apprID}, true, strings.Repeat(" ", 16) + "y\n", ExitError, []string{"pending"}, "answer longer than 16 bytes"},
-		{"answer at the cap", []string{"approve", apprID}, true, strings.Repeat(" ", 15) + "y\n", ExitOK, []string{"pending", "approve " + apprID}, ""},
-		{"deny prompt", []string{"deny", apprID}, true, "n\n", ExitError, []string{"pending"}, "Deny? [y/N] "},
-	} {
-		h := pendingHarness()
-		h.tty, h.stdin = tc.tty, tc.stdin
-		got := h.run(tc.args...)
-		if got != tc.exit || !reflect.DeepEqual(h.client.calls, tc.calls) {
-			t.Fatalf("%s: exit %d calls %q, want %d %q (stderr %q)", tc.name, got, h.client.calls, tc.exit, tc.calls, h.stderr.String())
-		}
-		errOut := h.stderr.String()
-		if tc.err != "" && !strings.Contains(errOut, tc.err) {
-			t.Fatalf("%s: stderr %q lacks %q", tc.name, errOut, tc.err)
-		}
-		if tc.name == "unknown id" {
-			continue
-		}
-		// The full action is shown before any decision, the other entry is not.
-		for _, want := range []string{"Pending approval " + apprID, `"commit": "1111111111111111111111111111111111111111"`, `"url": "github.com/cwrau/proj"`, `"tool": "git_push"`} {
-			if !strings.Contains(errOut, want) {
-				t.Fatalf("%s: stderr %q lacks %q", tc.name, errOut, want)
-			}
-		}
-		if strings.Contains(errOut, "pr_merge") {
-			t.Fatalf("%s: showed another approval: %q", tc.name, errOut)
-		}
-		prompted := strings.Contains(errOut, "? [y/N] ")
-		if wantPrompt := tc.tty && !strings.Contains(strings.Join(tc.args, " "), "-yes"); prompted != wantPrompt {
-			t.Fatalf("%s: prompted=%v, want %v", tc.name, prompted, wantPrompt)
-		}
-		if tc.exit == ExitOK {
-			var st map[string]string
-			decodeStdout(t, h, &st)
-			status := "approved"
-			if tc.args[0] == "deny" {
-				status = "denied"
-			}
-			if !reflect.DeepEqual(st, map[string]string{"id": apprID, "status": status}) {
-				t.Fatalf("%s: stdout %v", tc.name, st)
-			}
-		} else if h.stdout.Len() != 0 {
-			t.Fatalf("%s: stdout %q on failure", tc.name, h.stdout.String())
-		}
-	}
 }
 
 func TestOutputEscapesDisguisingRunes(t *testing.T) {
@@ -841,5 +761,91 @@ func TestHostUpstreamsClientErrorIsExitError(t *testing.T) {
 	}
 	if got := h.run("host", "upstreams", "list", "example-host"); got != ExitError {
 		t.Fatalf("list: exit %d", got)
+	}
+}
+
+func (f *fakeClient) WebEnroll(name string) (admin.WebEnrollResponse, error) {
+	f.calls = append(f.calls, "web-enroll "+name)
+	return admin.WebEnrollResponse{Name: name, URL: "https://gate.example.com/enroll/" + strings.Repeat("ab", 32), ExpiresAt: time.Unix(1700000000, 0).UTC()}, f.err
+}
+
+func (f *fakeClient) WebCredentials() ([]web.CredentialView, error) {
+	f.calls = append(f.calls, "web-list")
+	return []web.CredentialView{{Name: "yubikey", CredentialID: "0102", BackupEligible: true}}, f.err
+}
+
+func (f *fakeClient) WebRevoke(name string) error {
+	f.calls = append(f.calls, "web-revoke "+name)
+	return f.err
+}
+
+func TestApproveAndDenyAreGone(t *testing.T) {
+	for _, args := range [][]string{{"approve", apprID}, {"deny", apprID}, {"approve", "-yes", apprID}, {"deny", "-yes", apprID}} {
+		h := pendingHarness()
+		h.tty, h.stdin = true, "y\n"
+		if got := h.run(args...); got != ExitUsage || !strings.Contains(h.stderr.String(), "unknown command") {
+			t.Fatalf("%q: exit %d stderr %q", args, got, h.stderr.String())
+		}
+		if len(h.client.calls) != 0 {
+			t.Fatalf("%q: called %q", args, h.client.calls)
+		}
+	}
+	if strings.Contains(usageText, "approve") || strings.Contains(usageText, "gatekeeper deny") {
+		t.Fatalf("usage still offers deciding: %s", usageText)
+	}
+}
+
+func TestWebEnrollNeedsATerminal(t *testing.T) {
+	h := newHarness()
+	if got := h.run("web", "enroll", "yubikey"); got != ExitError || !strings.Contains(h.stderr.String(), "terminal") || len(h.client.calls) != 0 {
+		t.Fatalf("exit %d calls %q stderr %q", got, h.client.calls, h.stderr.String())
+	}
+	h = newHarness()
+	h.tty = true
+	if got := h.run("web", "enroll", "-yes", "yubikey"); got != ExitUsage {
+		t.Fatalf("-yes accepted: %d", got)
+	}
+	h = newHarness()
+	h.tty = true
+	if got := h.run("web", "enroll", "yubikey"); got != ExitOK || !reflect.DeepEqual(h.client.calls, []string{"web-enroll yubikey"}) {
+		t.Fatalf("exit %d calls %q stderr %q", got, h.client.calls, h.stderr.String())
+	}
+	var out admin.WebEnrollResponse
+	decodeStdout(t, h, &out)
+	if out.Name != "yubikey" || !strings.HasPrefix(out.URL, "https://gate.example.com/enroll/") {
+		t.Fatalf("stdout %+v", out)
+	}
+}
+
+func TestWebListAndRevoke(t *testing.T) {
+	h := newHarness()
+	if got := h.run("web", "list"); got != ExitOK || !strings.Contains(h.stdout.String(), `"backup_eligible": true`) {
+		t.Fatalf("list: %d %q", got, h.stdout.String())
+	}
+	h = newHarness()
+	if got := h.run("web", "revoke", "yubikey"); got != ExitError || len(h.client.calls) != 0 {
+		t.Fatalf("revoke without terminal: %d %q", got, h.client.calls)
+	}
+	h = newHarness()
+	h.tty, h.stdin = true, "y\n"
+	if got := h.run("web", "revoke", "yubikey"); got != ExitOK || !reflect.DeepEqual(h.client.calls, []string{"web-list", "web-revoke yubikey"}) {
+		t.Fatalf("revoke: %d %q %q", got, h.client.calls, h.stderr.String())
+	}
+	h = newHarness()
+	h.tty, h.stdin = true, "n\n"
+	if got := h.run("web", "revoke", "yubikey"); got != ExitError || !reflect.DeepEqual(h.client.calls, []string{"web-list"}) {
+		t.Fatalf("declined revoke: %d %q", got, h.client.calls)
+	}
+	h = newHarness()
+	h.tty, h.stdin = true, "y\n"
+	if got := h.run("web", "revoke", "nope"); got != ExitError || !strings.Contains(h.stderr.String(), "no passkey nope") {
+		t.Fatalf("unknown: %d %q", got, h.stderr.String())
+	}
+	for _, args := range [][]string{{"web"}, {"web", "bogus"}, {"web", "enroll"}, {"web", "enroll", "Bad"}, {"web", "enroll", "a", "b"}, {"web", "list", "x"}, {"web", "revoke"}, {"web", "revoke", "../x"}} {
+		h := newHarness()
+		h.tty = true
+		if got := h.run(args...); got != ExitUsage || len(h.client.calls) != 0 {
+			t.Errorf("%q: %d %q", args, got, h.client.calls)
+		}
 	}
 }

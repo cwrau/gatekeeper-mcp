@@ -262,7 +262,7 @@ func TestRemoteP3HostileCommitText(t *testing.T) {
 		if !strings.Contains(pv.Facts["commits"], evil[:7]) {
 			t.Fatalf("commits fact = %q", pv.Facts["commits"])
 		}
-		if err := w.s.admin.Decide(pv.ID, true); err != nil {
+		if err := w.s.decideID(pv.ID, true); err != nil {
 			t.Fatal(err)
 		}
 		res := toolAwait(t, ch)

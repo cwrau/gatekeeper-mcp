@@ -115,7 +115,7 @@ func TestRemoteFixTier2BucketSurvivesChurn(t *testing.T) {
 		stageFile(t, repoA, "f.txt", strings.Repeat("x", i+1)+"\n")
 		ch := remoteCallAsync(cs, "feat: tier2")
 		pv := s.pendingOne(t)
-		if err := s.admin.Decide(pv.ID, false); err != nil {
+		if err := s.decideID(pv.ID, false); err != nil {
 			t.Fatal(err)
 		}
 		res := remoteAwait(t, ch)
@@ -154,7 +154,7 @@ func TestRemoteFixTier2BucketSurvivesChurn(t *testing.T) {
 	if pv.Facts["session_host"] != hostB {
 		t.Fatalf("pending = %+v, want host B's request", pv)
 	}
-	if err := s.admin.Decide(pv.ID, true); err != nil {
+	if err := s.decideID(pv.ID, true); err != nil {
 		t.Fatal(err)
 	}
 	if res := remoteAwait(t, chB); res.IsError {
@@ -211,7 +211,7 @@ func TestRemoteFixPendingCapIsPerHost(t *testing.T) {
 	mustSucceed(t, call(t, local, "git_commit", commitArgs("feat: local")))
 
 	for _, pv := range s.pendingList(t) {
-		if err := s.admin.Decide(pv.ID, false); err != nil {
+		if err := s.decideID(pv.ID, false); err != nil {
 			t.Fatal(err)
 		}
 	}

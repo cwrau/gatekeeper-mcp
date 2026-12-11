@@ -68,6 +68,11 @@ func migrate(db *sql.DB) error {
 		if err := migrateV4(tx); err != nil {
 			return err
 		}
+		fallthrough
+	case "4":
+		if err := migrateV5(tx); err != nil {
+			return err
+		}
 	default:
 		return nil
 	}

@@ -217,7 +217,7 @@ func TestShutdownWhileATier2CallWaits(t *testing.T) {
 	if got := refOf(t, w.forkBare, "refs/heads/main"); got != "" {
 		t.Fatalf("pushed during shutdown: %s", got)
 	}
-	if !dialFails(s.addrs.MCP) || !dialFails(s.addrs.Approval) {
+	if !dialFails(s.addrs.MCP) || !dialFails(s.addrs.Web) {
 		t.Fatal("listeners still accept connections")
 	}
 	if exists(t, w.socket) {
@@ -249,7 +249,7 @@ func startBlockedMerge(t *testing.T, w *world, s *server) <-chan callResult {
 	w.gh.block = true
 	w.gh.mu.Unlock()
 	ch := callAsync(cs, "pr_merge", mergeArgs(3))
-	if err := s.admin.Decide(s.pendingOne(t).ID, true); err != nil {
+	if err := s.decideID(s.pendingOne(t).ID, true); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -397,9 +397,9 @@ func TestStartupFailureReleasesEverything(t *testing.T) {
 		defer busy.Close()
 		o := w.options()
 		mcpAddr := freePort(t)
-		o.Listen = &app.Addrs{MCP: mcpAddr, Approval: busy.Addr().String(), AdminSocket: w.socket}
+		o.Listen = &app.Addrs{MCP: mcpAddr, Web: busy.Addr().String(), AdminSocket: w.socket}
 		o.Ready = func(app.Addrs) { t.Error("Ready called on a failed start") }
-		if err := run(o); err == nil || !strings.Contains(err.Error(), "listen approval") {
+		if err := run(o); err == nil || !strings.Contains(err.Error(), "listen web") {
 			t.Fatalf("Run = %v", err)
 		}
 		ln, err := net.Listen("tcp", mcpAddr)
@@ -426,7 +426,7 @@ func TestStartupFailureReleasesEverything(t *testing.T) {
 		}()
 		o := w.options()
 		mcpAddr, apprAddr := freePort(t), freePort(t)
-		o.Listen = &app.Addrs{MCP: mcpAddr, Approval: apprAddr, AdminSocket: w.socket}
+		o.Listen = &app.Addrs{MCP: mcpAddr, Web: apprAddr, AdminSocket: w.socket}
 		if err := run(o); err == nil || !strings.Contains(err.Error(), "already in use") {
 			t.Fatalf("Run = %v", err)
 		}

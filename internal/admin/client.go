@@ -144,17 +144,6 @@ func (c *Client) Pending() ([]PendingView, error) {
 	return out, err
 }
 
-func (c *Client) Decide(id string, approve bool) error {
-	if id == "" || id == "." || id == ".." {
-		return errors.New("a valid approval id is required")
-	}
-	verb := "deny"
-	if approve {
-		verb = "approve"
-	}
-	return c.do("POST", "/pending/"+url.PathEscape(id)+"/"+verb, nil, nil)
-}
-
 func (c *Client) timeout() time.Duration {
 	if c.Timeout <= 0 {
 		return defaultTimeout

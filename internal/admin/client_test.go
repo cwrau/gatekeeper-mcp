@@ -1,14 +1,12 @@
 package admin
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -56,17 +54,7 @@ func TestEndToEndOverRealUnixSocket(t *testing.T) {
 	if err != nil || len(pend) != 1 || pend[0].ID != h.ID {
 		t.Fatalf("%+v %v", pend, err)
 	}
-	if err := c.Decide(h.ID, false); err != nil {
-		t.Fatal(err)
-	}
-	if r := h.Wait(context.Background()); r.Outcome != approval.Denied || r.Channel != "admin-cli" {
-		t.Fatalf("%+v", r)
-	}
-
 	var apiErr *Error
-	if err := c.Decide("nope", true); !errors.As(err, &apiErr) || apiErr.Status != 404 || apiErr.Message != "no such pending approval" {
-		t.Fatalf("unknown decide err = %v", err)
-	}
 	bad := validReq(t)
 	bad.Label = ""
 	if _, err := c.Register(bad); !errors.As(err, &apiErr) || apiErr.Status != 400 || apiErr.Message != "label is required" {
@@ -84,9 +72,6 @@ func TestClientRefusesEmptyIDsWithoutRequest(t *testing.T) {
 	c := &Client{Base: srv.URL, HTTP: srv.Client()}
 	if err := c.Revoke(""); err == nil {
 		t.Fatal("empty revoke id accepted")
-	}
-	if err := c.Decide("", true); err == nil {
-		t.Fatal("empty decide id accepted")
 	}
 	if n := hits.Load(); n != 0 {
 		t.Fatalf("%d requests sent for empty ids", n)
@@ -107,14 +92,8 @@ func TestClientEscapesIDs(t *testing.T) {
 	if err := c.Revoke("../a/b?x#y"); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Decide("a/../b", true); err != nil {
-		t.Fatal(err)
-	}
 	if got, want := <-paths, "DELETE /sessions/..%2Fa%2Fb%3Fx%23y"; got != want {
 		t.Fatalf("revoke path = %q, want %q", got, want)
-	}
-	if got, want := <-paths, "POST /pending/a%2F..%2Fb/approve"; got != want {
-		t.Fatalf("decide path = %q, want %q", got, want)
 	}
 }
 
@@ -169,48 +148,6 @@ func TestClientDefaultTimeout(t *testing.T) {
 	}
 	if got := (&Client{Timeout: time.Second}).timeout(); got != time.Second {
 		t.Fatalf("override timeout = %v", got)
-	}
-}
-
-func TestDecideRacingATimeoutAppliesExactlyOnce(t *testing.T) {
-	store, _ := openStore(t)
-	mgr := approval.NewManager(time.Minute, "https://g", nil)
-	inner := (&API{Sessions: store, Approvals: mgr}).Handler()
-	// The approve handler blocks until released, so the client timeout always fires first.
-	release := make(chan struct{})
-	var once sync.Once
-	releaseNow := func() { once.Do(func() { close(release) }) }
-	t.Cleanup(releaseNow)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/approve") {
-			<-release
-		}
-		inner.ServeHTTP(w, r)
-	}))
-	defer srv.Close()
-	c := &Client{Base: srv.URL, HTTP: srv.Client(), Timeout: 100 * time.Millisecond}
-
-	h := mgr.Create("s1", 2, approval.Desc{Tool: "git_push"})
-	res := make(chan approval.Result, 1)
-	go func() { res <- h.Wait(context.Background()) }()
-
-	err := c.Decide(h.ID, true)
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Decide err = %v, want deadline exceeded", err)
-	}
-	releaseNow()
-	select {
-	case r := <-res:
-		if r.Outcome != approval.Approved || r.Channel != "admin-cli" {
-			t.Fatalf("%+v", r)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the in-flight decision was lost")
-	}
-	c.Timeout = 10 * time.Second
-	var apiErr *Error
-	if err := c.Decide(h.ID, true); !errors.As(err, &apiErr) || apiErr.Status != 404 {
-		t.Fatalf("retry after timeout err = %v, want 404 (already decided)", err)
 	}
 }
 
@@ -303,9 +240,6 @@ func TestClientRefusesDotIDsAndServerRejectsSlashIDs(t *testing.T) {
 		if err := c.Revoke(id); err == nil {
 			t.Errorf("Revoke(%q) accepted", id)
 		}
-		if err := c.Decide(id, true); err == nil {
-			t.Errorf("Decide(%q) accepted", id)
-		}
 	}
 	if hits.Load() != before {
 		t.Fatal("dot ids reached the server")
@@ -314,9 +248,6 @@ func TestClientRefusesDotIDsAndServerRejectsSlashIDs(t *testing.T) {
 	for _, id := range []string{"a/b", resp.ID + "/x", "a\\b"} {
 		if err := c.Revoke(id); !errors.As(err, &apiErr) || apiErr.Status != 404 || apiErr.Message != "not found" {
 			t.Errorf("Revoke(%q) err = %v, want generic 404", id, err)
-		}
-		if err := c.Decide(id, true); !errors.As(err, &apiErr) || apiErr.Status != 404 {
-			t.Errorf("Decide(%q) err = %v, want 404", id, err)
 		}
 	}
 	if len(store.List()) != 1 || len(mgr.PendingViews()) != 0 {

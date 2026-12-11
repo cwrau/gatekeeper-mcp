@@ -168,7 +168,7 @@ func TestRemoteP2PolicyByHostAndTier(t *testing.T) {
 		t.Fatalf("the tier 2 call ran before the approval: %+v", r)
 	case <-time.After(200 * time.Millisecond):
 	}
-	if err := s.admin.Decide(pv.ID, true); err != nil {
+	if err := s.decideID(pv.ID, true); err != nil {
 		t.Fatal(err)
 	}
 	if got := mustText(t, toolAwait(t, ch)); got != "echo:approve me" {
@@ -177,7 +177,7 @@ func TestRemoteP2PolicyByHostAndTier(t *testing.T) {
 
 	ch = toolAsync(ca, "echo", map[string]any{"text": "deny me"})
 	pv = s.pendingOne(t)
-	if err := s.admin.Decide(pv.ID, false); err != nil {
+	if err := s.decideID(pv.ID, false); err != nil {
 		t.Fatal(err)
 	}
 	res := toolAwait(t, ch)
@@ -201,7 +201,7 @@ func TestRemoteP2PolicyByHostAndTier(t *testing.T) {
 	if pv.Rule != "mcp_default" || pv.Tier != 2 || pv.SessionID != sb.RemoteID {
 		t.Fatalf("second host pending = %+v, want mcp_default", pv)
 	}
-	if err := s.admin.Decide(pv.ID, false); err != nil {
+	if err := s.decideID(pv.ID, false); err != nil {
 		t.Fatal(err)
 	}
 	if res := toolAwait(t, ch); !res.IsError {
@@ -298,7 +298,7 @@ func TestRemoteP2CatalogChange(t *testing.T) {
 	if _, err := s.admin.SetHostUpstreams(hostA, map[string]json.RawMessage{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.admin.Decide(pv.ID, true); err != nil {
+	if err := s.decideID(pv.ID, true); err != nil {
 		t.Fatal(err)
 	}
 	res := toolAwait(t, ch)
@@ -460,7 +460,7 @@ func TestRemoteP2PullRequests(t *testing.T) {
 		if pv.Tool != "pr_merge" || pv.Tier != 2 || pv.Facts["head_sha"] != headA || pv.Facts["session_host"] != hostA || pv.Facts["url"] != shownURL {
 			t.Fatalf("pending = %+v", pv)
 		}
-		if err := s.admin.Decide(pv.ID, true); err != nil {
+		if err := s.decideID(pv.ID, true); err != nil {
 			t.Fatal(err)
 		}
 		mustText(t, toolAwait(t, ch))
@@ -795,7 +795,7 @@ func TestRemoteP2HTMLCharactersInArgumentsMatchALocalCall(t *testing.T) {
 		ch := toolAsync(c, "echo", args)
 		pv := s.pendingOne(t)
 		shown[i] = pv.Facts
-		if err := s.admin.Decide(pv.ID, true); err != nil {
+		if err := s.decideID(pv.ID, true); err != nil {
 			t.Fatal(err)
 		}
 		if res := toolAwait(t, ch); res.IsError {

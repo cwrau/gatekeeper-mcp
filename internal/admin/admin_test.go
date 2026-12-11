@@ -284,7 +284,7 @@ func TestResponsesNeverCachedAndErrorsGeneric(t *testing.T) {
 		{"GET", "/secret-probe-path", 404},
 		{"GET", "/sessions/secret-probe-id", 405},
 		{"PUT", "/sessions", 405},
-		{"GET", "/pending/secret-probe-id/approve", 405},
+		{"GET", "/pending/secret-probe-id/approve", 404},
 		{"DELETE", "/pending", 405},
 		{"POST", "/sessions/secret-probe-id", 405},
 		{"DELETE", "/sessions/secret-probe-id", 404},
@@ -395,65 +395,6 @@ func TestRevokePersistFailureIs500AndSessionStaysValid(t *testing.T) {
 	}
 	if n := len(reopened.List()); n != 1 {
 		t.Fatalf("%d sessions after failed register, want 1", n)
-	}
-}
-
-func TestPendingApproveDeny(t *testing.T) {
-	c, _, mgr := newAPI(t)
-	long := strings.Repeat("x", 5000)
-	h := mgr.Create("s1", 2, approval.Desc{Tool: "git_push", Facts: map[string]string{"branch": "main", "long": long}})
-	pend, err := c.Pending()
-	if err != nil || len(pend) != 1 || pend[0].ID != h.ID || pend[0].SessionID != "s1" || pend[0].Tool != "git_push" ||
-		pend[0].Facts["branch"] != "main" || pend[0].Facts["long"] != long || pend[0].ExpiresAt.IsZero() {
-		t.Fatalf("%+v %v", pend, err)
-	}
-	res := make(chan approval.Result, 1)
-	go func() { res <- h.Wait(context.Background()) }()
-	if err := c.Decide(h.ID, true); err != nil {
-		t.Fatal(err)
-	}
-	if r := <-res; r.Outcome != approval.Approved || r.Channel != "admin-cli" {
-		t.Fatalf("%+v", r)
-	}
-	var apiErr *Error
-	if err := c.Decide(h.ID, true); !errors.As(err, &apiErr) || apiErr.Status != 404 {
-		t.Fatalf("second decision err = %v, want 404 *Error", err)
-	}
-	if pend, err := c.Pending(); err != nil || len(pend) != 0 {
-		t.Fatalf("decided approval still pending: %+v %v", pend, err)
-	}
-
-	d := mgr.Create("s2", 2, approval.Desc{Tool: "git_push"})
-	go func() { res <- d.Wait(context.Background()) }()
-	if err := c.Decide(d.ID, false); err != nil {
-		t.Fatal(err)
-	}
-	if r := <-res; r.Outcome != approval.Denied || r.Channel != "admin-cli" {
-		t.Fatalf("%+v", r)
-	}
-}
-
-func TestDecideUnknownAndExpired(t *testing.T) {
-	store, _ := openStore(t)
-	mgr := approval.NewManager(200*time.Millisecond, "https://g", nil)
-	h := (&API{Sessions: store, Approvals: mgr}).Handler()
-
-	unknown := do(h, "POST", "/pending/deadbeef/approve", "", "")
-	if unknown.Code != 404 || errText(t, unknown) != "no such pending approval" {
-		t.Fatalf("%d %s", unknown.Code, unknown.Body)
-	}
-
-	hd := mgr.Create("s1", 2, approval.Desc{Tool: "git_push"})
-	// Wait blocks until the approval expires, so no sleeping or clock guessing is needed.
-	if r := hd.Wait(context.Background()); r.Outcome != approval.TimedOut {
-		t.Fatalf("expired approval outcome = %v, want TimedOut", r.Outcome)
-	}
-	if v := do(h, "GET", "/pending", "", "").Body.String(); strings.Contains(v, hd.ID) {
-		t.Fatalf("expired approval listed: %s", v)
-	}
-	expired := do(h, "POST", "/pending/"+hd.ID+"/approve", "", "")
-	if expired.Code != 404 || errText(t, expired) != "no such pending approval" {
-		t.Fatalf("%d %s", expired.Code, expired.Body)
 	}
 }
 
@@ -1066,96 +1007,5 @@ func TestPendingEntryHasMetadata(t *testing.T) {
 	if e["id"] != hd.ID || e["session_label"] != "aoe:abc" || e["rule"] != "push to main" || e["tier"] != float64(2) ||
 		e["session_id"] != "s1" || e["tool"] != "git_push" || e["expires_at"] == nil {
 		t.Fatalf("entry = %v", e)
-	}
-}
-
-func pendingOne(t *testing.T, mgr *approval.Manager) (*approval.Handle, <-chan approval.Result) {
-	t.Helper()
-	hd := mgr.Create("s1", 2, approval.Desc{Tool: "git_push"})
-	res := make(chan approval.Result, 1)
-	go func() { res <- hd.Wait(context.Background()) }()
-	return hd, res
-}
-
-func TestDecideOptions(t *testing.T) {
-	h, _, mgr := newHandler(t)
-	hd, res := pendingOne(t, mgr)
-	rec := do(h, "POST", "/pending/"+hd.ID+"/approve", "application/json", `{"channel":"ext:aoe-ui"}`)
-	if rec.Code != 200 {
-		t.Fatalf("%d %s", rec.Code, rec.Body)
-	}
-	if r := <-res; r.Outcome != approval.Approved || r.Channel != "ext:aoe-ui" {
-		t.Fatalf("%+v", r)
-	}
-
-	hd, res = pendingOne(t, mgr)
-	body := `{"channel":"ext:aoe-ui","reason":"  not‮ now\n"}`
-	if rec := do(h, "POST", "/pending/"+hd.ID+"/deny", "application/json; charset=utf-8", body); rec.Code != 200 {
-		t.Fatalf("%d %s", rec.Code, rec.Body)
-	}
-	if r := <-res; r.Outcome != approval.Denied || r.Channel != "ext:aoe-ui" || r.Reason != "not  now" {
-		t.Fatalf("%+v", r)
-	}
-
-	// An empty body, also with a content type, and an empty object keep today's behavior.
-	for _, tc := range []struct{ ctype, body string }{{"", ""}, {"application/json", ""}, {"application/json", "{}"}, {"application/json", "\n"}} {
-		hd, res = pendingOne(t, mgr)
-		if rec := do(h, "POST", "/pending/"+hd.ID+"/deny", tc.ctype, tc.body); rec.Code != 200 {
-			t.Fatalf("%q: %d %s", tc.body, rec.Code, rec.Body)
-		}
-		if r := <-res; r.Channel != "admin-cli" || r.Reason != "" || r.Outcome != approval.Denied {
-			t.Fatalf("%q: %+v", tc.body, r)
-		}
-	}
-}
-
-func TestDecideRejectsBadOptionsWithoutDeciding(t *testing.T) {
-	h, _, mgr := newHandler(t)
-	hd, _ := pendingOne(t, mgr)
-	long := strings.Repeat("x", 201)
-	for _, tc := range []struct {
-		verb, ctype, body string
-		code              int
-	}{
-		{"approve", "application/json", `{"channel":"web"}`, 400},
-		{"approve", "application/json", `{"channel":"session-revoked"}`, 400},
-		{"approve", "application/json", `{"channel":"admin-cli"}`, 400},
-		{"approve", "application/json", `{"channel":"approval-page"}`, 400},
-		{"approve", "application/json", `{"channel":"EXT:x"}`, 400},
-		{"approve", "application/json", `{"channel":"ext:"}`, 400},
-		{"approve", "application/json", `{"channel":"ext:A"}`, 400},
-		{"approve", "application/json", `{"channel":"ext:a b"}`, 400},
-		{"approve", "application/json", `{"channel":"ext:a\nb"}`, 400},
-		{"approve", "application/json", `{"channel":"ext:‮x"}`, 400},
-		{"approve", "application/json", `{"channel":"ext:é"}`, 400},
-		{"approve", "application/json", `{"channel":"ext:-x"}`, 400},
-		{"approve", "application/json", `{"channel":"ext:` + strings.Repeat("a", 49) + `"}`, 400},
-		{"approve", "application/json", `{"reason":"x"}`, 400},
-		{"deny", "application/json", `{"reason":"` + long + `"}`, 400},
-		{"deny", "application/json", `{"other":1}`, 400},
-		{"deny", "application/json", `{} {}`, 400},
-		{"deny", "application/json", `not json`, 400},
-		{"deny", "text/plain", `{"reason":"x"}`, 415},
-		{"deny", "", `{"reason":"x"}`, 415},
-	} {
-		rec := do(h, "POST", "/pending/"+hd.ID+"/"+tc.verb, tc.ctype, tc.body)
-		if rec.Code != tc.code {
-			t.Errorf("%s %q %q: %d, want %d (%s)", tc.verb, tc.ctype, tc.body, rec.Code, tc.code, rec.Body)
-		}
-		if len(mgr.PendingViews()) != 1 {
-			t.Fatalf("%s %q decided the approval despite the error", tc.verb, tc.body)
-		}
-		if tc.code == 400 {
-			if msg := errText(t, rec); strings.Contains(msg, "xxx") || strings.Contains(msg, "web") {
-				t.Errorf("error echoes input: %q", msg)
-			}
-		}
-	}
-	// The longest valid reason is accepted.
-	if rec := do(h, "POST", "/pending/"+hd.ID+"/deny", "application/json", `{"reason":"`+strings.Repeat("x", 200)+`"}`); rec.Code != 200 {
-		t.Fatalf("%d %s", rec.Code, rec.Body)
-	}
-	if rec := do(h, "POST", "/pending/deadbeef/deny", "application/json", `{"reason":"x"}`); rec.Code != 404 {
-		t.Fatalf("unknown id with valid body: %d", rec.Code)
 	}
 }

@@ -431,7 +431,7 @@ func TestOpenMigratesV1DB(t *testing.T) {
 		if err != nil {
 			t.Fatalf("open round %d: %v", round, err)
 		}
-		if v := schemaVersion(t, s); v != "4" {
+		if v := schemaVersion(t, s); v != "5" {
 			t.Fatalf("round %d: schema_version %q", round, v)
 		}
 		got, ok := s.load("id", "abc123")
@@ -456,7 +456,7 @@ func TestOpenMigratesV1DB(t *testing.T) {
 
 func TestOpenFreshDBIsVersion4(t *testing.T) {
 	s, _ := newStore(t)
-	if v := schemaVersion(t, s); v != "4" {
+	if v := schemaVersion(t, s); v != "5" {
 		t.Fatalf("schema_version %q", v)
 	}
 }
@@ -568,7 +568,7 @@ func TestOpenMigratesV2DB(t *testing.T) {
 		if err != nil {
 			t.Fatalf("round %d: %v", round, err)
 		}
-		if v := schemaVersion(t, s); v != "4" {
+		if v := schemaVersion(t, s); v != "5" {
 			t.Fatalf("round %d: version %q", round, v)
 		}
 		if _, ok := s.Host("example-host"); !ok {
