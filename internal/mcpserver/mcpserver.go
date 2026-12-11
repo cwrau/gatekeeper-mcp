@@ -140,8 +140,7 @@ func unauthorized(w http.ResponseWriter) {
 }
 
 // postOnly lets only POST reach the SDK: the stateless transport has no use for
-// GET (SSE) or DELETE. Defence in depth: the SDK also answers 405, except for
-// DELETE under MCPGODEBUG=allowsessionsinstateless=1, which it would accept.
+// GET (SSE) or DELETE. Defence in depth: the SDK also answers 405.
 func postOnly(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {

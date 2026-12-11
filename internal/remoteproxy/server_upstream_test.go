@@ -255,7 +255,7 @@ func TestUpstreamResultIsConvertedWithStructuredContentAndErrorFlag(t *testing.T
 		t.Fatalf("res=%v err=%v", res, err)
 	}
 	sc, _ := res.StructuredContent.(map[string]any)
-	if sc["k"] != float64(1) {
+	if sc["k"] != json.Number("1") {
 		t.Fatalf("structured = %v", res.StructuredContent)
 	}
 }
