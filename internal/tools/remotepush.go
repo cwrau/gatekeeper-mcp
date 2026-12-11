@@ -214,6 +214,9 @@ func (d *Deps) RemotePush(ctx context.Context, sess session.Session, in hostprot
 	defer release()
 	j := &pushJob{d: d, c: c, cfg: cfg, sess: sess, in: in, env: env, entries: entries, bundle: bundle,
 		gr: env.pushRepo(cfg, sess, entries, len(in.Tip))}
+	if j.gr, err = d.httpsRepo(ctx, cfg, j.gr, in.RepoURL); err != nil {
+		return PushResult{}, c.rejectErr(public(errHTTPSDetect.Error(), err))
+	}
 
 	defer func() { releaseDiffs(j.held, j.signed) }()
 	prep, err := j.prepareLocked(ctx, a)
@@ -661,6 +664,11 @@ func (j *pushJob) run(ctx context.Context, prep pushPrep, audit map[string]strin
 			slog.Warn("scratch work tree could not be removed", "host", sess.Host, "error", err)
 		}
 	}()
+	gr, err := j.d.httpsRepo(ctx, j.cfg, j.gr, in.RepoURL)
+	if err != nil {
+		return PushResult{}, public(errHTTPSDetect.Error(), err)
+	}
+	j.gr = gr
 	resigned, mapping, err := j.resign(ctx, prep.plan, audit)
 	if err != nil {
 		return PushResult{}, err

@@ -418,6 +418,7 @@ func fixtureRepos() map[string]forge.RepoFacts {
 type fakeFacts struct {
 	mu         sync.Mutex
 	forge      string
+	forgeErr   error
 	repos      map[string]forge.RepoFacts // key host/path
 	repoErr    error
 	protected  map[string]bool // key host/path#branch
@@ -435,6 +436,9 @@ func (f *fakeFacts) Forge(context.Context, string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.forgeCalls++
+	if f.forgeErr != nil {
+		return "", f.forgeErr
+	}
 	return f.forge, nil
 }
 

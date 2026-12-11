@@ -93,7 +93,10 @@ func (d *Deps) RemoteFetch(ctx context.Context, sess session.Session, in hostpro
 		return FetchResult{}, err
 	}
 	defer release()
-	gr := env.gitRepo(cfg, sess, nil, 40)
+	gr, err := d.httpsRepo(ctx, cfg, env.gitRepo(cfg, sess, nil, 40), in.RepoURL)
+	if err != nil {
+		return FetchResult{}, c.rejectErr(public(errHTTPSDetect.Error(), err))
+	}
 	var result FetchResult
 	_, err = c.do(ctx, cfg, gate.Request{
 		Action: a,

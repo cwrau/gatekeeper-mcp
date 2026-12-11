@@ -389,14 +389,27 @@ const hookGuardTimeout = 5 * time.Second
 
 // hookRoots are the directories the host's git hooks run code from. They are read at every
 // registration (the host config can change while gatekeeper runs) and only while git_hooks is
-// host, because with none gatekeeper adds no hooks. An error refuses the registration.
+// host, because with none gatekeeper adds no hooks. An error refuses the registration. The
+// directories of gh and glab are added with git_https: true, whatever git_hooks says.
 func (a *app) hookRoots() ([]string, error) {
-	if cfg := a.policy(); cfg == nil || cfg.GitHooks != policy.GitHooksHost {
+	cfg := a.policy()
+	if cfg == nil {
 		return nil, nil
+	}
+	var roots []string
+	if cfg.GitHTTPS {
+		roots = gitexec.HTTPSGuardPaths()
+	}
+	if cfg.GitHooks != policy.GitHooksHost {
+		return roots, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), hookGuardTimeout)
 	defer cancel()
-	return gitexec.HostHookGuardPaths(ctx)
+	hooks, err := gitexec.HostHookGuardPaths(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return append(roots, hooks...), nil
 }
 
 // forbiddenRoots are the paths no session may map or contain: the

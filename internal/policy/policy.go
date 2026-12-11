@@ -107,7 +107,10 @@ type Config struct {
 	// reading repo config) runs sandbox code as the host user; gatekeeper cannot make that safe,
 	// use none for such setups. none keeps the old behaviour: gatekeeper adds no hook, but real
 	// git still reads the host global config natively (see GitHooksNone).
-	GitHooks          string           `yaml:"git_hooks"`
+	GitHooks string `yaml:"git_hooks"`
+	// GitHTTPS moves pushes and fetches of every host gh or glab is logged in to (forge
+	// detection) from ssh to https with that CLI's login; see gitexec.Repo.HTTPS.
+	GitHTTPS          bool             `yaml:"git_https"`
 	Upstreams         UpstreamSettings `yaml:"upstreams"`
 	Version           Int              `yaml:"version"`
 	Default           *Tier            `yaml:"default"`

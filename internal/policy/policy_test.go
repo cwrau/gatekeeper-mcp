@@ -517,6 +517,18 @@ func TestGitHooksDefaultsToNoneAndAcceptsOnlyHostOrNone(t *testing.T) {
 	}
 }
 
+func TestGitHTTPSIsASwitch(t *testing.T) {
+	if load(t, header+v2).GitHTTPS {
+		t.Fatal("git_https must default to false")
+	}
+	if !load(t, header+v2+"git_https: true\n").GitHTTPS {
+		t.Fatal("git_https: true not loaded")
+	}
+	for _, yaml := range []string{"git_https:\n  github.com: gh\n", "git_https:\n  - github.com\n", "git_https: gh\n"} {
+		loadErr(t, header+v2+yaml, "into bool")
+	}
+}
+
 func TestNotifyURLTemplateValidation(t *testing.T) {
 	withTpl := func(tpl string) string {
 		return strings.Replace(sample, "base_url: https://gate.example.com", "base_url: https://gate.example.com\n  notify_url_template: '"+tpl+"'", 1)

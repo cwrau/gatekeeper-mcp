@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"strings"
 	"sync"
 	"testing"
@@ -483,6 +484,91 @@ func TestProtectedCacheTTLAndForget(t *testing.T) {
 }
 
 // A failed forge detection is not cached as a success: the next lookup probes again.
+// exitErr is a real *exec.ExitError wrapped the way OSRunner.Output reports a failed CLI (its
+// scrubbed stderr, with line breaks already turned into spaces, after the error).
+func exitErr(t *testing.T, name, stderr string) error {
+	t.Helper()
+	err := exec.Command("false").Run()
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) {
+		t.Fatalf("false: %v", err)
+	}
+	return fmt.Errorf("%s: %w: %s", name, ee, stderr)
+}
+
+func noLoginErrs(t *testing.T, host string) map[string]error {
+	return map[string]error{
+		"gh auth":   exitErr(t, "gh", "You are not logged into any accounts on "+host),
+		"glab auth": exitErr(t, "glab", "ERROR     x "+host+" has not been authenticated with glab; run `glab auth login --hostname   "+host+"` to authenticate."),
+	}
+}
+
+func TestForgeDetectionNoLoginOnlyWhenBothCLIsSaySo(t *testing.T) {
+	const host = "unknown.example.com"
+	if _, err := newTestGatherer(&scriptRunner{err: noLoginErrs(t, host)}).Forge(context.Background(), host); !errors.Is(err, ErrNoLogin) {
+		t.Fatalf("no login: err = %v, want ErrNoLogin", err)
+	}
+	wrapped := noLoginErrs(t, host)
+	wrapped["glab auth"] = exitErr(t, "glab", "ERROR x "+host+" has not been  authenticated with glab; run")
+	if _, err := newTestGatherer(&scriptRunner{err: wrapped}).Forge(context.Background(), host); !errors.Is(err, ErrNoLogin) {
+		t.Fatalf("glab message wrapped across lines: err = %v, want ErrNoLogin", err)
+	}
+	for name, errs := range map[string]map[string]error{
+		"glab API error": {"gh auth": noLoginErrs(t, host)["gh auth"],
+			"glab auth": exitErr(t, "glab", host+" x "+host+": API call failed: GET https://"+host+"/api/v4/user: 401 {error: invalid_token}")},
+		"gh API error": {"gh auth": exitErr(t, "gh", "X Failed to log in to "+host+" using token (GH_TOKEN)"),
+			"glab auth": noLoginErrs(t, host)["glab auth"]},
+		"glab missing": {"gh auth": noLoginErrs(t, host)["gh auth"], "glab auth": fmt.Errorf("glab: %w", exec.ErrNotFound)},
+		"message for another host": {"gh auth": exitErr(t, "gh", "You are not logged into any accounts on other.example.com"),
+			"glab auth": noLoginErrs(t, host)["glab auth"]},
+		"no exit status": {"gh auth": errors.New("You are not logged into any accounts on " + host),
+			"glab auth": noLoginErrs(t, host)["glab auth"]},
+	} {
+		_, err := newTestGatherer(&scriptRunner{err: errs}).Forge(context.Background(), host)
+		if err == nil || errors.Is(err, ErrNoLogin) {
+			t.Errorf("%s: err = %v, want a detection error that is not ErrNoLogin", name, err)
+		}
+	}
+}
+
+func TestForgeDetectionDrawsFromTheLookupBudget(t *testing.T) {
+	r := &scriptRunner{err: noLoginErrs(t, "h.example.test")}
+	g := newTestGatherer(r)
+	g.LookupBurst, g.LookupsPerMinute = 1, 1
+	g.Now = func() time.Time { return time.Unix(1000, 0) }
+	if _, err := g.Forge(context.Background(), "h.example.test"); !errors.Is(err, ErrNoLogin) {
+		t.Fatalf("first: %v", err)
+	}
+	_, err := g.Forge(context.Background(), "other.example.test")
+	if !errors.Is(err, errLookupBudget) || errors.Is(err, ErrNoLogin) {
+		t.Fatalf("over budget: err = %v, want errLookupBudget", err)
+	}
+	if n := r.count("gh auth status --hostname other.example.test"); n != 0 {
+		t.Fatalf("probed %d times over budget", n)
+	}
+	if _, err := g.Forge(context.Background(), "github.com"); err != nil {
+		t.Fatalf("github.com needs no probe and no budget: %v", err)
+	}
+}
+
+func TestForgeDetectionTellsNoLoginFromAnAbortedProbe(t *testing.T) {
+	r := &scriptRunner{err: noLoginErrs(t, "git.example.com")}
+	g := newTestGatherer(r)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := g.Forge(ctx, "git.example.com")
+	if err == nil || errors.Is(err, ErrNoLogin) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("aborted probe: err = %v, want context.Canceled and not ErrNoLogin", err)
+	}
+	r.mu.Lock()
+	r.err = map[string]error{"gh auth": errors.New("no")}
+	r.out = map[string]string{"glab auth status --hostname git.example.com": ""}
+	r.mu.Unlock()
+	if f, err := g.Forge(context.Background(), "git.example.com"); err != nil || f != "gitlab" {
+		t.Fatalf("an aborted probe must not be remembered: %q, %v", f, err)
+	}
+}
+
 func TestFailedForgeDetectionIsNotCachedAsSuccess(t *testing.T) {
 	r := &scriptRunner{err: map[string]error{"gh auth": errors.New("no"), "glab auth": errors.New("no")}}
 	g := newTestGatherer(r)

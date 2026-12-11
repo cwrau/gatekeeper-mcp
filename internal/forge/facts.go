@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os/exec"
 	"strings"
 	"sync"
 	"time"
@@ -93,6 +94,11 @@ func (g *Gatherer) failTTL() time.Duration {
 }
 
 var errLookupBudget = errors.New("forge lookup budget exhausted, try again later")
+
+// ErrNoLogin is Forge's answer for a host both gh and glab say they are not logged in to. Any
+// other Forge error (probe cut short, over the lookup budget, an API or start failure) says
+// nothing reliable about the host.
+var ErrNoLogin = errors.New("no authenticated gh or glab login")
 
 // take draws one token from the lookup bucket, refilling it for the time
 // passed since the last draw.
@@ -244,23 +250,45 @@ func (g *Gatherer) Forge(ctx context.Context, host string) (string, error) {
 	if err, ok := get(g, g.fails, "forge:"+host, g.failTTL()); ok {
 		return "", err
 	}
+	if err := g.take(); err != nil {
+		return "", fmt.Errorf("forge detection for %s: %w", host, err)
+	}
 	ctx, cancel := context.WithTimeout(ctx, gatherTimeout)
 	defer cancel()
-	name := ""
-	if _, err := g.R.Output(ctx, "gh", "auth", "status", "--hostname", host); err == nil {
-		name = forgeGitHub
-	} else if _, err := g.R.Output(ctx, "glab", "auth", "status", "--hostname", host); err == nil {
-		name = forgeGitLab
+	_, ghErr := g.R.Output(ctx, "gh", "auth", "status", "--hostname", host)
+	if ghErr == nil {
+		put(g, g.forges, host, forgeGitHub, g.viewerTTL())
+		return forgeGitHub, nil
 	}
-	if name == "" {
-		err := fmt.Errorf("no authenticated gh or glab login for %s", host)
-		if ctx.Err() == nil {
-			put(g, g.fails, "forge:"+host, err, g.failTTL())
-		}
-		return "", err
+	_, glabErr := g.R.Output(ctx, "glab", "auth", "status", "--hostname", host)
+	if glabErr == nil {
+		put(g, g.forges, host, forgeGitLab, g.viewerTTL())
+		return forgeGitLab, nil
 	}
-	put(g, g.forges, host, name, g.viewerTTL())
-	return name, nil
+	if cerr := ctx.Err(); cerr != nil {
+		return "", fmt.Errorf("forge detection for %s: %w", host, cerr)
+	}
+	var err error
+	if saysNotLoggedIn(ghErr, "You are not logged into any accounts on "+host) &&
+		saysNotLoggedIn(glabErr, host+" has not been authenticated with glab") {
+		err = fmt.Errorf("%w for %s", ErrNoLogin, host)
+	} else {
+		err = fmt.Errorf("forge detection for %s failed: %w; %w", host, ghErr, glabErr)
+	}
+	put(g, g.fails, "forge:"+host, err, g.failTTL())
+	return "", err
+}
+
+// saysNotLoggedIn reports whether err is a CLI that ran, exited non-zero and said phrase (the
+// CLI's own "not logged in" message, compared with all whitespace runs collapsed, because the
+// CLIs wrap long lines). Anything else, such as an API error with an expired token, a missing
+// binary or an unexpected message, is not a missing login.
+func saysNotLoggedIn(err error, phrase string) bool {
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) {
+		return false
+	}
+	return strings.Contains(strings.Join(strings.Fields(err.Error()), " "), phrase)
 }
 
 func (g *Gatherer) Repo(ctx context.Context, info remote.Info) (RepoFacts, error) {

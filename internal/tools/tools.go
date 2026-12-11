@@ -689,7 +689,11 @@ func (d *Deps) GitPush(ctx context.Context, sess session.Session, in PushInput) 
 		if err != nil || !in.Force {
 			return sha, "", err
 		}
-		remoteTip, err = gitexec.RemoteTip(ctx, d.Git, rc.repo, t.rawURL, in.Branch)
+		netRepo, err := d.httpsRepo(ctx, cfg, rc.repo, t.rawURL)
+		if err != nil {
+			return sha, "", err
+		}
+		remoteTip, err = gitexec.RemoteTip(ctx, d.Git, netRepo, t.rawURL, in.Branch)
 		return sha, remoteTip, err
 	}
 	factsFor := func(sha, remoteTip string, dec policy.Decision) map[string]string {
@@ -715,6 +719,9 @@ func (d *Deps) GitPush(ctx context.Context, sess session.Session, in PushInput) 
 				return gate.Output{}, err
 			}
 		}
+		if _, err := d.httpsRepo(ctx, cfg, rc.repo, t.rawURL); err != nil {
+			return gate.Output{}, c.reject(err)
+		}
 		if sha, remoteTip, err = state(ctx); err != nil {
 			return gate.Output{}, c.reject(err)
 		}
@@ -735,7 +742,11 @@ func (d *Deps) GitPush(ctx context.Context, sess session.Session, in PushInput) 
 			return approval.Desc{Tool: tool, Facts: factsFor(s, rt, fresh)}, nil
 		},
 		Run: func(ctx context.Context) (gate.Output, error) {
-			res, err := gitexec.PushRemote(ctx, d.Git, rc.repo, t.name, t.rawURL, in.Branch, sha, lease)
+			netRepo, err := d.httpsRepo(ctx, cfg, rc.repo, t.rawURL)
+			if err != nil {
+				return gate.Output{}, err
+			}
+			res, err := gitexec.PushRemote(ctx, d.Git, netRepo, t.name, t.rawURL, in.Branch, sha, lease)
 			return toOutput(res), err
 		},
 	})
@@ -766,7 +777,11 @@ func (d *Deps) GitFetch(ctx context.Context, sess session.Session, in FetchInput
 			return approval.Desc{Tool: tool, Facts: factsFor(fresh)}, nil
 		},
 		Run: func(ctx context.Context) (gate.Output, error) {
-			res, err := gitexec.Fetch(ctx, d.Git, rc.repo, t.rawURL, t.name)
+			netRepo, err := d.httpsRepo(ctx, cfg, rc.repo, t.rawURL)
+			if err != nil {
+				return gate.Output{}, err
+			}
+			res, err := gitexec.Fetch(ctx, d.Git, netRepo, t.rawURL, t.name)
 			return toOutput(res), err
 		},
 	})
@@ -788,7 +803,7 @@ var agentSentinels = []error{
 	gate.ErrApprovalCancel, gate.ErrStateChanged, gate.ErrAudit, gate.ErrExitCode,
 	gate.ErrBadConfig, gate.ErrInactive, gate.ErrRateLimited, gitexec.ErrInvalidArgument, gitexec.ErrInvalidRepo, gitexec.ErrInvalidHead, gitexec.ErrDetachedHead,
 	gitexec.ErrShadowBase, gitexec.ErrUnknownBranch, gitexec.ErrRemote, gitexec.ErrTampered,
-	gitexec.ErrHooks,
+	gitexec.ErrHooks, gitexec.ErrHTTPSHelper, errHTTPSDetect,
 }
 
 func toAgent(sess session.Session, err error, also ...error) error {
