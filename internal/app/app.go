@@ -37,6 +37,7 @@ import (
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
 	"github.com/cwrau/gatekeeper-mcp/internal/tools"
 	"github.com/cwrau/gatekeeper-mcp/internal/upstream"
+	"github.com/cwrau/gatekeeper-mcp/internal/web"
 )
 
 const (
@@ -52,7 +53,6 @@ const (
 	sweepInterval = time.Hour
 	alertTimeout  = 30 * time.Second
 	maxAlerts     = 8
-	pageWindow    = time.Minute
 	// upstreamSweepInterval is how often expired sessions are purged and idle
 	// stdio upstreams stopped.
 	upstreamSweepInterval = time.Minute
@@ -60,8 +60,8 @@ const (
 
 // Addrs are the addresses actually bound, so callers can use port 0.
 type Addrs struct {
-	MCP, Approval, AdminSocket string
-	Hosts                      string
+	MCP, Web, AdminSocket string
+	Hosts                 string
 }
 
 // Options configures RunWith. Zero values select the production behavior.
@@ -107,6 +107,7 @@ type app struct {
 	facts    forge.FactSource
 	hostlink *hostlink.Server
 	scratch  *scratch.Manager
+	web      *web.Server
 
 	alertSem chan struct{}
 	bgMu     sync.Mutex
@@ -167,7 +168,7 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	if a.notifier == nil {
 		a.notifier = approval.ExecNotifier{Argv: slices.Clone(cfg.NotifyCommand)}
 	}
-	a.mgr = approval.NewManager(cfg.Approval.Timeout, cfg.Approval.BaseURL, a.notifier)
+	a.mgr = approval.NewManager(cfg.Approval.Timeout, cfg.NotifyBase(), a.notifier)
 	if err := a.mgr.SetNotifyURLTemplate(cfg.Approval.NotifyURLTemplate); err != nil {
 		// policy.Load validated it already; refuse to start rather than notify with a wrong URL.
 		_ = a.mgr.Close()
@@ -215,10 +216,10 @@ func RunWith(ctx context.Context, o Options) (err error) {
 		Gate: g, Policy: a.policy, Git: git, Forges: forges, Facts: a.facts, Sign: true, OnTamper: a.onTamper, AllRoots: a.allRoots,
 	}
 
-	listen := Addrs{MCP: cfg.Listen.MCP, Approval: cfg.Listen.Approval, AdminSocket: cfg.Listen.AdminSocket, Hosts: cfg.Listen.Hosts}
+	listen := Addrs{MCP: cfg.Listen.MCP, Web: cfg.Listen.Web, AdminSocket: cfg.Listen.AdminSocket, Hosts: cfg.Listen.Hosts}
 	if ov := o.Listen; ov != nil {
 		listen.MCP = cmp.Or(ov.MCP, listen.MCP)
-		listen.Approval = cmp.Or(ov.Approval, listen.Approval)
+		listen.Web = cmp.Or(ov.Web, listen.Web)
 		listen.AdminSocket = cmp.Or(ov.AdminSocket, listen.AdminSocket)
 		listen.Hosts = cmp.Or(ov.Hosts, listen.Hosts)
 	}
@@ -235,11 +236,11 @@ func RunWith(ctx context.Context, o Options) (err error) {
 		return fmt.Errorf("listen mcp: %w", err)
 	}
 	lns = append(lns, mcpLn)
-	apprLn, err := listenLoopback(listen.Approval)
+	webLn, err := listenLoopback(listen.Web)
 	if err != nil {
-		return errors.Join(fmt.Errorf("listen approval: %w", err), closeListeners())
+		return errors.Join(fmt.Errorf("listen web: %w", err), closeListeners())
 	}
-	lns = append(lns, apprLn)
+	lns = append(lns, webLn)
 	adminLn, err := admin.Listen(listen.AdminSocket)
 	if err != nil {
 		return errors.Join(fmt.Errorf("listen admin: %w", err), closeListeners())
@@ -254,12 +255,19 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	base := func(net.Listener) context.Context { return reqCtx }
 	track := &inflight{}
 	mcpSrv := mcpServer(track.wrap(mcpserver.Handler(deps, a.sessions, mcpserver.WithUpstreams(a.pool))), base)
-	apprSrv := approvalServer(track.wrap(a.mgr.PageHandler(approval.NewRateLimiter(int(cfg.Approval.RateLimit), pageWindow), cfg.Approval.ClientIPHeader)), base)
+	a.web, err = web.New(web.Config{
+		Origin: cfg.Web.Origin, SessionIdle: cfg.Web.SessionIdle, SessionMax: cfg.Web.SessionMax,
+		ClientIPHeader: cfg.Approval.ClientIPHeader, RateLimit: int(cfg.Approval.RateLimit),
+	}, a.mgr, a.sessions)
+	if err != nil {
+		return errors.Join(fmt.Errorf("web listener: %w", err), closeListeners())
+	}
+	webSrv := webServer(track.wrap(a.web), base)
 	roots := forbiddenRoots(listen.AdminSocket, cfg.SessionsPath, cfg.StateDB, cfg.AuditPath, cfgPath)
 	adminSrv := adminServer(a.adminAPI(roots, []string{upstreamDir(cfg)}), base)
 
-	servers := []*http.Server{mcpSrv, apprSrv, adminSrv}
-	addrs := Addrs{MCP: mcpLn.Addr().String(), Approval: apprLn.Addr().String(), AdminSocket: listen.AdminSocket}
+	servers := []*http.Server{mcpSrv, webSrv, adminSrv}
+	addrs := Addrs{MCP: mcpLn.Addr().String(), Web: webLn.Addr().String(), AdminSocket: listen.AdminSocket}
 	if listen.Hosts != "" {
 		hl, herr := a.startHostLink(cfg, deps, listen.Hosts, base, track)
 		if herr != nil {
@@ -279,7 +287,7 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	for i, s := range servers {
 		go func(s *http.Server, ln net.Listener) { errc <- s.Serve(ln) }(s, lns[i])
 	}
-	slog.Info("gatekeeper listening", "mcp", addrs.MCP, "approval", addrs.Approval, "admin_socket", addrs.AdminSocket)
+	slog.Info("gatekeeper listening", "mcp", addrs.MCP, "web", addrs.Web, "admin_socket", addrs.AdminSocket)
 
 	loopCtx, stopLoops := context.WithCancel(context.Background())
 	var loops sync.WaitGroup
@@ -380,7 +388,7 @@ func (a *app) adminAPI(roots, trees []string) *admin.API {
 	return &admin.API{
 		Sessions: a.sessions, Approvals: a.mgr, ForbiddenRoots: roots, ForbiddenTrees: trees,
 		DynamicForbidden: a.dynamicForbidden, OnRevoke: a.onRevoke, OnUpstreamsSet: a.onUpstreamsSet,
-		PruneHostScratch: a.pruneHostScratch,
+		PruneHostScratch: a.pruneHostScratch, ApprovalURL: a.approvalURL, Web: a.web,
 	}
 }
 
@@ -450,7 +458,7 @@ func mcpServer(h http.Handler, base func(net.Listener) context.Context) *http.Se
 	}
 }
 
-func approvalServer(h http.Handler, base func(net.Listener) context.Context) *http.Server {
+func webServer(h http.Handler, base func(net.Listener) context.Context) *http.Server {
 	return &http.Server{
 		Handler:           h,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -458,7 +466,7 @@ func approvalServer(h http.Handler, base func(net.Listener) context.Context) *ht
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    8 << 10,
-		ErrorLog:          serverLog("approval"),
+		ErrorLog:          serverLog("web"),
 		BaseContext:       base,
 	}
 }
@@ -537,7 +545,10 @@ func restartOnly(prev, next *policy.Config) []string {
 		changed bool
 	}{
 		{"listen.mcp", prev.Listen.MCP != next.Listen.MCP},
-		{"listen.approval", prev.Listen.Approval != next.Listen.Approval},
+		{"listen.web", prev.Listen.Web != next.Listen.Web},
+		{"web.origin", prev.Web.Origin != next.Web.Origin},
+		{"web.session_idle", prev.Web.SessionIdle != next.Web.SessionIdle},
+		{"web.session_max", prev.Web.SessionMax != next.Web.SessionMax},
 		{"listen.admin_socket", prev.Listen.AdminSocket != next.Listen.AdminSocket},
 		{"listen.hosts", prev.Listen.Hosts != next.Listen.Hosts},
 		{"audit_path", prev.AuditPath != next.AuditPath},
@@ -763,4 +774,11 @@ func durPtrEqual(a, b *time.Duration) bool {
 		return a == b
 	}
 	return *a == *b
+}
+
+func (a *app) approvalURL(id string) string {
+	if a.web == nil {
+		return ""
+	}
+	return a.web.ApprovalURL(id)
 }

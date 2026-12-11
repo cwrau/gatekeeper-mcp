@@ -577,7 +577,7 @@ func TestOpenMigratesToV4(t *testing.T) {
 				if err != nil {
 					t.Fatalf("round %d: %v", round, err)
 				}
-				if v := schemaVersion(t, s); v != "4" {
+				if v := schemaVersion(t, s); v != "5" {
 					t.Fatalf("round %d: version %q", round, v)
 				}
 				old, ok := s.Get("abc123")

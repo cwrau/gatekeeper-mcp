@@ -83,10 +83,12 @@ type Config struct {
 	StateDB       string   `yaml:"state_db"`
 	Listen        struct {
 		MCP         string `yaml:"mcp"`
+		Web         string `yaml:"web"`
 		Approval    string `yaml:"approval"`
 		AdminSocket string `yaml:"admin_socket"`
 		Hosts       string `yaml:"hosts"`
 	} `yaml:"listen"`
+	Web         WebSettings           `yaml:"web"`
 	RemoteHosts map[string]RemoteHost `yaml:"remote_hosts"`
 	Approval    struct {
 		Timeout           time.Duration `yaml:"timeout"`
@@ -118,6 +120,8 @@ type Config struct {
 	FourEyes          *bool            `yaml:"four_eyes"`
 	ProtectedFallback []string         `yaml:"protected_fallback"`
 	Rules             []Rule           `yaml:"rules"`
+
+	webKey string
 }
 
 const (
@@ -218,7 +222,7 @@ func (c *Config) validateRemoteHosts() error {
 		if !isLoopbackHost(host) {
 			return fmt.Errorf("listen.hosts must bind a loopback address, got %q", c.Listen.Hosts)
 		}
-		for _, o := range []struct{ name, addr string }{{"listen.mcp", c.Listen.MCP}, {"listen.approval", c.Listen.Approval}} {
+		for _, o := range []struct{ name, addr string }{{"listen.mcp", c.Listen.MCP}, {c.webKey, c.Listen.Web}} {
 			oh, op, err := splitListen(o.name, o.addr)
 			if err != nil {
 				return err
@@ -439,6 +443,9 @@ func Load(file string) (*Config, error) {
 		}
 		c.RemoteHosts[name] = h
 	}
+	if err := c.normalizeWeb(); err != nil {
+		return nil, fmt.Errorf("%s: %w", file, err)
+	}
 	if err := c.validate(); err != nil {
 		return nil, fmt.Errorf("%s: %w", file, err)
 	}
@@ -508,9 +515,9 @@ func (c *Config) validate() error {
 		return fmt.Errorf("git_hooks must be host or none, got %q", c.GitHooks)
 	}
 	for name, v := range map[string]string{
-		"listen.mcp": c.Listen.MCP, "listen.approval": c.Listen.Approval,
-		"listen.admin_socket": c.Listen.AdminSocket, "approval.base_url": c.Approval.BaseURL,
-		"audit_path": c.AuditPath, "sessions_path": c.SessionsPath,
+		"listen.mcp": c.Listen.MCP, "listen.web (or its old name listen.approval)": c.Listen.Web,
+		"listen.admin_socket": c.Listen.AdminSocket,
+		"audit_path":          c.AuditPath, "sessions_path": c.SessionsPath,
 	} {
 		if v == "" {
 			return fmt.Errorf("%s is required", name)
@@ -559,26 +566,31 @@ func (c *Config) validate() error {
 			}
 		}
 	}
-	u, err := url.Parse(c.Approval.BaseURL)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
-		return fmt.Errorf("approval.base_url must be an absolute http(s) URL, got %q", c.Approval.BaseURL)
+	if c.Approval.BaseURL != "" {
+		u, err := url.Parse(c.Approval.BaseURL)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+			return fmt.Errorf("approval.base_url must be an absolute http(s) URL, got %q", c.Approval.BaseURL)
+		}
 	}
-	if err := approval.ValidateNotifyURLTemplate(c.Approval.NotifyURLTemplate, c.Approval.BaseURL); err != nil {
+	if err := c.validateWeb(); err != nil {
+		return err
+	}
+	if err := approval.ValidateNotifyURLTemplate(c.Approval.NotifyURLTemplate, c.NotifyBase()); err != nil {
 		return err
 	}
 	mcpHost, mcpPort, err := splitListen("listen.mcp", c.Listen.MCP)
 	if err != nil {
 		return err
 	}
-	apprHost, apprPort, err := splitListen("listen.approval", c.Listen.Approval)
+	webHost, webPort, err := splitListen(c.webKey, c.Listen.Web)
 	if err != nil {
 		return err
 	}
-	if !isLoopbackHost(apprHost) {
-		return fmt.Errorf("listen.approval must bind a loopback address, got %q", c.Listen.Approval)
+	if !isLoopbackHost(webHost) {
+		return fmt.Errorf("%s must bind a loopback address, got %q", c.webKey, c.Listen.Web)
 	}
-	if mcpPort == apprPort && bindsOverlap(mcpHost, apprHost) {
-		return fmt.Errorf("listen.mcp and listen.approval must be different addresses, both claim %q and %q", c.Listen.MCP, c.Listen.Approval)
+	if mcpPort == webPort && bindsOverlap(mcpHost, webHost) {
+		return fmt.Errorf("listen.mcp and %s must be different addresses, both claim %q and %q", c.webKey, c.Listen.MCP, c.Listen.Web)
 	}
 	if err := c.validateRemoteHosts(); err != nil {
 		return err

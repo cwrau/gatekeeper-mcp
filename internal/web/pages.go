@@ -1,0 +1,277 @@
+package web
+
+import (
+	"bytes"
+	"errors"
+	"html/template"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"time"
+
+	"github.com/cwrau/gatekeeper-mcp/internal/approval"
+)
+
+const head = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>{{.Title}}</title></head>
+<body>
+`
+
+var pages = template.Must(template.New("inbox").Parse(head + `<h1>Pending approvals</h1>
+{{if .Items}}<ul>{{range .Items}}<li><a href="/p/{{.ID}}">{{.Tool}}</a> tier {{.Tier}}, session {{.Session}}, expires <time datetime="{{.Expires}}">{{.Expires}}</time></li>{{end}}</ul>{{else}}<p>Nothing is waiting.</p>{{end}}
+<p>Logged in with {{.Cred}}.</p>
+<form method="post" action="/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button>Log out</button></form>
+</body></html>
+`))
+
+func init() {
+	template.Must(pages.New("approval").Parse(head + `<h1>{{.Tool}}</h1>
+<p>Approval {{.ID}}</p>
+<p>Session {{.Session}}{{if .Label}} ({{.Label}}){{end}}</p>
+<p>Tier {{.Tier}}{{if .Rule}}, rule {{.Rule}}{{end}}</p>
+<p>Expires <time datetime="{{.Expires}}">{{.Expires}}</time></p>
+<table>{{range .Facts}}<tr><th>{{.K}} ({{.Len}} chars)</th><td>{{.V}}</td></tr>{{end}}</table>
+<form method="post">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<label>Reason (deny only) <input name="reason" maxlength="200"></label>
+<button name="decision" value="approve">Approve</button>
+<button name="decision" value="deny">Deny</button>
+</form>
+<p><a href="/">Back to the inbox</a></p>
+</body></html>
+`))
+	template.Must(pages.New("done").Parse(head + `<p>{{.Msg}}</p>
+<p><a href="/">Back to the inbox</a></p>
+</body></html>
+`))
+	template.Must(pages.New("ceremony").Parse(head + `<h1>{{.Title}}</h1>
+{{if .Name}}<p>Passkey name: {{.Name}}</p>{{end}}
+<div id="ceremony" data-mode="{{.Mode}}" data-begin="{{.Begin}}" data-finish="{{.Finish}}"><button id="go" type="button">{{.Button}}</button></div>
+<p id="status" role="status"></p>
+<script src="/static/webauthn.js"></script>
+</body></html>
+`))
+}
+
+func render(w http.ResponseWriter, name string, data map[string]any, scripts bool) {
+	var buf bytes.Buffer
+	if err := pages.ExecuteTemplate(&buf, name, data); err != nil {
+		plain(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	respond(w, http.StatusOK, "text/html; charset=utf-8", buf.Bytes(), scripts)
+}
+
+func loginRedirect(w http.ResponseWriter, next string) {
+	redirect(w, "/login?"+url.Values{"next": {next}}.Encode())
+}
+
+func validNext(n string) bool {
+	return n == "/" || (len(n) == len("/p/")+idLen && n[:3] == "/p/" && validApprovalID(n[3:]))
+}
+
+type inboxItem struct {
+	ID      string
+	Tool    template.HTML
+	Tier    int
+	Session template.HTML
+	Expires string
+}
+
+func (s *Server) serveInbox(w http.ResponseWriter, r *http.Request) {
+	ws, ok := s.authenticate(r)
+	if !ok {
+		loginOrBounce(w, r, "/")
+		return
+	}
+	var items []inboxItem
+	for _, v := range s.approvals.PendingViews() {
+		label := v.SessionLabel
+		if label == "" {
+			label = v.SessionID
+		}
+		items = append(items, inboxItem{
+			ID: v.ID, Tool: approval.InlineHTML(v.Desc.Tool), Tier: v.Tier, Session: approval.InlineHTML(label),
+			Expires: v.ExpiresAt.UTC().Format(time.RFC3339),
+		})
+	}
+	render(w, "inbox", map[string]any{"Title": "gatekeeper", "Items": items, "Cred": ws.cred, "CSRF": ws.csrf}, false)
+}
+
+func (s *Server) serveApproval(w http.ResponseWriter, r *http.Request, id string) {
+	ws, ok := s.authenticate(r)
+	if !ok {
+		loginOrBounce(w, r, "/p/"+id)
+		return
+	}
+	v, ok := s.approvals.LookupID(id)
+	if !ok {
+		notFound(w)
+		return
+	}
+	render(w, "approval", map[string]any{
+		"Title": "Approve action", "Tool": approval.InlineHTML(v.Desc.Tool), "ID": v.ID,
+		"Session": approval.InlineHTML(v.SessionID), "Label": approval.InlineHTML(v.SessionLabel),
+		"Tier": v.Tier, "Rule": approval.InlineHTML(v.Rule), "Expires": v.ExpiresAt.UTC().Format(time.RFC3339),
+		"Facts": approval.FactRows(v), "CSRF": ws.csrf,
+	}, false)
+}
+
+type decisionForm struct {
+	csrf, reason string
+	approve      bool
+}
+
+func parseDecisionForm(body []byte) (decisionForm, bool) {
+	vals, err := url.ParseQuery(string(body))
+	if err != nil {
+		return decisionForm{}, false
+	}
+	var f decisionForm
+	for k, v := range vals {
+		if len(v) != 1 {
+			return decisionForm{}, false
+		}
+		switch k {
+		case "csrf":
+			f.csrf = v[0]
+		case "reason":
+			f.reason = v[0]
+		case "decision":
+			switch v[0] {
+			case "approve":
+				f.approve = true
+			case "deny":
+			default:
+				return decisionForm{}, false
+			}
+		default:
+			return decisionForm{}, false
+		}
+	}
+	if len(vals["decision"]) != 1 || len(vals["csrf"]) != 1 {
+		return decisionForm{}, false
+	}
+	return f, true
+}
+
+func (s *Server) serveApprovalDecision(w http.ResponseWriter, r *http.Request, id string) {
+	ws, ok := s.authenticate(r)
+	if !ok {
+		plain(w, http.StatusUnauthorized, "login required")
+		return
+	}
+	if !s.originOK(r) {
+		plain(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	body, ok := readBody(w, r, "application/x-www-form-urlencoded", maxFormBody)
+	if !ok {
+		return
+	}
+	f, ok := parseDecisionForm(body)
+	if !ok {
+		plain(w, http.StatusBadRequest, "bad request")
+		return
+	}
+	if !csrfOK(ws, f.csrf) {
+		plain(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	reason := ""
+	if f.reason != "" {
+		if f.approve {
+			plain(w, http.StatusBadRequest, "a reason is only allowed when denying")
+			return
+		}
+		var err error
+		if reason, err = approval.SanitizeReason(f.reason); err != nil {
+			plain(w, http.StatusBadRequest, "the reason must be valid text of at most 200 characters")
+			return
+		}
+	}
+	if err := s.approvals.DecideIDWith(id, f.approve, "web:"+ws.cred, reason); err != nil {
+		if errors.Is(err, approval.ErrNotPending) {
+			notFound(w)
+			return
+		}
+		plain(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	msg := "Denied."
+	if f.approve {
+		msg = "Approved."
+	}
+	slog.Info("approval decided on the web page", "approval_id", id, "credential", ws.cred, "approved", f.approve)
+	render(w, "done", map[string]any{"Title": "gatekeeper", "Msg": msg}, false)
+}
+
+func (s *Server) serveLoginPage(w http.ResponseWriter, r *http.Request) {
+	next := r.URL.Query().Get("next")
+	if !validNext(next) {
+		next = "/"
+	}
+	render(w, "ceremony", map[string]any{
+		"Title": "Log in to gatekeeper", "Mode": "login", "Button": "Log in with a passkey",
+		"Begin": "/login/begin", "Finish": "/login/finish?" + url.Values{"next": {next}}.Encode(),
+	}, true)
+}
+
+func (s *Server) serveLogout(w http.ResponseWriter, r *http.Request) {
+	ws, ok := s.authenticate(r)
+	if !ok {
+		plain(w, http.StatusUnauthorized, "login required")
+		return
+	}
+	if !s.originOK(r) {
+		plain(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	body, ok := readBody(w, r, "application/x-www-form-urlencoded", maxFormBody)
+	if !ok {
+		return
+	}
+	vals, err := url.ParseQuery(string(body))
+	if err != nil || len(vals) != 1 || len(vals["csrf"]) != 1 || !csrfOK(ws, vals["csrf"][0]) {
+		plain(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	s.dropSession(r)
+	s.clearCookie(w, sessionCookie)
+	redirect(w, "/login")
+}
+
+func (s *Server) serveEnrollPage(w http.ResponseWriter, id string) {
+	s.mu.Lock()
+	e := s.enrolls[id]
+	ok := e != nil && s.now().Before(e.expires)
+	name := ""
+	if ok {
+		name = e.name
+	}
+	s.mu.Unlock()
+	if !ok {
+		notFound(w)
+		return
+	}
+	render(w, "ceremony", map[string]any{
+		"Title": "Add a passkey to gatekeeper", "Mode": "enroll", "Button": "Create the passkey", "Name": name,
+		"Begin": "/enroll/" + id + "/begin", "Finish": "/enroll/" + id + "/finish",
+	}, true)
+}
+
+func init() {
+	template.Must(pages.New("bounce").Parse(`<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="robots" content="noindex"><meta http-equiv="refresh" content="0;url={{.Target}}"><title>gatekeeper</title></head>
+<body><p><a href="{{.Target}}">Continue</a></p></body></html>
+`))
+}
+
+func loginOrBounce(w http.ResponseWriter, r *http.Request, target string) {
+	switch r.Header.Get("Sec-Fetch-Site") {
+	case "cross-site", "same-site":
+		render(w, "bounce", map[string]any{"Target": template.URL(target)}, false)
+	default:
+		loginRedirect(w, target)
+	}
+}

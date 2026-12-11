@@ -1,18 +1,20 @@
 # Copy to ~/.config/gatekeeper/config.yaml and adjust.
 listen:
   mcp: 172.17.0.1:8787
-  approval: 127.0.0.1:8788
+  web: 127.0.0.1:8788      # loopback only; publish it through a tunnel as web.origin (see README "Web login with passkeys")
   admin_socket: /run/user/1000/gatekeeper/admin.sock
   # hosts: 127.0.0.1:8789   # remote host listener, loopback only, needs a restart (see README "Remote hosts")
+web:
+  origin: https://gate.example.com   # its own hostname; the passkeys are bound to it
+  session_idle: 15m
+  session_max: 1h
 approval:
   timeout: 10m
-  base_url: https://gate.example.com
   # Where the notification (GATEKEEPER_URL) points. Placeholders: {id} approval id,
-  # {secret} one-time page secret, {base} base_url without trailing slash. Unset:
-  # {base}/a/{secret}. Without {secret} the target page must authenticate the user
-  # itself (e.g. an AoE plugin page behind AoE's login). Restart-only, like base_url.
-  # notify_url_template: https://agent.example.com/plugins/gatekeeper/approvals/{id}
-  client_ip_header: CF-Connecting-IP
+  # {secret} one-time link secret, {base} web.origin. Unset: {base}/a/{secret}.
+  # {base}/p/{id} needs a passkey login instead of carrying the one-time secret.
+  # notify_url_template: '{base}/p/{id}'
+  client_ip_header: CF-Connecting-IP   # required with web.origin; the tunnel must overwrite it
   rate_limit: 30
 # Per-session limits (0 or unset: default). A refused call gets a generic
 # "rate limit exceeded" error. Bursts: min(30, tool calls), min(3, tier 2).

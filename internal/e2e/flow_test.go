@@ -140,13 +140,13 @@ func TestTier2PushApprovedOnThePage(t *testing.T) {
 	}
 	// Used URL and a never-issued one are the same 404.
 	usedCode, usedBody := httpDo(t, http.MethodGet, s.pageURL(t, n.URL), "", "")
-	unknownCode, unknownBody := httpDo(t, http.MethodGet, "http://"+s.addrs.Approval+"/a/00000000-0000-4000-8000-000000000000", "", "")
+	unknownCode, unknownBody := httpDo(t, http.MethodGet, "http://"+s.addrs.Web+"/a/00000000-0000-4000-8000-000000000000", "", "")
 	if usedCode != http.StatusNotFound || usedCode != unknownCode || usedBody != unknownBody {
 		t.Fatalf("used URL: %d %q, unknown: %d %q", usedCode, usedBody, unknownCode, unknownBody)
 	}
 }
 
-func TestTier2ApproveViaAdminAndDenyViaPage(t *testing.T) {
+func TestTier2ApproveAndDenyViaPage(t *testing.T) {
 	w := newWorld(t)
 	s := w.start(t)
 	cs := connect(t, s, w.register(t, s, "agent-1").Token)
@@ -154,7 +154,7 @@ func TestTier2ApproveViaAdminAndDenyViaPage(t *testing.T) {
 
 	ch := callAsync(cs, "git_push", pushArgs("fork", "main"))
 	pv := s.pendingOne(t)
-	if err := s.admin.Decide(pv.ID, true); err != nil {
+	if err := s.decideID(pv.ID, true); err != nil {
 		t.Fatal(err)
 	}
 	mustSucceed(t, await(t, ch).res)
@@ -162,7 +162,7 @@ func TestTier2ApproveViaAdminAndDenyViaPage(t *testing.T) {
 		t.Fatalf("fork main = %q", got)
 	}
 	approved := w.records(t)
-	if r := approved[len(approved)-2]; r.Decision != "approved" || r.Channel != "admin-cli" || r.ApprovalID != pv.ID {
+	if r := approved[len(approved)-2]; r.Decision != "approved" || r.Channel != "approval-page" || r.ApprovalID != pv.ID {
 		t.Fatalf("approved record = %+v", r)
 	}
 
@@ -242,7 +242,7 @@ func TestPRMergeFourEyesApprovalAndMovedHead(t *testing.T) {
 	ch = callAsync(cs, "pr_merge", mergeArgs(7))
 	pv := s.pendingOne(t)
 	w.gh.set(func(r *forge.Review) { r.HeadSHA = headB })
-	if err := s.admin.Decide(pv.ID, true); err != nil {
+	if err := s.decideID(pv.ID, true); err != nil {
 		t.Fatal(err)
 	}
 	w.mustFail(t, await(t, ch).res, "state changed since approval was granted")

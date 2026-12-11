@@ -90,7 +90,7 @@ func (a *API) events(w http.ResponseWriter, r *http.Request) {
 	}
 	sendEvent := func(e approval.Event) error {
 		if e.Kind == "pending" {
-			return send(e.ID, e.Kind, pendingEvent{PendingView: pendingView(e.View), At: e.At})
+			return send(e.ID, e.Kind, pendingEvent{PendingView: a.pendingView(e.View), At: e.At})
 		}
 		d := e.Decided
 		return send(e.ID, e.Kind, decidedEvent{ID: d.ID, SessionID: d.SessionID, Outcome: d.Outcome, Channel: d.Channel, Reason: d.Reason, At: e.At})
@@ -99,7 +99,7 @@ func (a *API) events(w http.ResponseWriter, r *http.Request) {
 	if !hasSince || s.Reset {
 		snap := snapshotData{Reset: s.Reset, Pending: []PendingView{}}
 		for _, v := range s.Pending {
-			snap.Pending = append(snap.Pending, pendingView(v))
+			snap.Pending = append(snap.Pending, a.pendingView(v))
 		}
 		if send(s.LastID, "snapshot", snap) != nil {
 			return

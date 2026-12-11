@@ -35,7 +35,6 @@ const (
 	maxProfile     = 64
 	maxPathEntries = 16
 	maxPathBytes   = 4096
-	adminChannel   = "admin-cli"
 
 	maxUpstreamsPerSession = 64
 )
@@ -74,13 +73,18 @@ type PendingView struct {
 	Tier         int       `json:"tier"`
 	Rule         string    `json:"rule"`
 	RequestedAt  time.Time `json:"requested_at"`
+	URL          string    `json:"url,omitempty"`
 }
 
-func pendingView(v approval.View) PendingView {
-	return PendingView{
+func (a *API) pendingView(v approval.View) PendingView {
+	pv := PendingView{
 		ID: v.ID, SessionID: v.SessionID, Tool: v.Desc.Tool, Facts: v.Desc.Facts, ExpiresAt: v.ExpiresAt,
 		SessionLabel: v.SessionLabel, Tier: v.Tier, Rule: v.Rule, RequestedAt: v.RequestedAt,
 	}
+	if a.ApprovalURL != nil {
+		pv.URL = a.ApprovalURL(v.ID)
+	}
+	return pv
 }
 
 // UpstreamView describes a registered upstream without any of its values. Hash
@@ -116,6 +120,8 @@ type API struct {
 	// allowed to be mapped around.
 	DynamicForbidden func() ([]string, error)
 	PruneHostScratch func(host string) (removed, busy int, err error)
+	ApprovalURL      func(id string) string
+	Web              WebAdmin
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -481,102 +487,9 @@ func (a *API) notifyUpstreamsSet(id string, kept map[string]string) {
 func (a *API) pending(w http.ResponseWriter, _ *http.Request) {
 	out := []PendingView{}
 	for _, v := range a.Approvals.PendingViews() {
-		out = append(out, pendingView(v))
+		out = append(out, a.pendingView(v))
 	}
 	writeJSON(w, http.StatusOK, out)
-}
-
-// DecideRequest is the optional body of an approve or deny call.
-type DecideRequest struct {
-	// Channel names who decided in the audit log; it must carry the "ext:" prefix. Empty means "admin-cli".
-	Channel string `json:"channel,omitempty"`
-	// Reason is passed to the agent with a denial; denials only.
-	Reason string `json:"reason,omitempty"`
-}
-
-const (
-	extChannelPrefix = "ext:"
-	maxExtChannel    = 48
-)
-
-// validExtChannel accepts "ext:" followed by 1 to 48 of [a-z0-9._-], starting with a letter or digit. Anything
-// else is refused, so a caller cannot pose as the approval page, a session revocation or the CLI.
-func validExtChannel(c string) bool {
-	name, ok := strings.CutPrefix(c, extChannelPrefix)
-	if !ok || name == "" || len(name) > maxExtChannel {
-		return false
-	}
-	for i, r := range name {
-		switch {
-		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
-		case (r == '.' || r == '_' || r == '-') && i > 0:
-		default:
-			return false
-		}
-	}
-	return true
-}
-
-// parseDecide reads the optional body. No body (nothing or only whitespace) means today's behavior. It returns
-// the channel and sanitized reason, or the status and fixed message to refuse with.
-func parseDecide(r *http.Request, approve bool) (channel, reason string, status int, msg string) {
-	var req DecideRequest
-	dec := json.NewDecoder(r.Body)
-	dec.DisallowUnknownFields()
-	err := dec.Decode(&req)
-	if errors.Is(err, io.EOF) {
-		return adminChannel, "", 0, ""
-	}
-	if !isJSON(r) {
-		return "", "", http.StatusUnsupportedMediaType, "content type must be application/json"
-	}
-	if err == nil {
-		if _, err2 := dec.Token(); err2 != io.EOF {
-			err = errors.New("trailing data")
-		}
-	}
-	if err != nil {
-		var tooBig *http.MaxBytesError
-		if errors.As(err, &tooBig) {
-			return "", "", http.StatusRequestEntityTooLarge, "request body too large"
-		}
-		return "", "", http.StatusBadRequest, "invalid request body"
-	}
-	channel = adminChannel
-	if req.Channel != "" {
-		if !validExtChannel(req.Channel) {
-			return "", "", http.StatusBadRequest, "channel must be ext: followed by 1 to 48 of a-z, 0-9, '.', '_' and '-'"
-		}
-		channel = req.Channel
-	}
-	if req.Reason != "" {
-		if approve {
-			return "", "", http.StatusBadRequest, "reason is only allowed when denying"
-		}
-		if reason, err = approval.SanitizeReason(req.Reason); err != nil {
-			return "", "", http.StatusBadRequest, "reason must be valid text of at most 200 characters"
-		}
-	}
-	return channel, reason, 0, ""
-}
-
-func (a *API) decide(approve bool) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		channel, reason, status, msg := parseDecide(r, approve)
-		if status != 0 {
-			fail(w, status, msg)
-			return
-		}
-		err := a.Approvals.DecideIDWith(r.PathValue("id"), approve, channel, reason)
-		switch {
-		case errors.Is(err, approval.ErrNotPending):
-			fail(w, http.StatusNotFound, "no such pending approval")
-		case err != nil:
-			fail(w, http.StatusInternalServerError, "internal error")
-		default:
-			writeJSON(w, http.StatusOK, map[string]string{"status": "recorded"})
-		}
-	}
 }
 
 type route struct {
@@ -600,8 +513,9 @@ func (a *API) Handler() http.Handler {
 		{"GET", "/hosts/{name}/upstreams", a.listHostUpstreams},
 		{"GET", "/pending", a.pending},
 		{"GET", "/pending/events", a.events},
-		{"POST", "/pending/{id}/approve", a.decide(true)},
-		{"POST", "/pending/{id}/deny", a.decide(false)},
+		{"POST", "/web/enrollments", a.webEnroll},
+		{"GET", "/web/credentials", a.webCredentials},
+		{"DELETE", "/web/credentials/{name}", a.webRevoke},
 	}
 	mux := http.NewServeMux()
 	allowed := map[string][]string{}

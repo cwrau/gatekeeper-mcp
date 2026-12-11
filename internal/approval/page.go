@@ -115,16 +115,33 @@ var pageTmpl = template.Must(template.New("page").Parse(`<!doctype html>
 </body></html>
 `))
 
-type fact struct {
+type FactRow struct {
 	K   template.HTML
 	Len int
 	V   template.HTML
 }
 
+func FactRows(v View) []FactRow {
+	keys := make([]string, 0, len(v.Desc.Facts))
+	for k := range v.Desc.Facts {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	rows := make([]FactRow, 0, len(keys))
+	for _, k := range keys {
+		rows = append(rows, FactRow{inlineHTML(k), utf8.RuneCountInString(v.Desc.Facts[k]), valueHTML(v.Desc.Facts[k])})
+	}
+	return rows
+}
+
+func InlineHTML(s string) template.HTML { return inlineHTML(s) }
+
+func ClientKey(r *http.Request, clientIPHeader string) string { return clientKey(r, clientIPHeader) }
+
 func setHeaders(w http.ResponseWriter) {
 	h := w.Header()
 	h.Set("Cache-Control", "no-store")
-	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("Referrer-Policy", "same-origin")
 	h.Set("X-Frame-Options", "DENY")
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Content-Security-Policy", "default-src 'none'; form-action 'self'; frame-ancestors 'none'")
@@ -255,19 +272,10 @@ func (m *Manager) servePage(w http.ResponseWriter, r *http.Request) {
 // renderView renders the approval page; every untrusted string in v goes
 // through inlineHTML or valueHTML.
 func renderView(v View) ([]byte, error) {
-	keys := make([]string, 0, len(v.Desc.Facts))
-	for k := range v.Desc.Facts {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	facts := make([]fact, 0, len(keys))
-	for _, k := range keys {
-		facts = append(facts, fact{inlineHTML(k), utf8.RuneCountInString(v.Desc.Facts[k]), valueHTML(v.Desc.Facts[k])})
-	}
 	var buf bytes.Buffer
 	err := pageTmpl.Execute(&buf, map[string]any{
 		"Tool": inlineHTML(v.Desc.Tool), "ID": inlineHTML(v.ID), "Session": inlineHTML(v.SessionID),
-		"Expires": v.ExpiresAt.UTC().Format(time.RFC3339), "Facts": facts,
+		"Expires": v.ExpiresAt.UTC().Format(time.RFC3339), "Facts": FactRows(v),
 	})
 	if err != nil {
 		return nil, err
@@ -295,6 +303,20 @@ func parseDecision(body []byte) (approve bool, ok bool) {
 	return false, false
 }
 
+func originMatchesHost(r *http.Request) bool {
+	raw := r.Header.Get("Origin")
+	u, err := url.Parse(raw)
+	if raw == "" || err != nil || u.User != nil || u.Host == "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https":
+	default:
+		return false
+	}
+	return r.Host != "" && strings.EqualFold(u.Host, r.Host)
+}
+
 func (m *Manager) serveDecision(w http.ResponseWriter, r *http.Request) {
 	secret, ok := secretFromPath(r.URL.Path)
 	if !ok {
@@ -303,6 +325,10 @@ func (m *Manager) serveDecision(w http.ResponseWriter, r *http.Request) {
 	}
 	if _, ok := m.LookupSecret(secret); !ok {
 		notFound(w)
+		return
+	}
+	if !originMatchesHost(r) {
+		plain(w, http.StatusForbidden, "forbidden")
 		return
 	}
 	mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))

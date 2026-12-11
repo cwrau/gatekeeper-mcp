@@ -72,6 +72,9 @@ func serve(h http.Handler, r req) *httptest.ResponseRecorder {
 	if r.ctype != "" {
 		hr.Header.Set("Content-Type", r.ctype)
 	}
+	if r.header == nil && r.method == http.MethodPost {
+		hr.Header.Set("Origin", "http://"+hr.Host)
+	}
 	for k, v := range r.header {
 		hr.Header.Set(k, v)
 	}
@@ -84,6 +87,51 @@ func getReq(path string) req { return req{method: "GET", path: path} }
 
 func postReq(path, body string) req {
 	return req{method: "POST", path: path, body: body, ctype: formType}
+}
+
+func TestPostChecksOriginAgainstTheServedHost(t *testing.T) {
+	e := newPageEnv(t, 1000)
+	_, secret, path := e.create(t, Desc{Tool: "git_push"})
+	for _, origin := range []string{"", "null", "http://evil.example", "http://example.com.evil", "https://example.com:8443", "ftp://example.com", "http://user@example.com", "http://example.com/x"} {
+		r := postReq(path, approveBody("approve"))
+		r.header = map[string]string{}
+		if origin != "" {
+			r.header["Origin"] = origin
+		}
+		rec := serve(e.h, r)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("origin %q: status %d, want 403", origin, rec.Code)
+		}
+		mustPending(t, e.m, secret)
+	}
+	r := postReq(path, approveBody("deny"))
+	r.header = map[string]string{"Origin": "HTTPS://EXAMPLE.COM"}
+	if rec := serve(e.h, r); rec.Code != http.StatusOK {
+		t.Fatalf("matching origin with other case and scheme: %d %q", rec.Code, rec.Body.String())
+	}
+}
+
+func TestPostOriginCheckFollowsTheHost(t *testing.T) {
+	e := newPageEnv(t, 1000)
+	_, _, path := e.create(t, Desc{Tool: "git_push"})
+	hr := httptest.NewRequest("POST", path, strings.NewReader(approveBody("approve")))
+	hr.Host = "127.0.0.1:8788"
+	hr.Header.Set("Content-Type", formType)
+	hr.Header.Set("Origin", "https://gate.example.com")
+	rec := httptest.NewRecorder()
+	e.h.ServeHTTP(rec, hr)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("public origin on the loopback host: %d", rec.Code)
+	}
+	hr = httptest.NewRequest("POST", path, strings.NewReader(approveBody("approve")))
+	hr.Host = "127.0.0.1:8788"
+	hr.Header.Set("Content-Type", formType)
+	hr.Header.Set("Origin", "http://127.0.0.1:8788")
+	rec = httptest.NewRecorder()
+	e.h.ServeHTTP(rec, hr)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("loopback origin on the loopback host: %d %q", rec.Code, rec.Body.String())
+	}
 }
 
 func approveBody(d string) string { return url.Values{"decision": {d}}.Encode() }
@@ -147,7 +195,7 @@ func resultOf(t *testing.T, h *Handle) Result {
 
 var securityHeaders = map[string]string{
 	"Cache-Control":           "no-store",
-	"Referrer-Policy":         "no-referrer",
+	"Referrer-Policy":         "same-origin",
 	"X-Frame-Options":         "DENY",
 	"X-Content-Type-Options":  "nosniff",
 	"Content-Security-Policy": "default-src 'none'; form-action 'self'; frame-ancestors 'none'",
@@ -330,6 +378,7 @@ func TestPostWithBodyReaderErrorDoesNotDecide(t *testing.T) {
 	_, secret, path := e.create(t, desc())
 	hr := httptest.NewRequest("POST", path, io.MultiReader(strings.NewReader("decision="), errReader{}))
 	hr.Header.Set("Content-Type", formType)
+	hr.Header.Set("Origin", "http://"+hr.Host)
 	rec := httptest.NewRecorder()
 	e.h.ServeHTTP(rec, hr)
 	if rec.Code != 400 {
@@ -765,7 +814,13 @@ func TestEndToEndOverHTTP(t *testing.T) {
 	if resp.Header.Get("Content-Length") != strconv.Itoa(len(body)) {
 		t.Errorf("content-length %q vs %d", resp.Header.Get("Content-Length"), len(body))
 	}
-	resp, err = http.PostForm(srv.URL+path, url.Values{"decision": {"approve"}})
+	preq, err := http.NewRequest(http.MethodPost, srv.URL+path, strings.NewReader(approveBody("approve")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	preq.Header.Set("Content-Type", formType)
+	preq.Header.Set("Origin", srv.URL)
+	resp, err = http.DefaultClient.Do(preq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -778,7 +833,13 @@ func TestEndToEndOverHTTP(t *testing.T) {
 	}
 	// Oversized body over a real connection: rejected, server stays healthy.
 	_, _, p2 := e.create(t, desc())
-	resp, err = http.Post(srv.URL+p2, formType, strings.NewReader("decision=approve&pad="+strings.Repeat("a", 1<<20)))
+	big, err := http.NewRequest(http.MethodPost, srv.URL+p2, strings.NewReader("decision=approve&pad="+strings.Repeat("a", 1<<20)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	big.Header.Set("Content-Type", formType)
+	big.Header.Set("Origin", srv.URL)
+	resp, err = http.DefaultClient.Do(big)
 	if err == nil {
 		resp.Body.Close()
 		if resp.StatusCode != 413 {

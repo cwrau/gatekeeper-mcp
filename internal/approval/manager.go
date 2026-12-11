@@ -495,6 +495,16 @@ func (m *Manager) LookupSecret(secret string) (View, bool) {
 	return m.view(p), true
 }
 
+func (m *Manager) LookupID(id string) (View, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := m.byID[id]
+	if p == nil || p.decided || !m.now().Before(p.expires) {
+		return View{}, false
+	}
+	return m.view(p), true
+}
+
 func (m *Manager) PendingViews() []View {
 	m.mu.Lock()
 	defer m.mu.Unlock()

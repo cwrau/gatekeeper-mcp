@@ -333,7 +333,7 @@ func TestRemoteP3Policy(t *testing.T) {
 		if got := sh(t, w.forkBare, "rev-parse", "main"); got != mainBefore {
 			t.Fatal("remote moved before the approval")
 		}
-		if err := w.s.admin.Decide(pv.ID, false); err != nil {
+		if err := w.s.decideID(pv.ID, false); err != nil {
 			t.Fatal(err)
 		}
 		res := toolAwait(t, ch)
@@ -350,7 +350,7 @@ func TestRemoteP3Policy(t *testing.T) {
 
 		ch = w.pushAsync("main", false)
 		pv = w.s.pendingOne(t)
-		if err := w.s.admin.Decide(pv.ID, true); err != nil {
+		if err := w.s.decideID(pv.ID, true); err != nil {
 			t.Fatal(err)
 		}
 		res = toolAwait(t, ch)
@@ -378,7 +378,7 @@ func TestRemoteP3Policy(t *testing.T) {
 		tree := sh(t, w.forkBare, "rev-parse", w.baseSHA+"^{tree}")
 		other := sh(t, w.forkBare, "-c", "user.name=Other", "-c", "user.email=o@example.com", "commit-tree", tree, "-p", pushed, "-m", "someone else was here")
 		sh(t, w.forkBare, "update-ref", "refs/heads/feat/force", other)
-		if err := w.s.admin.Decide(pv.ID, true); err != nil {
+		if err := w.s.decideID(pv.ID, true); err != nil {
 			t.Fatal(err)
 		}
 		res := toolAwait(t, ch)
@@ -394,7 +394,7 @@ func TestRemoteP3Policy(t *testing.T) {
 		sh(t, w.repo, "fetch", "-q", w.forkBare, "feat/force")
 		ch = w.pushAsync("feat/force", true)
 		pv = w.s.pendingOne(t)
-		if err := w.s.admin.Decide(pv.ID, true); err != nil {
+		if err := w.s.decideID(pv.ID, true); err != nil {
 			t.Fatal(err)
 		}
 		res = toolAwait(t, ch)
@@ -466,7 +466,7 @@ func TestRemoteP3RateAndPendingLimits(t *testing.T) {
 			t.Fatal("a refused push reached the remote")
 		}
 		pv := w.s.pendingOne(t)
-		if err := w.s.admin.Decide(pv.ID, false); err != nil {
+		if err := w.s.decideID(pv.ID, false); err != nil {
 			t.Fatal(err)
 		}
 		if r := toolAwait(t, ch1); !r.IsError {

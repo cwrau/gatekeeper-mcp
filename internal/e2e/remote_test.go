@@ -187,7 +187,7 @@ func TestRemotePolicyFactEndToEnd(t *testing.T) {
 	if got := sh(t, repo, "rev-parse", "HEAD"); got != head {
 		t.Fatal("branch moved before the approval")
 	}
-	if err := s.admin.Decide(pv.ID, true); err != nil {
+	if err := s.decideID(pv.ID, true); err != nil {
 		t.Fatal(err)
 	}
 	res := remoteAwait(t, ch)
@@ -207,7 +207,7 @@ func TestRemotePolicyFactEndToEnd(t *testing.T) {
 	stageFile(t, repo, "b.txt", "deny me\n")
 	ch = remoteCallAsync(cs, "feat: denied")
 	pv = s.pendingOne(t)
-	if err := s.admin.Decide(pv.ID, false); err != nil {
+	if err := s.decideID(pv.ID, false); err != nil {
 		t.Fatal(err)
 	}
 	res = remoteAwait(t, ch)

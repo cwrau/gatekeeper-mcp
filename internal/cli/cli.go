@@ -20,6 +20,7 @@ import (
 	"github.com/cwrau/gatekeeper-mcp/internal/approval"
 	"github.com/cwrau/gatekeeper-mcp/internal/forge"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
+	"github.com/cwrau/gatekeeper-mcp/internal/web"
 )
 
 // Exit codes.
@@ -44,7 +45,9 @@ type Client interface {
 	Hosts() ([]admin.HostView, error)
 	RevokeHost(name string) error
 	Pending() ([]admin.PendingView, error)
-	Decide(id string, approve bool) error
+	WebEnroll(name string) (admin.WebEnrollResponse, error)
+	WebCredentials() ([]web.CredentialView, error)
+	WebRevoke(name string) error
 	SetUpstreams(id string, defs map[string]json.RawMessage) ([]admin.UpstreamView, error)
 	Upstreams(id string) ([]admin.UpstreamView, error)
 	SetHostUpstreams(name string, defs map[string]json.RawMessage) ([]admin.UpstreamView, error)
@@ -87,15 +90,17 @@ const usageText = `usage:
   gatekeeper remote serve -listen 127.0.0.1:PORT [-state-dir D] [-repo-config-allow GLOB ...] [-verify-gnupghome DIR | -verify-ssh-signers FILE]   (MCP endpoint for sandboxes on this host)
   gatekeeper upstream set [-socket S] [-f FILE] SESSION     (definitions as JSON on stdin or in FILE)
   gatekeeper upstream list [-socket S] SESSION
-  gatekeeper pending [-socket S]
-  gatekeeper approve [-socket S] [-yes] ID
-  gatekeeper deny [-socket S] [-yes] ID
+  gatekeeper pending [-socket S]                            (read-only; decide on the web page each entry's url points to)
+  gatekeeper web enroll [-socket S] NAME                    (terminal only: prints a one-time link, valid 10 minutes, that registers a passkey)
+  gatekeeper web list [-socket S]
+  gatekeeper web revoke [-socket S] NAME                    (terminal only: deletes the passkey and ends its web sessions)
   gatekeeper policy test [-config FILE] -tool T [-profile P] [-session-host H] [-arg k=v ...] [-fact k=v ...] [-live URL [-branch B]]
   gatekeeper policy list [-config FILE]
 
 The admin socket is -socket, else $GATEKEEPER_SOCKET, else
-$XDG_RUNTIME_DIR/gatekeeper/admin.sock. approve, deny and host revoke print the pending
-action to stderr and ask for confirmation on the terminal unless -yes is given.`
+$XDG_RUNTIME_DIR/gatekeeper/admin.sock. host revoke prints the host to stderr and asks
+for confirmation on the terminal unless -yes is given; web revoke always asks. Approvals
+are decided only on the web listener (passkey login or a notification's secret link).`
 
 var errUsage = errors.New("usage")
 
@@ -161,10 +166,8 @@ func run(args []string, env Env) error {
 		return policyCmd(rest, env)
 	case "pending":
 		return pending(rest, env)
-	case "approve":
-		return decide(rest, env, true)
-	case "deny":
-		return decide(rest, env, false)
+	case "web":
+		return webCmd(rest, env)
 	case "help", "-h", "-help", "--help":
 		return errUsage
 	}
@@ -387,55 +390,6 @@ func pending(args []string, env Env) error {
 		return err
 	}
 	return writeJSON(env.Stdout, l)
-}
-
-// decide shows the full pending action on stderr and asks before deciding.
-func decide(args []string, env Env, approve bool) error {
-	verb, past := "deny", "denied"
-	if approve {
-		verb, past = "approve", "approved"
-	}
-	fs := newFlags(verb)
-	dial := adminFlags(fs, env)
-	yes := fs.Bool("yes", false, "do not ask for confirmation")
-	pos, err := parse(fs, args)
-	if err != nil {
-		return err
-	}
-	id, err := oneID(verb, pos)
-	if err != nil {
-		return err
-	}
-	c, err := dial()
-	if err != nil {
-		return err
-	}
-	all, err := c.Pending()
-	if err != nil {
-		return err
-	}
-	var found *admin.PendingView
-	for i := range all {
-		if all[i].ID == id {
-			found = &all[i]
-		}
-	}
-	if found == nil {
-		return fmt.Errorf("no pending approval %s", id)
-	}
-	fmt.Fprintf(env.Stderr, "Pending approval %s:\n", id)
-	if err := writeJSON(env.Stderr, found); err != nil {
-		return err
-	}
-	if !*yes {
-		if err := confirm(env, verb, fmt.Sprintf("approval %s not %s", id, past)); err != nil {
-			return err
-		}
-	}
-	if err := c.Decide(id, approve); err != nil {
-		return err
-	}
-	return writeJSON(env.Stdout, map[string]string{"id": id, "status": past})
 }
 
 // readAnswer reads one line of at most maxAnswerLn bytes, byte by byte so

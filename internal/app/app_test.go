@@ -160,7 +160,7 @@ func TestRunServesAdminAndShutsDown(t *testing.T) {
 	go func() {
 		done <- RunWith(ctx, Options{
 			ConfigPath: cfg, Ready: func(a Addrs) { ready <- a },
-			Listen: &Addrs{MCP: "127.0.0.1:0", Approval: "localhost:0"},
+			Listen: &Addrs{MCP: "127.0.0.1:0", Web: "localhost:0"},
 		})
 	}()
 	var addrs Addrs
@@ -172,8 +172,8 @@ func TestRunServesAdminAndShutsDown(t *testing.T) {
 		t.Fatal("Run never became ready")
 	}
 	// localhost is bound as 127.0.0.1, never via resolution.
-	if host, _, err := net.SplitHostPort(addrs.Approval); err != nil || host != "127.0.0.1" {
-		t.Fatalf("approval bound to %q (%v), want 127.0.0.1", addrs.Approval, err)
+	if host, _, err := net.SplitHostPort(addrs.Web); err != nil || host != "127.0.0.1" {
+		t.Fatalf("approval bound to %q (%v), want 127.0.0.1", addrs.Web, err)
 	}
 	sock := filepath.Join(dir, "run", "admin.sock")
 	if addrs.AdminSocket != sock {
@@ -201,7 +201,7 @@ func TestRunServesAdminAndShutsDown(t *testing.T) {
 	if _, err := os.Lstat(sock); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("admin socket left behind: %v", err)
 	}
-	for _, a := range []string{addrs.MCP, addrs.Approval} {
+	for _, a := range []string{addrs.MCP, addrs.Web} {
 		if c, err := net.DialTimeout("tcp", a, time.Second); err == nil {
 			c.Close()
 			t.Fatalf("%s still accepts connections", a)
@@ -271,7 +271,9 @@ func TestRestartOnlyNamesEverySettingThatNeedsARestart(t *testing.T) {
 	}
 	for _, tc := range []struct{ name, from, to string }{
 		{"listen.mcp", "mcp: 127.0.0.1:1", "mcp: 127.0.0.1:9"},
-		{"listen.approval", "approval: 127.0.0.1:2", "approval: 127.0.0.1:9"},
+		{"listen.web", "approval: 127.0.0.1:2", "approval: 127.0.0.1:9"},
+		{"web.session_idle", "version: 2", "web:\n  session_idle: 5m\nversion: 2"},
+		{"web.session_max", "version: 2", "web:\n  session_max: 2h\nversion: 2"},
 		{"listen.admin_socket", "run/admin.sock", "run/other.sock"},
 		{"audit_path", "audit.jsonl", "audit2.jsonl"},
 		{"sessions_path", "sessions.json", "sessions2.json"},
@@ -591,7 +593,7 @@ func TestServerSettings(t *testing.T) {
 		m.IdleTimeout != 60*time.Second || m.MaxHeaderBytes != 16<<10 || m.ErrorLog == nil || m.BaseContext == nil {
 		t.Fatalf("mcp server = %+v", m)
 	}
-	a := approvalServer(http.NotFoundHandler(), base)
+	a := webServer(http.NotFoundHandler(), base)
 	if a.ReadHeaderTimeout != 10*time.Second || a.ReadTimeout != 15*time.Second || a.WriteTimeout != 30*time.Second ||
 		a.IdleTimeout != 60*time.Second || a.MaxHeaderBytes != 8<<10 || a.ErrorLog == nil || a.BaseContext == nil {
 		t.Fatalf("approval server = %+v", a)
@@ -605,7 +607,7 @@ func startApp(t *testing.T, dir string, mod func(*Options)) (Addrs, func() error
 	ctx, cancel := context.WithCancel(context.Background())
 	ready := make(chan Addrs, 1)
 	done := make(chan error, 1)
-	o := Options{ConfigPath: cfg, Ready: func(a Addrs) { ready <- a }, Listen: &Addrs{MCP: "127.0.0.1:0", Approval: "127.0.0.1:0"}}
+	o := Options{ConfigPath: cfg, Ready: func(a Addrs) { ready <- a }, Listen: &Addrs{MCP: "127.0.0.1:0", Web: "127.0.0.1:0"}}
 	if mod != nil {
 		mod(&o)
 	}
@@ -683,8 +685,8 @@ func TestStartupRefusesANonLoopbackApprovalBind(t *testing.T) {
 	// On regression RunWith would serve: the timeout makes it return nil instead of hanging.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	err = RunWith(ctx, Options{ConfigPath: cfg, Listen: &Addrs{MCP: mcpAddr, Approval: "0.0.0.0:0"}})
-	if err == nil || !strings.Contains(err.Error(), `listen approval: "0.0.0.0:0" is not a loopback address`) {
+	err = RunWith(ctx, Options{ConfigPath: cfg, Listen: &Addrs{MCP: mcpAddr, Web: "0.0.0.0:0"}})
+	if err == nil || !strings.Contains(err.Error(), `listen web: "0.0.0.0:0" is not a loopback address`) {
 		t.Fatalf("RunWith = %v", err)
 	}
 	ln, err := net.Listen("tcp", mcpAddr)

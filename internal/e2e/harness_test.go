@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -345,6 +346,7 @@ type server struct {
 	reload   chan struct{}
 	reloaded chan error
 	stopped  bool
+	notif    *recNotifier
 }
 
 type startOpt func(*app.Options)
@@ -355,7 +357,7 @@ func (w *world) options() app.Options {
 		Forges:     map[string]forge.Forge{"github": w.gh, "gitlab": w.gh},
 		Facts:      w.facts,
 		Notifier:   w.notif,
-		Listen:     &app.Addrs{MCP: "127.0.0.1:0", Approval: "127.0.0.1:0", AdminSocket: w.socket},
+		Listen:     &app.Addrs{MCP: "127.0.0.1:0", Web: "127.0.0.1:0", AdminSocket: w.socket},
 	}
 }
 
@@ -363,7 +365,7 @@ func (w *world) options() app.Options {
 // and requires a clean shutdown.
 func (w *world) start(t *testing.T, opts ...startOpt) *server {
 	t.Helper()
-	s := &server{done: make(chan error, 1), reload: make(chan struct{}), reloaded: make(chan error, 1)}
+	s := &server{done: make(chan error, 1), reload: make(chan struct{}), reloaded: make(chan error, 1), notif: w.notif}
 	o := w.options()
 	o.Reload = s.reload
 	o.Reloaded = func(err error) { s.reloaded <- err }
@@ -591,7 +593,7 @@ func (s *server) pageURL(t *testing.T, notified string) string {
 	if err != nil || !strings.HasPrefix(notified, exampleBase+"/a/") {
 		t.Fatalf("approval URL %q: %v", notified, err)
 	}
-	return "http://" + s.addrs.Approval + u.Path
+	return "http://" + s.addrs.Web + u.Path
 }
 
 func httpDo(t *testing.T, method, u, ctype, body string) (int, string) {
@@ -602,6 +604,9 @@ func httpDo(t *testing.T, method, u, ctype, body string) (int, string) {
 	}
 	if ctype != "" {
 		req.Header.Set("Content-Type", ctype)
+	}
+	if method == http.MethodPost {
+		req.Header.Set("Origin", "http://"+req.URL.Host)
 	}
 	tr := &http.Transport{}
 	defer tr.CloseIdleConnections()
@@ -858,4 +863,46 @@ func dialFails(addr string) bool {
 
 func toolCall(name string, args map[string]any) *mcp.CallToolParams {
 	return &mcp.CallToolParams{Name: name, Arguments: args}
+}
+
+func (s *server) decideID(id string, approve bool) error {
+	deadline := time.Now().Add(waitFor)
+	for {
+		for _, n := range s.notif.byKind("approval") {
+			if n.ID != id {
+				continue
+			}
+			u, err := url.Parse(n.URL)
+			if err != nil {
+				return err
+			}
+			decision := "deny"
+			if approve {
+				decision = "approve"
+			}
+			target := "http://" + s.addrs.Web + u.Path
+			req, err := http.NewRequest(http.MethodPost, target, strings.NewReader("decision="+decision))
+			if err != nil {
+				return err
+			}
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			req.Header.Set("Origin", "http://"+s.addrs.Web)
+			tr := &http.Transport{}
+			defer tr.CloseIdleConnections()
+			resp, err := (&http.Client{Transport: tr}).Do(req)
+			if err != nil {
+				return err
+			}
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				return fmt.Errorf("decide %s: %d %q", id, resp.StatusCode, body)
+			}
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("no approval notification for %s", id)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }

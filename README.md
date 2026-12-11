@@ -4,7 +4,7 @@ A host-side MCP server that lets a sandboxed coding agent commit, push, open pul
 
 Gatekeeper can also proxy the host's existing MCP servers (stdio, http and sse), so the sandbox never holds their credentials. Their tool calls go through the same policy, approval and audit as the git tools (see [Upstream MCP servers](#upstream-mcp-servers)).
 
-One static Go binary. Three listeners: MCP over streamable HTTP for the sandbox, a loopback-only approval page, and an admin API on a unix socket used by the CLI.
+One static Go binary. Three listeners: MCP over streamable HTTP for the sandbox, a loopback-only web listener (one-time approval links, passkey login, approval pages) meant to be published through a tunnel on its own hostname, and an admin API on a unix socket used by the CLI.
 
 ## Architecture
 
@@ -34,11 +34,13 @@ The config is one YAML file. A minimal shape (placeholders, see `examples/gateke
 version: 2
 listen:
   mcp: 127.0.0.1:8787
-  approval: 127.0.0.1:8788
+  web: 127.0.0.1:8788
   admin_socket: /run/user/1000/gatekeeper/admin.sock
+web:
+  origin: https://gate.example.com
 approval:
   timeout: 10m
-  base_url: https://gate.example.com
+  client_ip_header: CF-Connecting-IP
 audit_path: /home/me/.local/state/gatekeeper/audit.jsonl
 sessions_path: /home/me/.local/state/gatekeeper/sessions.json
 notify_command:
@@ -63,7 +65,7 @@ rules:
 
 ## Screenshots
 
-A tier 2 action waits on the loopback approval page until a human decides. Both pages below come from a scratch instance with a fake forge and placeholder data.
+A tier 2 action waits until a human decides on the web listener's approval page (the secret link shown here, or `/p/<id>` after a passkey login, which shows the same content). Both pages below come from a scratch instance with a fake forge and placeholder data.
 
 A push to a protected branch, with the facts the policy used and the rule that required approval:
 
@@ -110,40 +112,66 @@ A tier 2 call blocks until it is decided or `approval.timeout` (default 10 minut
 
 ## Approvals
 
-For a tier 2 action the server runs `notify_command`. The command gets no arguments from the request. The data is passed in the environment: `GATEKEEPER_KIND` (`approval`, `info` or `alert`), `GATEKEEPER_APPROVAL_ID`, `GATEKEEPER_SUMMARY` (sanitized and truncated), `GATEKEEPER_TIER` and `GATEKEEPER_URL` (approvals only). The rest of the server's environment is passed through as well. Approve in either of two ways:
+For a tier 2 action the server runs `notify_command`. The command gets no arguments from the request. The data is passed in the environment: `GATEKEEPER_KIND` (`approval`, `info` or `alert`), `GATEKEEPER_APPROVAL_ID`, `GATEKEEPER_SUMMARY` (sanitized and truncated), `GATEKEEPER_TIER` and `GATEKEEPER_URL` (approvals only). The rest of the server's environment is passed through as well.
 
-- Approval page: `GATEKEEPER_URL` is `<approval.base_url>/a/<uuid>`. The URL works once and expires with the approval. `GET` shows the complete action, with every invisible, bidi or control character rendered as a visible marker such as `⟦U+202E⟧`. Only `POST` decides. Unknown, used and expired URLs return the same 404.
-- Admin CLI: `gatekeeper pending` lists every pending action in full. `gatekeeper approve ID` and `gatekeeper deny ID` first print the complete pending action to stderr, then ask `Approve? [y/N]` (or `Deny? [y/N]`). The prompt needs both stdin and stderr to be terminals (checked with the `TCGETS` ioctl on Linux; elsewhere any character device counts); otherwise they refuse unless `-yes` is given. The answer is at most 16 bytes. All CLI output is pretty-printed JSON. Untrusted invisible and bidi characters appear as `\u` escapes.
+Approvals are decided only on the web listener (`listen.web`), in one of two ways. The admin socket and the CLI cannot decide.
 
-`GATEKEEPER_URL` can point somewhere else than the approval page. Set `approval.notify_url_template` to a URL with these placeholders:
+- Secret link: `GATEKEEPER_URL` is `<web.origin>/a/<uuid>` (or `<approval.base_url>/a/<uuid>` without `web.origin`). It needs no login, works once and expires with the approval. `GET` shows the complete action, with every invisible, bidi or control character rendered as a visible marker such as `⟦U+202E⟧`. Only `POST` decides, and only with an `Origin` header naming the host the page was served on. Unknown, used and expired links return the same 404. A secret link answers on any `Host`, including the loopback address, so with the tunnel down it still works at the laptop as `http://<listen.web>/a/<uuid>`. Whoever reads the notification can use the link, once: route notifications only to places you trust with that.
+- Approval page behind a passkey login: `<web.origin>/p/<id>` shows the same content and decides with a login (see [Web login with passkeys](#web-login-with-passkeys)). `<web.origin>/` lists every pending approval; it does not update itself (no event stream through the tunnel, which may buffer streams), reload it to see new ones. The audit channel of such a decision is `web:<passkey name>`. A denial can carry a reason (at most 200 characters; control, bidi and other non-printable characters become spaces), which the agent then gets as `approval denied: <reason>`.
+
+`gatekeeper pending` lists every pending action in full, read-only, each with its `url` (`<web.origin>/p/<id>`, only with `web.origin`). All CLI output is pretty-printed JSON; untrusted invisible and bidi characters appear as `\u` escapes.
+
+`GATEKEEPER_URL` can point somewhere else than the secret link. Set `approval.notify_url_template` to a URL with these placeholders:
 
 - `{id}`: the approval id, the same value as `GATEKEEPER_APPROVAL_ID`.
-- `{secret}`: the one-time page secret, so the template can still link the approval page.
-- `{base}`: `approval.base_url` without a trailing slash.
+- `{secret}`: the one-time link secret.
+- `{base}`: `web.origin`, or `approval.base_url` when `web.origin` is not set, without a trailing slash.
 
 ```yaml
 approval:
-  base_url: https://gate.example.com
-  notify_url_template: https://agent.example.com/plugins/gatekeeper/approvals/{id}
+  notify_url_template: '{base}/p/{id}'
 ```
 
-Unset, it is `{base}/a/{secret}`. The values are path-escaped. The config is rejected unless the result is an absolute http(s) URL with no whitespace or control characters and no unknown placeholder; `{id}` and `{secret}` must come after the host. A template without `{secret}` does not carry the page capability: the page it points to has to authenticate the user itself (for example behind AoE's login), because anyone who knows the id could open it. A template with `{secret}` is as sensitive as the default URL and is redacted from notifier errors in the same way. Changing the key needs a restart, like `approval.base_url`.
+Unset, it is `{base}/a/{secret}`. The values are path-escaped. The config is rejected unless the result is an absolute http(s) URL with no whitespace or control characters and no unknown placeholder; `{id}` and `{secret}` must come after the host. A template without `{secret}` does not carry the link capability: the page it points to has to authenticate the user itself, as `/p/<id>` does. A template with `{secret}` is as sensitive as the default URL and is redacted from notifier errors in the same way. Changing the key needs a restart.
 
 The admin socket defaults to `-socket`, then `$GATEKEEPER_SOCKET`, then `$XDG_RUNTIME_DIR/gatekeeper/admin.sock`. It is never a relative path.
 
 A tier 1 action sends an `info` notification after it ran. Detected repository tampering revokes the session, cancels its pending approvals and sends one `alert` notification (no approval id) naming the revoked session.
 
-At most 8 approval notifications run at once. Beyond that a notification is dropped and logged; the approval stays pending and `gatekeeper pending` still lists it.
+At most 8 approval notifications run at once. Beyond that a notification is dropped and logged; the approval stays pending, and `gatekeeper pending` and the inbox still list it.
+
+### Web login with passkeys
+
+The web listener serves the login and the approval pages only on the host of `web.origin`. Any other `Host` header, the loopback address included, gets the same 404 as an unknown path; only `GET /healthz` and the secret links `/a/<uuid>` answer on every host. No route trusts the source address, so a local process that talks to the loopback port directly gets what an anonymous internet client gets.
+
+```yaml
+listen:
+  web: 127.0.0.1:8788
+web:
+  origin: https://gate.example.com
+  session_idle: 15m
+  session_max: 1h
+approval:
+  client_ip_header: CF-Connecting-IP
+```
+
+- `web.origin` is `https://HOST[:PORT]` with a DNS name; its host is the WebAuthn relying party ID. It is required with `listen.web` and needs `approval.client_ip_header`. `listen.approval` is the old name of `listen.web`: it still works, then `web.origin` is optional and without it only the secret links answer.
+- Passkeys are enrolled only from a terminal on the gatekeeper machine: `gatekeeper web enroll NAME` (stdin and stderr must be terminals, there is no `-yes`) prints a one-time link `<web.origin>/enroll/<secret>`, valid 10 minutes and for at most 5 attempts. Open it on the device that holds the passkey (a security key, or a phone's passkey manager) and create the passkey. User verification (PIN or biometric) is required, attestation is not requested, and an already enrolled authenticator is excluded. There is no way to add a passkey from a logged-in web session. `gatekeeper web list` shows name, credential id, AAGUID and the authenticator's name for common security keys and passkey managers, `backup_eligible` and `backup_state` (true for a synced passkey that lives in a cloud account, for example a password manager's) and the last use. `gatekeeper web revoke NAME` (terminal only) deletes the passkey and ends its web sessions. Enroll at least two, for example a security key and a phone.
+- Login at `/login` asks for any enrolled passkey with user verification required. The challenge is single use and valid 2 minutes. A signature counter that goes back (when either value is non-zero) refuses the login and is logged as a possible clone.
+- The session cookie `__Host-gk_web` is `Secure`, `HttpOnly`, `SameSite=Strict` and `Path=/`, a random 256-bit value of which the server keeps only the SHA-256, in memory: a restart logs everyone out. A session ends after `web.session_idle` without a request (default 15 minutes) and `web.session_max` after the login (default 1 hour, at most 8 hours). There is no second passkey prompt for a tier 2 decision; a valid session is enough. A browser does not send a `SameSite=Strict` cookie on a navigation from another site (a link tapped in a notification app or opened from another web app). So a `GET` of `/` or `/p/<id>` without a valid session whose `Sec-Fetch-Site` is `cross-site` or `same-site` gets a small page that reloads the same path from the same origin, where the cookie is sent; without a session there, it goes to the login. That second request is `same-origin`, so it is never bounced again.
+- Every state-changing request is a `POST` that must carry `Origin: <web.origin>` exactly. Decisions and logout also need the session's CSRF token from the page. Login and enrollment ceremonies are JSON `POST`s.
+- Limits: every request except `/healthz` and the secret links counts against `approval.rate_limit` per client per minute (the secret links have their own budget of the same size); the login and enrollment ceremonies additionally against 10 per client per minute. The client is `approval.client_ip_header`, which the tunnel must set and overwrite. Form bodies are capped at 4 KiB, ceremony bodies at 64 KiB. At most 16 web sessions, 64 login ceremonies and 4 enrollment links exist at once.
+- Pages are served with `Cache-Control: no-store`, `X-Frame-Options: DENY`, `Referrer-Policy: same-origin` (a form POST then carries the real `Origin`; with `no-referrer` browsers send `Origin: null`), a `Content-Security-Policy` that allows no script except `/static/webauthn.js` on the login and enrollment pages, and HSTS.
 
 ### Admin API for approvals
 
-A UI can show and decide pending approvals through the admin socket, with the same peer check as every other admin route. A tier 2 approval is `{id, session_id, session_label, tool, facts, tier, rule, requested_at, expires_at}`. `session_label` is the session's label at request time, so an entry of a revoked session still maps back to its owner, and `rule` is the name of the policy rule that required the approval.
+A UI can show pending approvals through the admin socket, with the same peer check as every other admin route. It cannot decide them. A tier 2 approval is `{id, session_id, session_label, tool, facts, tier, rule, requested_at, expires_at, url?}`. `session_label` is the session's label at request time, so an entry of a revoked session still maps back to its owner, `rule` is the name of the policy rule that required the approval, and `url` is `<web.origin>/p/<id>`, the login-protected page that decides it (absent without `web.origin`). It never carries the secret link.
 
 - `GET /pending` lists the pending approvals.
-- `GET /pending/events` is a Server-Sent Events stream. Its first event is `snapshot`, `{"reset": false, "pending": [...]}`, the full list, so there is no race between a fetch and the stream. Then `pending` (a new approval: the entry plus `at`, an RFC 3339 time) and `decided` (`{id, session_id, outcome, channel, reason?, at}`; `outcome` is `approved`, `denied`, `timeout` or `canceled`; `channel` is `session-revoked` for a revoked session and empty for a timeout or a call that was canceled by its caller; `reason` is the denial reason, if one was given). Data is one line of compact JSON. Event ids are numbers that only go up and start at the process start time in milliseconds, so an id from an earlier process never resumes (only a host clock that went back across a restart by more than the old process's event count could make one alias).
+- `GET /pending/events` is a Server-Sent Events stream. Its first event is `snapshot`, `{"reset": false, "pending": [...]}`, the full list, so there is no race between a fetch and the stream. Then `pending` (a new approval: the entry plus `at`, an RFC 3339 time) and `decided` (`{id, session_id, outcome, channel, reason?, at}`; `outcome` is `approved`, `denied`, `timeout` or `canceled`; `channel` is `approval-page` for a secret link, `web:<passkey name>` for the approval page, `session-revoked` for a revoked session and empty for a timeout or a call that was canceled by its caller; `reason` is the denial reason, if one was given). Data is one line of compact JSON. Event ids are numbers that only go up and start at the process start time in milliseconds, so an id from an earlier process never resumes (only a host clock that went back across a restart by more than the old process's event count could make one alias).
 - To resume, reconnect with the `Last-Event-ID` header or `?since=<id>` (the header wins). The server keeps the last 256 events. If the id is older than that, from another process or ahead of the server, it sends a fresh `snapshot` with `reset: true` and the client replaces everything it knows. A bad id is a 400.
 - An idle stream gets a `: keepalive` comment every 15 s. Every write has a 10 s deadline, and a stream that falls more than 64 events behind is closed (the approvals and the gate never wait for a client); the client reconnects and resumes. At most 16 streams are open at once, more get a 503. The server-wide write timeout does not apply to a stream, so a client must not use an overall request timeout.
-- `POST /pending/ID/approve` and `POST /pending/ID/deny` take an optional JSON body (`Content-Type: application/json`, unknown fields refused): `channel` names who decided in the audit log and in the `decided` event. It must be `ext:` followed by 1 to 48 of `a-z`, `0-9`, `.`, `_` and `-` (not starting with a symbol), for example `ext:aoe-ui`, so nothing can pose as `approval-page`, `session-revoked` or `admin-cli`. `reason` (deny only, at most 200 characters, valid UTF-8) has every control, bidi and other non-printable character replaced by a space and the ends trimmed. The agent then gets `approval denied: <reason>`, and the audit record of the denial carries it as `error`. Without a body, or with an empty one, the channel is `admin-cli` and the agent gets `approval denied`, as before.
+- `POST /web/enrollments` (`{"name": NAME}`), `GET /web/credentials` and `DELETE /web/credentials/NAME` back `gatekeeper web enroll|list|revoke`.
 
 ## Policy
 
@@ -483,12 +511,12 @@ Restart=on-failure
 
 The unit deliberately has no `[Install]` section. Wiring it into boot (a `WantedBy=`, or a `Wants=` from one of your targets) is your choice.
 
-- `listen.mcp` must be reachable from the sandbox network, for example the docker bridge address. `listen.approval` must be a loopback address. `localhost` is bound as `127.0.0.1` and never resolved. Route the approval path to it through a reverse proxy or tunnel. The sandbox can reach that public hostname too, so the UUID in the URL is the only barrier. Put access control in front of the route; Cloudflare Access is the recommended option.
+- `listen.mcp` must be reachable from the sandbox network, for example the docker bridge address. `listen.web` must be a loopback address. `localhost` is bound as `127.0.0.1` and never resolved. Publish it through a tunnel or reverse proxy on its own hostname, the host of `web.origin`, which forwards the original `Host` header (the default of `cloudflared`). The listener is built to be reachable from the internet directly, without an access proxy in front: everything but the secret links and the passkey ceremonies needs a login, unknown paths and hosts get a uniform 404, and requests are rate limited and size capped (see [Web login with passkeys](#web-login-with-passkeys)). The sandbox can reach that hostname too; it gets what any anonymous client gets.
 - With rootless podman and pasta the sandbox only reaches the host through `host.containers.internal`, which lands on the host's LAN address, never on loopback. `contrib/systemd/gatekeeper-mcp-proxy.socket` covers that without hardcoding an address: it listens on port 8787 on every interface and forwards through `localhost-proxy@8790.service` (systemd-socket-proxyd to `127.0.0.2:8790`), so set `listen.mcp: 127.0.0.2:8790`. The bearer token is then the only barrier on the network, so keep session expiries short. Point the sandbox at `http://host.containers.internal:8787/mcp`.
-- If you set `approval.client_ip_header` (for example `CF-Connecting-IP`), the proxy must overwrite that header, otherwise a client can pick its own rate-limit key. Behind a tunnel without the header, every client shares the proxy's address and one client can use up the page's rate limit (`approval.rate_limit` requests per minute per client) for everyone.
+- `approval.client_ip_header` is required with `web.origin`. Behind a Cloudflare tunnel use `CF-Connecting-IP`: Cloudflare's edge refuses a request that brings its own value of it. `X-Forwarded-For` (the client's value is kept and the real address appended), `True-Client-IP`, `Forwarded` and `X-Forwarded-Host` pass through from the client and are refused by the config validation. Another proxy must overwrite whatever header is configured, otherwise a client can pick its own rate-limit key. A request without it falls back to the proxy's address, which all such requests then share. The rate limits only key on it; no route trusts it for access.
 - `audit_path`, `sessions_path`, `state_db` and `listen.admin_socket` must be absolute and clean. Missing directories are created with mode 0700. An existing audit or socket directory must not be accessible to group or others, and the socket directory must be owned by the server's user. The audit log and the state database are mode 0600. Sessions and upstream definitions live in the state database (see [Configuration](#configuration)); `sessions_path` is only read once, to import an old session file.
-- The server sets its own HTTP timeouts. The MCP listener has no write timeout, because a call can wait for approval. Header read timeout is 10 s and idle timeout 60 s. The approval page has 10 s header, 15 s read, 30 s write and 60 s idle timeouts. Nothing logs requests or headers.
-- `SIGHUP` reloads the config file. The rules, `default`, `mcp_default`, `four_eyes`, `protected_fallback`, `repo_config_allow`, `git_hooks` and `git_https` (the proxy reads the policy on every call) apply to the next call, and the reload clears the gathered-facts cache. Listener addresses, the state paths (including `state_db`), `notify_command`, the `approval` settings, the `limits` and the `upstreams` settings need a restart; the server logs which of them changed. An invalid file keeps the running config.
+- The server sets its own HTTP timeouts. The MCP listener has no write timeout, because a call can wait for approval. Header read timeout is 10 s and idle timeout 60 s. The web listener has 10 s header, 15 s read, 30 s write and 60 s idle timeouts. Nothing logs requests or headers.
+- `SIGHUP` reloads the config file. The rules, `default`, `mcp_default`, `four_eyes`, `protected_fallback`, `repo_config_allow`, `git_hooks` and `git_https` (the proxy reads the policy on every call) apply to the next call, and the reload clears the gathered-facts cache. Listener addresses, the state paths (including `state_db`), `notify_command`, the `approval` and `web` settings, the `limits` and the `upstreams` settings need a restart; the server logs which of them changed. An invalid file keeps the running config.
 - `SIGINT`/`SIGTERM` shut down: the listeners stop accepting, waiting approvals are canceled, running actions get a 10 s grace period and are then canceled, in-flight handlers and notifiers are awaited (bounded), then the upstream pool closes, then the audit log, and the session database last. The admin socket is removed. A shutdown takes up to about 17 s (10 s grace period, 2 s margin, 5 s wait for handlers), plus up to 30 s more if the upstream pool has to wait for an upstream that is still connecting (the connect limit).
 - At startup and then hourly, stale per-call shadow git directories older than one hour are removed.
 
@@ -579,14 +607,14 @@ With `git_https: false`, or for a host no CLI is logged in to, nothing changes. 
 ## Residual risks
 
 - GitHub comment and PR text can trigger third-party bot commands, for example `@dependabot merge`. This is not blocked. GitLab quick actions are blocked: any line starting with `/` is refused.
-- Any process running as the same uid that can reach the admin socket has full admin rights: it can register sessions and approve actions. Never mount the socket's directory or any ancestor into a sandbox. Root (uid 0) is rejected by the socket's peer check, so run the CLI as the host user. Only the socket's own directory is checked for ownership and mode. Directories above it are not.
+- Any process running as the same uid that can reach the admin socket has full admin rights: it can register sessions and create passkey enrollment links. It cannot decide an approval through the socket, but with an enrollment link it can register a software passkey of its own and log in, and it can edit the config anyway; the socket is not a boundary against malicious code running as the host user. Never mount the socket's directory or any ancestor into a sandbox. Root (uid 0) is rejected by the socket's peer check, so run the CLI as the host user. Only the socket's own directory is checked for ownership and mode. Directories above it are not.
 - Repository swaps during commit and fetch are detected, not prevented. Identity is checked right before git starts and again after it exits. A detected change revokes the session. A symlink swap that exists only while git runs is missed, and can make host git commit or fetch in another repository the host user can reach. That never gives code execution or credential access, because git only sees the generated shadow config and gets no hook from the repository; the hooks that can run are the host user's own (see [Git hooks](#git-hooks)). Pushes are bound to a commit id read through `os.Root` beneath the mapped root, so content from another repository can only be pushed if that repository already contains the approved commit.
 - Fail closed on the forge: rules that name `repo` (or any other gathered fact) need `gh` or `glab` and the network. With the forge unreachable, or no login on the host, they never match and the call falls through to `default: deny`, `git_fetch` included. That is intended, but it means a forge outage stops pushes and fetches too (see [Failure semantics](#failure-semantics)).
 - Branch protection is `protected_fallback` (default `main` and `master`, always protected) plus the forge's branch API. GitHub rulesets are not queried. When the API cannot answer, `protected` is unknown for branches outside `protected_fallback`, so a push that a rule allows only with `protected: false` is denied until the forge answers again.
 - GitLab MR creation supports same-project branches only. GitLab's API does not tie approvals to a commit, so four-eyes merges on GitLab require the project setting `reset_approvals_on_push`. Without it the merge is denied. `pr_merge` approval facts do not include the PR's base branch or title, so the policy cannot tier merges by target branch.
 - Repositories with `objects/info/alternates` (clones made with `--shared` or `--reference`), symlinked refs or objects, or the reftable ref format are refused. Shallow repositories may fail to push or fetch, and reflogs are not written.
 - Filter drivers from the host's global git config (for example git-lfs) still run when the work tree's `.gitattributes` names them. Repo-defined filters and `info/attributes` stay inert.
-- The approval page's UUID is the only barrier on a public tunnel. Put access control in front of it.
+- A secret link is a bearer capability: whoever reads the notification (for example the operator of a public notification service, or anyone who knows the topic) can decide the approval once, until it expires. A web session cookie is one too, for its lifetime: whoever can read the traffic behind the TLS terminator (the tunnel provider) can reuse it until it ends, and can decide tier 2 approvals with it. With the tunnel down there is no decision path away from the machine: tier 2 calls time out as denials; at the machine the secret links still work on the loopback address.
 - Remote hosts are taken by name, as plain strings. IP literals and numeric host forms are not normalized, so address forges by name in `host` and `repo` patterns. IPv6 remote hosts are not supported.
 - A non-default port is part of the host. Write it in the policy as `host: 'gitlab\.example\.com:2222'`. Default ports (22 for ssh, 443 for https) are dropped. Ports with leading zeros never match, which fails closed.
 - The MCP listener has no rate limit for failed authentication. Tokens are 256-bit random values. Limit connections with a firewall or connection cap if the listener is exposed beyond the sandbox bridge.
