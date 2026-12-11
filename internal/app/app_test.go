@@ -843,6 +843,29 @@ func TestAdminDoesNotGuardHookDirectoriesWithGitHooksNone(t *testing.T) {
 	}
 }
 
+func TestAdminForbidsTheGitHTTPSCLIDirectories(t *testing.T) {
+	a, _ := hookGuardApp(t, "none")
+	bin := filepath.Join(os.Getenv("HOME"), "clibin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	glabBin := filepath.Join(os.Getenv("HOME"), "glabbin")
+	t.Cleanup(gitexec.SetLookPathForTesting(func(name string) (string, error) {
+		if name == "glab" {
+			return filepath.Join(glabBin, name), nil
+		}
+		return filepath.Join(bin, name), nil
+	}))
+	if got, err := a.adminAPI(nil, nil).DynamicForbidden(); err != nil || slices.Contains(got, bin) {
+		t.Fatalf("git_https off: forbidden = %q (%v)", got, err)
+	}
+	a.cfg.Store(&policy.Config{GitHooks: "none", GitHTTPS: true})
+	got, err := a.adminAPI(nil, nil).DynamicForbidden()
+	if err != nil || !slices.Contains(got, bin) || !slices.Contains(got, glabBin) {
+		t.Fatalf("forbidden = %q (%v), want %q and %q among them", got, err, bin, glabBin)
+	}
+}
+
 func TestAdminHookGuardFailsOnADispatchingCommand(t *testing.T) {
 	a, _ := hookGuardApp(t, "host")
 	home := os.Getenv("HOME")

@@ -30,7 +30,7 @@ func checkFetchBranches(branches []string) error {
 }
 
 func FetchBranches(ctx context.Context, r Runner, repo Repo, url, remoteName string, branches []string) (Result, error) {
-	argErr := checkURL(url)
+	url, route, argErr := repo.routeURL(url)
 	if err := gitsafe.ValidRemoteName(remoteName); err != nil {
 		argErr = fmt.Errorf("%w: %w", ErrInvalidArgument, err)
 	}
@@ -41,7 +41,7 @@ func FetchBranches(ctx context.Context, r Runner, repo Repo, url, remoteName str
 	for _, b := range branches {
 		args = append(args, "+refs/heads/"+b+":refs/remotes/"+remoteName+"/"+b)
 	}
-	res, err := run(ctx, envRunner{Runner: r, extra: []string{"LC_ALL=C"}}, repo, false, false, args, argErr)
+	res, err := runRemote(ctx, envRunner{Runner: r, extra: []string{"LC_ALL=C"}}, repo, route, args, argErr)
 	if err == nil && res.ExitCode != 0 && strings.Contains(res.Stderr, "couldn't find remote ref") {
 		err = ErrNoRemoteBranch
 	}

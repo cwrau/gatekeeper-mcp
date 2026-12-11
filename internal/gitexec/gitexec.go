@@ -144,6 +144,10 @@ type Repo struct {
 	// boolean true), which is copied as `true` rather than as an empty string.
 	BareEntries []bool
 	AttrSource  string
+	// HTTPS maps a forge host (as remote.Parse reports it) to the CLI whose `auth git-credential`
+	// supplies the token (HTTPSHelperGH or HTTPSHelperGlab). Network calls to such a host go over
+	// https only: see https.go.
+	HTTPS map[string]string
 }
 
 type Result struct {
@@ -360,7 +364,8 @@ func PushRemote(ctx context.Context, r Runner, repo Repo, name, url, branch, sha
 }
 
 func push(ctx context.Context, r Runner, repo Repo, byName bool, name, url, branch, sha string, lease *Lease) (Result, error) {
-	argErr := errors.Join(checkURL(url), checkSHA("commit", sha))
+	url, route, urlErr := repo.routeURL(url)
+	argErr := errors.Join(urlErr, checkSHA("commit", sha))
 	if err := gitsafe.ValidRef(branch); err != nil {
 		argErr = errors.Join(argErr, fmt.Errorf("%w: %w", ErrInvalidArgument, err))
 	}
@@ -380,7 +385,7 @@ func push(ctx context.Context, r Runner, repo Repo, byName bool, name, url, bran
 		args = append(args, "--force-with-lease=refs/heads/"+branch+":"+lease.Expected)
 	}
 	spec := sha + ":refs/heads/" + branch
-	return runNamed(ctx, r, repo, false, true, named, append(args, "--", url, spec), argErr)
+	return runNamed(ctx, r, repo, false, true, named, route, append(args, "--", url, spec), argErr)
 }
 
 // namedRemote asks run to push by remote name when host hooks are active; the url is the last
@@ -553,12 +558,12 @@ func closeInto(err *error, c io.Closer) {
 
 // RemoteTip returns the commit refs/heads/<branch> points to at url, or "" if it does not exist.
 func RemoteTip(ctx context.Context, r Runner, repo Repo, url, branch string) (string, error) {
-	argErr := checkURL(url)
+	url, route, argErr := repo.routeURL(url)
 	if err := gitsafe.ValidRef(branch); err != nil {
 		argErr = errors.Join(argErr, fmt.Errorf("%w: %w", ErrInvalidArgument, err))
 	}
 	ref := "refs/heads/" + branch
-	res, err := run(ctx, r, repo, false, false, []string{"ls-remote", "--exit-code", "--", url, ref}, argErr)
+	res, err := runRemote(ctx, r, repo, route, []string{"ls-remote", "--exit-code", "--", url, ref}, argErr)
 	if err != nil {
 		return "", err
 	}
@@ -584,32 +589,37 @@ func RemoteTip(ctx context.Context, r Runner, repo Repo, url, branch string) (st
 }
 
 func Fetch(ctx context.Context, r Runner, repo Repo, url, remoteName string) (Result, error) {
-	argErr := checkURL(url)
+	url, route, argErr := repo.routeURL(url)
 	if err := gitsafe.ValidRemoteName(remoteName); err != nil {
 		argErr = fmt.Errorf("%w: %w", ErrInvalidArgument, err)
 	}
 	spec := "+refs/heads/*:refs/remotes/" + remoteName + "/*"
-	return run(ctx, r, repo, false, false, []string{"fetch", "--no-recurse-submodules", "--no-tags", "--", url, spec}, argErr)
+	return runRemote(ctx, r, repo, route, []string{"fetch", "--no-recurse-submodules", "--no-tags", "--", url, spec}, argErr)
 }
 
 // run never execs when argErr is set; output and errors (hook output included) are scrubbed of
 // host paths. hooks marks the operations (commit, push) that give host hooks a chance to run.
 func run(ctx context.Context, r Runner, repo Repo, commit, hooks bool, args []string, argErr error) (Result, error) {
-	return runNamed(ctx, r, repo, commit, hooks, nil, args, argErr)
+	return runNamed(ctx, r, repo, commit, hooks, nil, nil, args, argErr)
 }
 
-func runNamed(ctx context.Context, r Runner, repo Repo, commit, hooks bool, named *namedRemote, args []string, argErr error) (Result, error) {
+// runRemote is run for a network call without hooks whose URL went through routeURL.
+func runRemote(ctx context.Context, r Runner, repo Repo, route *httpsRoute, args []string, argErr error) (Result, error) {
+	return runNamed(ctx, r, repo, false, false, nil, route, args, argErr)
+}
+
+func runNamed(ctx context.Context, r Runner, repo Repo, commit, hooks bool, named *namedRemote, route *httpsRoute, args []string, argErr error) (Result, error) {
 	if argErr != nil {
 		return Result{}, newScrubber(repo, "").err(argErr)
 	}
 	var shadow string
-	res, err := runShadow(ctx, r, repo, commit, hooks, named, args, &shadow)
+	res, err := runShadow(ctx, r, repo, commit, hooks, named, route, args, &shadow)
 	sc := newScrubber(repo, shadow)
 	res.Stdout, res.Stderr = sc.scrub(res.Stdout), sc.scrub(res.Stderr)
 	return res, sc.err(err)
 }
 
-func runShadow(ctx context.Context, r Runner, repo Repo, commit, hooks bool, named *namedRemote, args []string, shadowOut *string) (res Result, err error) {
+func runShadow(ctx context.Context, r Runner, repo Repo, commit, hooks bool, named *namedRemote, route *httpsRoute, args []string, shadowOut *string) (res Result, err error) {
 	if err := repo.checkPaths(); err != nil {
 		return Result{}, err
 	}
@@ -658,7 +668,7 @@ func runShadow(ctx context.Context, r Runner, repo Repo, commit, hooks bool, nam
 		}
 	}()
 	// The config does not depend on the repo's current state: write it before taking the lock.
-	if err := prepareShadow(ctx, shadow, base, kv, extra); err != nil {
+	if err := prepareShadow(ctx, shadow, base, kv, slices.Concat(extra, route.config())); err != nil {
 		return Result{}, err
 	}
 
@@ -694,7 +704,7 @@ func runShadow(ctx context.Context, r Runner, repo Repo, commit, hooks bool, nam
 		return Result{}, err
 	}
 
-	env := append(SafeEnv(osEnviron()), "GIT_PROTOCOL_FROM_USER=0", "GIT_DIR="+shadow, "GIT_WORK_TREE="+repo.WorkTree)
+	env := append(route.env(SafeEnv(osEnviron())), "GIT_PROTOCOL_FROM_USER=0", "GIT_DIR="+shadow, "GIT_WORK_TREE="+repo.WorkTree)
 	if commit {
 		env = append(env, "GIT_INDEX_FILE="+filepath.Join(repo.GitDir, "index"))
 	}
@@ -703,7 +713,7 @@ func runShadow(ctx context.Context, r Runner, repo Repo, commit, hooks bool, nam
 		env = append(env, "GIT_ATTR_SOURCE="+repo.AttrSource)
 		attrArgs = []string{"-c", "core.attributesFile=/dev/null"}
 	}
-	argv := slices.Concat(hk.argsFor(), attrArgs, testProtocolArgs, args)
+	argv := slices.Concat(hk.argsFor(), route.args(), attrArgs, testProtocolArgs, args)
 	if testCheckHook != nil {
 		testCheckHook(checkBeforeExec)
 	}
@@ -1317,7 +1327,7 @@ func (e *scrubbedError) Unwrap() []error { return e.causes }
 
 var sentinels = []error{
 	ErrInvalidArgument, ErrInvalidRepo, ErrInvalidHead, ErrDetachedHead, ErrShadowBase, ErrUnknownBranch, ErrRemote,
-	ErrTampered, ErrHooks, context.Canceled, context.DeadlineExceeded, exec.ErrNotFound,
+	ErrTampered, ErrHooks, ErrHTTPSHelper, context.Canceled, context.DeadlineExceeded, exec.ErrNotFound,
 }
 
 func (sc scrubber) err(err error) error {

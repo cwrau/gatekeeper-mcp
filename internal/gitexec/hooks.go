@@ -746,7 +746,8 @@ var ErrInvalidAuthor = errors.New("invalid author email")
 // which is how a push of a remote host gets every commit checked although the host picks the
 // author. Nothing is sent anywhere. Like PushRemote it needs a pre-push hook (ErrNoPrePush).
 func PrePushAs(ctx context.Context, r Runner, repo Repo, name, url, branch, sha, remoteTip, authorEmail string) (Result, error) {
-	argErr := errors.Join(checkURL(url), checkSHA("commit", sha))
+	url, route, urlErr := repo.routeURL(url)
+	argErr := errors.Join(urlErr, checkSHA("commit", sha))
 	if err := gitsafe.ValidRef(branch); err != nil {
 		argErr = errors.Join(argErr, fmt.Errorf("%w: %w", ErrInvalidArgument, err))
 	}
@@ -781,5 +782,5 @@ func PrePushAs(ctx context.Context, r Runner, repo Repo, name, url, branch, sha,
 		return Result{}, fmt.Errorf("hook input: %w", osCause(err))
 	}
 	args := []string{"-c", "user.email=" + authorEmail, "hook", "run", "--to-stdin=" + f.Name(), "pre-push", "--", name, url}
-	return runNamed(ctx, r, repo, false, true, &namedRemote{name: name, url: url}, args, nil)
+	return runNamed(ctx, r, repo, false, true, &namedRemote{name: name, url: url}, route, args, nil)
 }

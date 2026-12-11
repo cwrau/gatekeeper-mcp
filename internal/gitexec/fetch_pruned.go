@@ -8,10 +8,10 @@ import (
 )
 
 func FetchPruned(ctx context.Context, r Runner, repo Repo, url, remoteName string) (Result, error) {
-	argErr := checkURL(url)
+	url, route, argErr := repo.routeURL(url)
 	if err := gitsafe.ValidRemoteName(remoteName); err != nil {
 		argErr = fmt.Errorf("%w: %w", ErrInvalidArgument, err)
 	}
 	spec := "+refs/heads/*:refs/remotes/" + remoteName + "/*"
-	return run(ctx, r, repo, false, false, networkFetchArgs("fetch", "--prune", "--no-recurse-submodules", "--no-tags", "--", url, spec), argErr)
+	return runRemote(ctx, r, repo, route, networkFetchArgs("fetch", "--prune", "--no-recurse-submodules", "--no-tags", "--", url, spec), argErr)
 }

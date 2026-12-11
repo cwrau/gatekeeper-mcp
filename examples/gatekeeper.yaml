@@ -71,6 +71,8 @@ sessions_path: /home/me/.local/state/gatekeeper/sessions.json
 #     safe: use none for such setups. A hook must be a plain absolute path; see README
 #     "Git hooks: what must not be in a host hook".
 # git_hooks: host
+# git_https: true      # push and fetch every host gh or glab is logged in to over https with that
+#                      # CLI's login, never ssh (forge detection picks the CLI; see README "Pushes over https")
 # repo_config_allow:   # repo-local git config keys beyond the built-in allowlist; allowed keys
 #   - pushrules.*      # of custom sections are also copied into the shadow config for host hooks
 notify_command:

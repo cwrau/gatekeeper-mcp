@@ -9,7 +9,8 @@ import (
 )
 
 func RemoteDefaultBranch(ctx context.Context, r Runner, repo Repo, url string) (string, error) {
-	res, err := run(ctx, r, repo, false, false, []string{"ls-remote", "--symref", "--", url, "HEAD"}, checkURL(url))
+	url, route, argErr := repo.routeURL(url)
+	res, err := runRemote(ctx, r, repo, route, []string{"ls-remote", "--symref", "--", url, "HEAD"}, argErr)
 	if err != nil {
 		return "", err
 	}

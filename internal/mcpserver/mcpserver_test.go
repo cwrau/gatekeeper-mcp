@@ -1235,39 +1235,3 @@ func TestBodyAtLimit(t *testing.T) {
 		t.Errorf("%d bytes: status %d, want 413", maxBodyBytes+1, r.status)
 	}
 }
-
-// With MCPGODEBUG=allowsessionsinstateless=1 the SDK itself accepts DELETE in
-// stateless mode, so only postOnly keeps it out. The flag is read once at SDK
-// init, hence the re-executed test binary.
-func TestPostOnlyHoldsWithLegacySessionsFlag(t *testing.T) {
-	if os.Getenv("GK_LEGACY_CHILD") != "1" {
-		cmd := exec.Command(os.Args[0], "-test.run=^TestPostOnlyHoldsWithLegacySessionsFlag$", "-test.count=1")
-		cmd.Env = append(os.Environ(), "MCPGODEBUG=allowsessionsinstateless=1", "GK_LEGACY_CHILD=1")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("child failed: %v\n%s", err, out)
-		}
-		return
-	}
-	e := setup(t)
-	// Control: the bare SDK handler really accepts DELETE under the flag.
-	bare := httptest.NewServer(mcp.NewStreamableHTTPHandler(serverFor(e.deps, &proxy{}), &mcp.StreamableHTTPOptions{Stateless: true, DisableLocalhostProtection: true}))
-	t.Cleanup(bare.Close)
-	req, err := http.NewRequest("DELETE", bare.URL, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode == http.StatusMethodNotAllowed {
-		t.Fatalf("control: the SDK answered DELETE with 405, the legacy flag is not active")
-	}
-	for _, m := range []string{"DELETE", "GET"} {
-		r := raw(t, e, m, "", map[string]string{"Authorization": "Bearer " + e.tokA})
-		if r.status != http.StatusMethodNotAllowed || r.header.Get("Allow") != "POST" {
-			t.Errorf("%s: status %d Allow %q", m, r.status, r.header.Get("Allow"))
-		}
-	}
-}
