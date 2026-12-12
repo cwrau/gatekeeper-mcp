@@ -3,6 +3,7 @@ package gate
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 	"time"
 
@@ -89,13 +90,6 @@ type sessionLimits struct {
 	lastSeen     time.Time
 	audited      [2]time.Time
 	suppressed   [2]int
-}
-
-func (s *sessionLimits) bucket(k limitKind) *bucket {
-	if k == limitCalls {
-		return &s.calls
-	}
-	return &s.tier2
 }
 
 // recentClosed prunes and counts the approvals closed within closedWindow.
@@ -246,8 +240,6 @@ func (g *Gate) noteClosed(sessionID string, l limits) {
 
 func cloneFacts(m map[string]string) map[string]string {
 	out := make(map[string]string, len(m)+1)
-	for k, v := range m {
-		out[k] = v
-	}
+	maps.Copy(out, m)
 	return out
 }

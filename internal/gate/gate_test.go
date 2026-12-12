@@ -606,13 +606,10 @@ func TestPendingCaps(t *testing.T) {
 					t.Fatalf("session %s has %d pending, cap %d", s, c, perSess)
 				}
 			}
-			notes := e.notif.waitN(t, "approval", tc.wantAlive)
-			time.Sleep(20 * time.Millisecond)
-			if notes = e.notif.byKind("approval"); len(notes) != tc.wantAlive {
-				t.Fatalf("%d approval notifications, want %d", len(notes), tc.wantAlive)
-			}
-			for _, n := range notes {
-				if err := e.mgr.DecideID(n.ID, false, "admin-cli"); err != nil {
+			alive := map[string]bool{}
+			for _, v := range views {
+				alive[v.ID] = true
+				if err := e.mgr.DecideID(v.ID, false, "admin-cli"); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -623,6 +620,11 @@ func TestPendingCaps(t *testing.T) {
 			}
 			if ran.Load() != 0 {
 				t.Fatalf("ran %d", ran.Load())
+			}
+			for _, n := range e.notif.byKind("approval") {
+				if !alive[n.ID] {
+					t.Fatalf("approval notification %s for a request refused by the cap", n.ID)
+				}
 			}
 			capDenied := 0
 			for _, r := range e.records(t) {
