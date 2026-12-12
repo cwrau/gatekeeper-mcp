@@ -121,6 +121,7 @@ type API struct {
 	DynamicForbidden func() ([]string, error)
 	PruneHostScratch func(host string) (removed, busy int, err error)
 	ApprovalURL      func(id string) string
+	ActionURL        func(id string) string
 	Web              WebAdmin
 }
 
@@ -490,6 +491,31 @@ func (a *API) pending(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+type ActionView struct {
+	ID        string    `json:"id"`
+	Kind      string    `json:"kind"`
+	Summary   string    `json:"summary"`
+	CreatedAt time.Time `json:"created_at"`
+	ExpiresAt time.Time `json:"expires_at"`
+	URL       string    `json:"url,omitempty"`
+}
+
+func (a *API) actionView(v approval.ActionView) ActionView {
+	av := ActionView{ID: v.ID, Kind: v.Kind, Summary: v.Summary, CreatedAt: v.CreatedAt, ExpiresAt: v.ExpiresAt}
+	if a.ActionURL != nil {
+		av.URL = a.ActionURL(v.ID)
+	}
+	return av
+}
+
+func (a *API) actions(w http.ResponseWriter, _ *http.Request) {
+	out := []ActionView{}
+	for _, v := range a.Approvals.ActionViews() {
+		out = append(out, a.actionView(v))
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
 type route struct {
 	method, pattern string
 	h               http.HandlerFunc
@@ -511,6 +537,7 @@ func (a *API) Handler() http.Handler {
 		{"GET", "/hosts/{name}/upstreams", a.listHostUpstreams},
 		{"GET", "/pending", a.pending},
 		{"GET", "/pending/events", a.events},
+		{"GET", "/actions", a.actions},
 		{"POST", "/web/enrollments", a.webEnroll},
 		{"GET", "/web/credentials", a.webCredentials},
 		{"DELETE", "/web/credentials/{name}", a.webRevoke},

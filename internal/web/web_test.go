@@ -864,3 +864,97 @@ func TestCredentialsShowBackupStateAndAuthenticatorName(t *testing.T) {
 		t.Fatalf("dashlane: %q", got)
 	}
 }
+
+func putAction(e *env, id, kind, summary string) {
+	now := e.clk.Now()
+	e.m.PutAction(approval.ActionView{ID: id, Kind: kind, Summary: summary, CreatedAt: now, ExpiresAt: now.Add(10 * time.Minute)})
+}
+
+func TestHumanActionPagesNeedTheLogin(t *testing.T) {
+	e := newEnv(t)
+	a := newSoftAuth(t, testHost, testOrigin)
+	e.enroll(t, "phone", a)
+	id := "0123456789ab"
+	putAction(e, id, "browser_login", "kubectl-oidc_login needs a browser login at login.example.com")
+	if got := e.s.ActionURL(id); got != testOrigin+"/act/"+id {
+		t.Fatalf("action url %q", got)
+	}
+
+	b := e.browser()
+	r := b.get("/act/" + id)
+	if r.code != http.StatusSeeOther || r.header.Get("Location") != "/login?next=%2Fact%2F"+id {
+		t.Fatalf("anonymous action page: %d %q", r.code, r.header.Get("Location"))
+	}
+	if r := b.do(http.MethodGet, "/act/"+id, "", "", map[string]string{"Sec-Fetch-Site": "cross-site"}); r.code != 200 ||
+		!strings.Contains(r.body, `content="0;url=/act/`+id+`"`) || strings.Contains(r.body, "kubectl") {
+		t.Fatalf("cross-site bounce: %d %q", r.code, r.body)
+	}
+	fin := b.login(t, a, "/act/"+id)
+	if fin.code != 200 || !strings.Contains(fin.body, `"redirect":"/act/`+id+`"`) {
+		t.Fatalf("login with next=/act: %d %q", fin.code, fin.body)
+	}
+	page := b.get("/act/" + id)
+	if page.code != 200 || !strings.Contains(page.body, "kubectl-oidc_login needs a browser login at login.example.com") ||
+		!strings.Contains(page.body, "browser_login") || strings.Contains(page.body, "<form method=\"post\">") {
+		t.Fatalf("action page: %d %q", page.code, page.body)
+	}
+	inbox := b.get("/")
+	if inbox.code != 200 || !strings.Contains(inbox.body, `href="/act/`+id+`"`) || !strings.Contains(inbox.body, "needs a browser login") {
+		t.Fatalf("inbox: %d %q", inbox.code, inbox.body)
+	}
+	if r := b.postForm("/act/"+id, url.Values{"csrf": {csrfOf(t, inbox.body)}}, nil); r.code != 404 {
+		t.Fatalf("POST to an action page: %d", r.code)
+	}
+
+	e.m.DoneAction(id, "done")
+	for _, p := range []string{"/act/" + id, "/act/000000000000", "/act/zz", "/act/" + id + "/x", "/act//" + id} {
+		if r := b.get(p); r.code != 404 {
+			t.Errorf("%s: %d", p, r.code)
+		}
+	}
+	putAction(e, "ba9876543210", "card_missing", "the OpenPGP card is not connected")
+	lb := e.browser()
+	lb.host = loopHost
+	lb.cookies = b.cookies
+	if r := lb.get("/act/ba9876543210"); r.code != 404 {
+		t.Fatalf("action page on the loopback host: %d", r.code)
+	}
+}
+
+func TestExpiredActionIsGone(t *testing.T) {
+	e := newEnv(t)
+	b, _ := loggedIn(t, e, "phone")
+	putAction(e, "0123456789ab", "pin_needed", "the OpenPGP card needs its PIN")
+	if r := b.get("/act/0123456789ab"); r.code != 200 {
+		t.Fatalf("open action: %d", r.code)
+	}
+	past := time.Now().Add(-time.Minute)
+	e.m.PutAction(approval.ActionView{ID: "0123456789ab", Kind: "pin_needed", Summary: "s", CreatedAt: past.Add(-time.Minute), ExpiresAt: past})
+	if r := b.get("/act/0123456789ab"); r.code != 404 {
+		t.Fatalf("expired action: %d", r.code)
+	}
+	if r := b.get("/"); strings.Contains(r.body, "/act/") {
+		t.Fatalf("inbox lists an expired action: %q", r.body)
+	}
+}
+
+func TestActionURLWithoutOrigin(t *testing.T) {
+	e := newEnv(t, func(c *Config) { c.Origin = "" })
+	if got := e.s.ActionURL("0123456789ab"); got != "" {
+		t.Fatalf("action url without origin %q", got)
+	}
+}
+
+func TestActionPageEscapesText(t *testing.T) {
+	e := newEnv(t)
+	b, _ := loggedIn(t, e, "phone")
+	putAction(e, "0123456789ab", "<b>k</b>", "<script>alert(1)</script>\u202e")
+	for _, p := range []string{"/act/0123456789ab", "/"} {
+		r := b.get(p)
+		for _, bad := range []string{"<script>alert", "<b>k", "\u202e"} {
+			if strings.Contains(r.body, bad) {
+				t.Errorf("%s contains %q", p, bad)
+			}
+		}
+	}
+}

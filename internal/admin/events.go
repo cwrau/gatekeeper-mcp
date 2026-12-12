@@ -22,6 +22,19 @@ const streamWriteTimeout = 10 * time.Second
 type snapshotData struct {
 	Reset   bool          `json:"reset"`
 	Pending []PendingView `json:"pending"`
+	Actions []ActionView  `json:"actions"`
+}
+
+type actionEvent struct {
+	ActionView
+	At time.Time `json:"at"`
+}
+
+type actionDoneEvent struct {
+	ID      string    `json:"id"`
+	Kind    string    `json:"kind"`
+	Outcome string    `json:"outcome"`
+	At      time.Time `json:"at"`
 }
 
 type pendingEvent struct {
@@ -89,17 +102,26 @@ func (a *API) events(w http.ResponseWriter, r *http.Request) {
 		return rc.Flush()
 	}
 	sendEvent := func(e approval.Event) error {
-		if e.Kind == "pending" {
+		switch e.Kind {
+		case "pending":
 			return send(e.ID, e.Kind, pendingEvent{PendingView: a.pendingView(e.View), At: e.At})
+		case "action":
+			return send(e.ID, e.Kind, actionEvent{ActionView: a.actionView(e.Action), At: e.At})
+		case "action_done":
+			d := e.ActionDone
+			return send(e.ID, e.Kind, actionDoneEvent{ID: d.ID, Kind: d.Kind, Outcome: d.Outcome, At: e.At})
 		}
 		d := e.Decided
 		return send(e.ID, e.Kind, decidedEvent{ID: d.ID, SessionID: d.SessionID, Outcome: d.Outcome, Channel: d.Channel, Reason: d.Reason, At: e.At})
 	}
 
 	if !hasSince || s.Reset {
-		snap := snapshotData{Reset: s.Reset, Pending: []PendingView{}}
+		snap := snapshotData{Reset: s.Reset, Pending: []PendingView{}, Actions: []ActionView{}}
 		for _, v := range s.Pending {
 			snap.Pending = append(snap.Pending, a.pendingView(v))
+		}
+		for _, v := range s.Actions {
+			snap.Actions = append(snap.Actions, a.actionView(v))
 		}
 		if send(s.LastID, "snapshot", snap) != nil {
 			return

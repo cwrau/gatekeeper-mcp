@@ -14,6 +14,7 @@ import (
 // or shown to the agent.
 type Notification struct {
 	Kind, ID, Summary, URL string
+	Action                 string
 	Tier                   int
 }
 
@@ -30,9 +31,15 @@ func (e ExecNotifier) Notify(ctx context.Context, n Notification) error {
 		return nil
 	}
 	cmd := exec.CommandContext(ctx, e.Argv[0], e.Argv[1:]...) //nolint:gosec // Argv is the operator-configured notify_command; notification data only travels in env vars
+	approvalID, actionID := n.ID, ""
+	if n.Kind == "action" {
+		approvalID, actionID = "", n.ID
+	}
 	cmd.Env = append(os.Environ(),
 		"GATEKEEPER_KIND="+n.Kind,
-		"GATEKEEPER_APPROVAL_ID="+n.ID,
+		"GATEKEEPER_APPROVAL_ID="+approvalID,
+		"GATEKEEPER_ACTION="+n.Action,
+		"GATEKEEPER_ACTION_ID="+actionID,
 		"GATEKEEPER_SUMMARY="+n.Summary,
 		"GATEKEEPER_TIER="+strconv.Itoa(n.Tier),
 		"GATEKEEPER_URL="+n.URL,

@@ -285,6 +285,8 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, p string) {
 		} else {
 			s.serveApprovalDecision(w, r, p[len("/p/"):])
 		}
+	case strings.HasPrefix(p, "/act/") && validApprovalID(p[len("/act/"):]) && get:
+		s.serveAction(w, r, p[len("/act/"):])
 	case strings.HasPrefix(p, "/enroll/"):
 		s.routeEnroll(w, r, strings.TrimPrefix(p, "/enroll/"), get, post)
 	default:
@@ -436,4 +438,11 @@ func (s *Server) ApprovalURL(id string) string {
 		return ""
 	}
 	return s.cfg.Origin + "/p/" + id
+}
+
+func (s *Server) ActionURL(id string) string {
+	if s.cfg.Origin == "" {
+		return ""
+	}
+	return s.cfg.Origin + "/act/" + id
 }

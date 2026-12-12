@@ -37,13 +37,16 @@ type Decided struct {
 	Reason string
 }
 
-// Event is one entry of the approval event log. Kind is "pending" (View is set) or "decided" (Decided is set).
+// Event is one entry of the approval event log. Kind is "pending" (View is set), "decided" (Decided is set),
+// "action" (Action is set) or "action_done" (ActionDone is set).
 type Event struct {
-	ID      uint64
-	Kind    string
-	At      time.Time
-	View    View
-	Decided Decided
+	ID         uint64
+	Kind       string
+	At         time.Time
+	View       View
+	Decided    Decided
+	Action     ActionView
+	ActionDone ActionDone
 }
 
 // Stream is a subscription to the event log. Pending and Replay are what the subscriber missed, C
@@ -54,6 +57,7 @@ type Stream struct {
 	Reset bool
 	// Pending is set unless the subscription resumed inside the buffer.
 	Pending []View
+	Actions []ActionView
 	// Replay holds the events after the resume point, oldest first.
 	Replay []Event
 	// LastID is the id of the last event covered by Pending (or the last replayed event).
@@ -137,6 +141,7 @@ func (m *Manager) Subscribe(since uint64, hasSince bool) (*Stream, error) {
 	default:
 		s.Reset = hasSince
 		s.Pending = m.pendingLocked()
+		s.Actions = m.actionsLocked()
 	}
 	m.subs[s] = struct{}{}
 	return s, nil

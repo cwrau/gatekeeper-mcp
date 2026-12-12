@@ -138,7 +138,7 @@ func TestEventsSnapshotThenLive(t *testing.T) {
 func TestEventsEmptySnapshotIsEmptyList(t *testing.T) {
 	srv, _ := eventsServer(t)
 	s := openStream(t, srv.URL+"/pending/events", nil)
-	if e := s.next(t); e.Kind != "snapshot" || e.Data != `{"reset":false,"pending":[]}` {
+	if e := s.next(t); e.Kind != "snapshot" || e.Data != `{"reset":false,"pending":[],"actions":[]}` {
 		t.Fatalf("%+v", e)
 	}
 }
@@ -254,5 +254,65 @@ func TestEventsOutliveServerWriteTimeout(t *testing.T) {
 		if e := s.next(t); e.Comment != "keepalive" {
 			t.Fatalf("%+v", e)
 		}
+	}
+}
+
+func TestEventsCarryHumanActions(t *testing.T) {
+	store, _ := openStore(t)
+	mgr := approval.NewManager(time.Second, "https://g", nil)
+	t.Cleanup(func() { _ = mgr.Close() })
+	api := &API{Sessions: store, Approvals: mgr, ActionURL: func(id string) string { return "https://gate.example.com/act/" + id }}
+	srv := httptest.NewServer(api.Handler())
+	t.Cleanup(srv.Close)
+	now := time.Now()
+	mgr.PutAction(approval.ActionView{ID: "a00000000000", Kind: "card_missing", Summary: "the OpenPGP card is not connected", CreatedAt: now, ExpiresAt: now.Add(time.Minute)})
+
+	s := openStream(t, srv.URL+"/pending/events", nil)
+	snap := decode(t, s.next(t))
+	acts, _ := snap["actions"].([]any)
+	if len(acts) != 1 {
+		t.Fatalf("snapshot %+v", snap)
+	}
+	a0 := acts[0].(map[string]any)
+	if a0["id"] != "a00000000000" || a0["kind"] != "card_missing" || a0["summary"] != "the OpenPGP card is not connected" ||
+		a0["url"] != "https://gate.example.com/act/a00000000000" || a0["created_at"] == nil || a0["expires_at"] == nil {
+		t.Fatalf("snapshot action %+v", a0)
+	}
+
+	mgr.PutAction(approval.ActionView{ID: "a11111111111", Kind: "oauth_login", Summary: "upstream docs needs a login", CreatedAt: now, ExpiresAt: now.Add(time.Minute)})
+	ae := s.next(t)
+	ad := decode(t, ae)
+	if ae.Kind != "action" || ad["id"] != "a11111111111" || ad["kind"] != "oauth_login" || ad["url"] != "https://gate.example.com/act/a11111111111" || ad["at"] == nil {
+		t.Fatalf("action event %+v", ae)
+	}
+	mgr.DoneAction("a11111111111", "done")
+	de := s.next(t)
+	dd := decode(t, de)
+	if de.Kind != "action_done" || dd["id"] != "a11111111111" || dd["kind"] != "oauth_login" || dd["outcome"] != "done" || dd["at"] == nil || len(dd) != 4 {
+		t.Fatalf("action_done event %+v", de)
+	}
+
+	rec := do(api.Handler(), http.MethodGet, "/actions", "", "")
+	var list []map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil || rec.Code != 200 || len(list) != 1 || list[0]["id"] != "a00000000000" ||
+		list[0]["url"] != "https://gate.example.com/act/a00000000000" {
+		t.Fatalf("GET /actions: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := do(api.Handler(), http.MethodPost, "/actions", "application/json", "{}"); rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /actions: %d", rec.Code)
+	}
+}
+
+func TestActionsWithoutWebOriginHaveNoURL(t *testing.T) {
+	h, _, mgr := newHandler(t)
+	now := time.Now()
+	mgr.PutAction(approval.ActionView{ID: "a00000000000", Kind: "pin_needed", Summary: "s", CreatedAt: now, ExpiresAt: now.Add(time.Minute)})
+	rec := do(h, http.MethodGet, "/actions", "", "")
+	if rec.Code != 200 || strings.Contains(rec.Body.String(), `"url"`) {
+		t.Fatalf("%d %s", rec.Code, rec.Body.String())
+	}
+	empty, _, _ := newHandler(t)
+	if rec := do(empty, http.MethodGet, "/actions", "", ""); rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != "[]" {
+		t.Fatalf("empty list: %d %q", rec.Code, rec.Body.String())
 	}
 }

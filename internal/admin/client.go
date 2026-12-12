@@ -144,6 +144,12 @@ func (c *Client) Pending() ([]PendingView, error) {
 	return out, err
 }
 
+func (c *Client) Actions() ([]ActionView, error) {
+	var out []ActionView
+	err := c.do("GET", "/actions", nil, &out)
+	return out, err
+}
+
 func (c *Client) timeout() time.Duration {
 	if c.Timeout <= 0 {
 		return defaultTimeout

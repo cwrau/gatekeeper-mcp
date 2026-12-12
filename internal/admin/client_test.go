@@ -54,6 +54,12 @@ func TestEndToEndOverRealUnixSocket(t *testing.T) {
 	if err != nil || len(pend) != 1 || pend[0].ID != h.ID {
 		t.Fatalf("%+v %v", pend, err)
 	}
+	now := time.Now()
+	mgr.PutAction(approval.ActionView{ID: "a00000000000", Kind: "card_missing", Summary: "s", CreatedAt: now, ExpiresAt: now.Add(time.Minute)})
+	acts, err := c.Actions()
+	if err != nil || len(acts) != 1 || acts[0].ID != "a00000000000" || acts[0].Kind != "card_missing" {
+		t.Fatalf("actions %+v %v", acts, err)
+	}
 	var apiErr *Error
 	bad := validReq(t)
 	bad.Label = ""

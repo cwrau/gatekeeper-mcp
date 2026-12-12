@@ -122,3 +122,30 @@ func TestExecNotifierEmptyArgvIsNoop(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestExecNotifierActionEnv(t *testing.T) {
+	t.Setenv("GATEKEEPER_ACTION", "stale")
+	t.Setenv("GATEKEEPER_ACTION_ID", "stale")
+	t.Setenv("GATEKEEPER_APPROVAL_ID", "stale")
+	out := filepath.Join(t.TempDir(), "out")
+	script := writeScript(t, `printf '%s|%s|%s|%s|%s|%s' "$GATEKEEPER_KIND" "$GATEKEEPER_ACTION" "$GATEKEEPER_ACTION_ID" "$GATEKEEPER_APPROVAL_ID" "$GATEKEEPER_SUMMARY" "$GATEKEEPER_URL" > `+out)
+	n := ExecNotifier{Argv: []string{script}}
+	note := Notification{Kind: "action", Action: "browser_login", ID: "0123456789ab", Summary: "tool needs a login", URL: "https://g/act/0123456789ab"}
+	if err := n.Notify(context.Background(), note); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(data); got != "action|browser_login|0123456789ab||tool needs a login|https://g/act/0123456789ab" {
+		t.Fatalf("got %q", got)
+	}
+	if err := n.Notify(context.Background(), Notification{Kind: "approval", ID: "id1"}); err != nil {
+		t.Fatal(err)
+	}
+	data, _ = os.ReadFile(out)
+	if got := string(data); got != "approval|||id1||" {
+		t.Fatalf("approval env: %q", got)
+	}
+}

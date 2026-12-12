@@ -128,6 +128,8 @@ type Manager struct {
 	lastID uint64
 	subs   map[*Stream]struct{}
 
+	actions map[string]ActionView
+
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -148,8 +150,9 @@ func NewManager(timeout time.Duration, baseURL string, n Notifier) *Manager {
 	return &Manager{
 		timeout: timeout, baseURL: strings.TrimRight(baseURL, "/"), notifier: n, now: time.Now,
 		byID: map[string]*pending{}, bySecret: map[string]*pending{}, revoked: map[string]bool{},
-		subs:   map[*Stream]struct{}{},
-		lastID: uint64(time.Now().UnixMilli()), ctx: ctx, cancel: cancel, sem: make(chan struct{}, maxNotifyInFlight),
+		subs:    map[*Stream]struct{}{},
+		actions: map[string]ActionView{},
+		lastID:  uint64(time.Now().UnixMilli()), ctx: ctx, cancel: cancel, sem: make(chan struct{}, maxNotifyInFlight),
 	}
 }
 
