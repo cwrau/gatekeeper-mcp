@@ -373,7 +373,7 @@ func (g *Gate) active(sessionID string) bool { return g.Active == nil || g.Activ
 // session is inactive, out of tier 2 requests (ErrRateLimited) or a pending cap
 // is hit; only then is the tier 2 limit charged. The checks and Reserve happen
 // under one lock, so concurrent requests cannot both see room for one more.
-func (g *Gate) reserveApproval(r Request, l limits, rule string) (*approval.Handle, error) {
+func (g *Gate) reserveApproval(r Request, l limits, rule string, audit func(approvalID string) error) (*approval.Handle, error) {
 	if g.Approval == nil {
 		return nil, errors.New("no approval manager configured")
 	}
@@ -394,17 +394,23 @@ func (g *Gate) reserveApproval(r Request, l limits, rule string) (*approval.Hand
 	if err := capErr(g.Approval.PendingViews(), r.Session.ID, s.recentClosed(now), perSession, global); err != nil {
 		return nil, err
 	}
+	var hs *hostState
 	if host := r.Session.Host; host != "" {
-		hs, err := g.hostRoomLocked(host, now, global)
-		if err != nil {
+		if hs, err = g.hostRoomLocked(host, now, global); err != nil {
 			return nil, err
 		}
-		hl, _ := g.hostLimit(host)
+	}
+	id := approval.NewID()
+	if err := audit(id); err != nil {
+		return nil, err
+	}
+	if hs != nil {
+		hl, _ := g.hostLimit(r.Session.Host)
 		hs.tier2.take(now, hl)
 		hs.pending++
 	}
 	s.tier2.take(now, l.tier2)
-	return g.Approval.ReserveMeta(r.Session.ID, int(policy.Tier2), r.Desc, approval.Meta{Rule: rule, SessionLabel: r.Session.Label}), nil
+	return g.Approval.ReserveMeta(r.Session.ID, int(policy.Tier2), r.Desc, approval.Meta{Rule: rule, SessionLabel: r.Session.Label, ID: id}), nil
 }
 
 func (g *Gate) Do(ctx context.Context, r Request) (Output, error) {
@@ -430,8 +436,18 @@ func (g *Gate) Do(ctx context.Context, r Request) (Output, error) {
 	var l limits
 	rec.Decision = "allowed"
 	if dec.Tier == policy.Tier2 {
+		written := false
+		pending := rec
+		pending.Decision = "pending-approval"
 		if l, err = g.limits(); err == nil {
-			h, err = g.reserveApproval(r, l, dec.Rule)
+			h, err = g.reserveApproval(r, l, dec.Rule, func(approvalID string) error {
+				pending.ApprovalID = approvalID
+				written = true
+				return g.write(pending)
+			})
+		}
+		if written && err != nil {
+			return Output{}, err
 		}
 		if errors.Is(err, ErrRateLimited) {
 			return Output{}, g.refuseRate(r.Session, r.Tool, r.auditFacts(), tier, limitTier2)
@@ -440,13 +456,7 @@ func (g *Gate) Do(ctx context.Context, r Request) (Output, error) {
 			rec.Decision, rec.Error = "denied", err.Error()
 			return Output{}, errors.Join(err, g.write(rec))
 		}
-		rec.Decision, rec.ApprovalID = "pending-approval", h.ID
-	}
-	if err := g.write(rec); err != nil {
-		if h != nil {
-			h.Cancel() // never announced: the human is not notified
-			g.hostDone(r.Session.Host, false)
-		}
+	} else if err := g.write(rec); err != nil {
 		return Output{}, err
 	}
 

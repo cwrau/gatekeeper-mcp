@@ -45,6 +45,7 @@ type Client interface {
 	Hosts() ([]admin.HostView, error)
 	RevokeHost(name string) error
 	Pending() ([]admin.PendingView, error)
+	Actions() ([]admin.ActionView, error)
 	WebEnroll(name string) (admin.WebEnrollResponse, error)
 	WebCredentials() ([]web.CredentialView, error)
 	WebRevoke(name string) error
@@ -90,7 +91,7 @@ const usageText = `usage:
   gatekeeper remote serve -listen 127.0.0.1:PORT [-state-dir D] [-repo-config-allow GLOB ...] [-verify-gnupghome DIR | -verify-ssh-signers FILE]   (MCP endpoint for sandboxes on this host)
   gatekeeper upstream set [-socket S] [-f FILE] SESSION     (definitions as JSON on stdin or in FILE)
   gatekeeper upstream list [-socket S] SESSION
-  gatekeeper pending [-socket S]                            (read-only; decide on the web page each entry's url points to)
+  gatekeeper pending [-socket S]                            (read-only: approvals and open human actions; each entry's url is its web page)
   gatekeeper web enroll [-socket S] NAME                    (terminal only: prints a one-time link, valid 10 minutes, that registers a passkey)
   gatekeeper web list [-socket S]
   gatekeeper web revoke [-socket S] NAME                    (terminal only: deletes the passkey and ends its web sessions)
@@ -389,7 +390,19 @@ func pending(args []string, env Env) error {
 	if err != nil {
 		return err
 	}
-	return writeJSON(env.Stdout, l)
+	acts, err := c.Actions()
+	if err != nil {
+		return err
+	}
+	out := pendingOutput{Approvals: []admin.PendingView{}, Actions: []admin.ActionView{}}
+	out.Approvals = append(out.Approvals, l...)
+	out.Actions = append(out.Actions, acts...)
+	return writeJSON(env.Stdout, out)
+}
+
+type pendingOutput struct {
+	Approvals []admin.PendingView `json:"approvals"`
+	Actions   []admin.ActionView  `json:"actions"`
 }
 
 // readAnswer reads one line of at most maxAnswerLn bytes, byte by byte so

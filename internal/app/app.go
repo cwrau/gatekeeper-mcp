@@ -24,6 +24,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/cwrau/gatekeeper-mcp/internal/actions"
 	"github.com/cwrau/gatekeeper-mcp/internal/admin"
 	"github.com/cwrau/gatekeeper-mcp/internal/approval"
 	"github.com/cwrau/gatekeeper-mcp/internal/audit"
@@ -103,6 +104,7 @@ type app struct {
 	sessions *session.Store
 	pool     *upstream.Pool
 	mgr      *approval.Manager
+	actions  *actions.Registry
 	notifier approval.Notifier
 	facts    forge.FactSource
 	hostlink *hostlink.Server
@@ -175,6 +177,7 @@ func RunWith(ctx context.Context, o Options) (err error) {
 		_ = al.Close()
 		return err
 	}
+	a.actions = actions.New(a.mgr, a.notifier, a.actionURL)
 	g := &gate.Gate{
 		Policy: a.policy, Approval: a.mgr, Notifier: a.notifier, Audit: al, Active: a.sessions.Active,
 		ToolCallsPerMinute: int(cfg.Limits.ToolCallsPerMinute), Tier2PerMinute: int(cfg.Limits.Tier2RequestsPerMinute),
@@ -189,7 +192,7 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	// deferred session store Close above runs after this func.
 	defer func() {
 		g.Close()
-		err = errors.Join(err, a.mgr.Close())
+		err = errors.Join(err, a.actions.Stop(), a.mgr.Close())
 		a.stopBackground()
 		a.pool.Close()
 		if cerr := al.Close(); cerr != nil {
@@ -390,7 +393,7 @@ func (a *app) adminAPI(roots, trees []string) *admin.API {
 	return &admin.API{
 		Sessions: a.sessions, Approvals: a.mgr, ForbiddenRoots: roots, ForbiddenTrees: trees,
 		DynamicForbidden: a.dynamicForbidden, OnRevoke: a.onRevoke, OnUpstreamsSet: a.onUpstreamsSet,
-		PruneHostScratch: a.pruneHostScratch, ApprovalURL: a.approvalURL, Web: a.web,
+		PruneHostScratch: a.pruneHostScratch, ApprovalURL: a.approvalURL, ActionURL: a.actionURL, Web: a.web,
 	}
 }
 
@@ -831,4 +834,11 @@ func (a *app) approvalURL(id string) string {
 		return ""
 	}
 	return a.web.ApprovalURL(id)
+}
+
+func (a *app) actionURL(id string) string {
+	if a.web == nil {
+		return ""
+	}
+	return a.web.ActionURL(id)
 }

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -28,6 +29,7 @@ type fakeClient struct {
 	calls    []string
 	register admin.RegisterRequest
 	pending  []admin.PendingView
+	actions  []admin.ActionView
 	hosts    []admin.HostView
 	err      error
 
@@ -91,6 +93,11 @@ func (f *fakeClient) HostUpstreams(name string) ([]admin.UpstreamView, error) {
 func (f *fakeClient) Pending() ([]admin.PendingView, error) {
 	f.calls = append(f.calls, "pending")
 	return f.pending, f.err
+}
+
+func (f *fakeClient) Actions() ([]admin.ActionView, error) {
+	f.calls = append(f.calls, "actions")
+	return f.actions, f.err
 }
 
 type harness struct {
@@ -291,10 +298,27 @@ func TestListRevokePendingOutput(t *testing.T) {
 	if got := h.run("pending"); got != ExitOK {
 		t.Fatalf("exit %d", got)
 	}
-	var pend []admin.PendingView
+	var pend pendingOutput
 	decodeStdout(t, h, &pend)
-	if !reflect.DeepEqual(pend, h.client.pending) {
+	if !reflect.DeepEqual(pend.Approvals, h.client.pending) || pend.Actions == nil || len(pend.Actions) != 0 {
 		t.Fatalf("pending output lost data (facts must be printed in full): %+v", pend)
+	}
+}
+
+func TestPendingListsOpenActions(t *testing.T) {
+	h := newHarness()
+	h.client.actions = []admin.ActionView{{ID: apprID, Kind: "browser_login", Summary: "kubectl-oidc_login needs a browser login at login.example.com",
+		CreatedAt: time.Unix(0, 0).UTC(), ExpiresAt: time.Unix(600, 0).UTC(), URL: "https://gate.example.com/act/" + apprID}}
+	if got := h.run("pending"); got != ExitOK {
+		t.Fatalf("exit %d", got)
+	}
+	var out pendingOutput
+	decodeStdout(t, h, &out)
+	if out.Approvals == nil || len(out.Approvals) != 0 || !reflect.DeepEqual(out.Actions, h.client.actions) {
+		t.Fatalf("pending output %+v", out)
+	}
+	if !slices.Equal(h.client.calls, []string{"pending", "actions"}) {
+		t.Fatalf("calls %q", h.client.calls)
 	}
 }
 
@@ -345,8 +369,9 @@ func TestOutputEscapesDisguisingRunes(t *testing.T) {
 	if !strings.Contains(raw, "Grüße 中文 ✓") {
 		t.Fatalf("printable text was escaped: %q", raw)
 	}
-	var back []admin.PendingView
-	decodeStdout(t, h, &back)
+	var out pendingOutput
+	decodeStdout(t, h, &out)
+	back := out.Approvals
 	if len(back) != 1 || !reflect.DeepEqual(back[0].Facts, facts) {
 		t.Fatalf("escaping changed the data: %+v", back)
 	}

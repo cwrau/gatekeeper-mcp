@@ -128,6 +128,8 @@ type Manager struct {
 	lastID uint64
 	subs   map[*Stream]struct{}
 
+	actions map[string]ActionView
+
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -148,8 +150,9 @@ func NewManager(timeout time.Duration, baseURL string, n Notifier) *Manager {
 	return &Manager{
 		timeout: timeout, baseURL: strings.TrimRight(baseURL, "/"), notifier: n, now: time.Now,
 		byID: map[string]*pending{}, bySecret: map[string]*pending{}, revoked: map[string]bool{},
-		subs:   map[*Stream]struct{}{},
-		lastID: uint64(time.Now().UnixMilli()), ctx: ctx, cancel: cancel, sem: make(chan struct{}, maxNotifyInFlight),
+		subs:    map[*Stream]struct{}{},
+		actions: map[string]ActionView{},
+		lastID:  uint64(time.Now().UnixMilli()), ctx: ctx, cancel: cancel, sem: make(chan struct{}, maxNotifyInFlight),
 	}
 }
 
@@ -167,6 +170,8 @@ func randHex(n int) string {
 	}
 	return hex.EncodeToString(b)
 }
+
+func NewID() string { return randHex(6) }
 
 func newUUID() string {
 	var b [16]byte
@@ -202,8 +207,11 @@ func (m *Manager) Reserve(sessionID string, tier int, desc Desc) *Handle {
 // ReserveMeta is Reserve with the metadata the admin API shows.
 func (m *Manager) ReserveMeta(sessionID string, tier int, desc Desc, meta Meta) *Handle {
 	desc.Facts = cloneFacts(desc.Facts)
+	if meta.ID == "" {
+		meta.ID = NewID()
+	}
 	p := &pending{
-		id: randHex(6), secret: newUUID(), sessionID: sessionID, desc: desc, hash: desc.Hash(), tier: tier,
+		id: meta.ID, secret: newUUID(), sessionID: sessionID, desc: desc, hash: desc.Hash(), tier: tier,
 		rule: meta.Rule, label: meta.SessionLabel, done: make(chan struct{}),
 	}
 	m.mu.Lock()

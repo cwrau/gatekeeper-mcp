@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/cwrau/gatekeeper-mcp/internal/approval"
@@ -19,6 +20,8 @@ const head = `<!doctype html>
 
 var pages = template.Must(template.New("inbox").Parse(head + `<h1>Pending approvals</h1>
 {{if .Items}}<ul>{{range .Items}}<li><a href="/p/{{.ID}}">{{.Tool}}</a> tier {{.Tier}}, session {{.Session}}, expires <time datetime="{{.Expires}}">{{.Expires}}</time></li>{{end}}</ul>{{else}}<p>Nothing is waiting.</p>{{end}}
+<h2>Actions needed</h2>
+{{if .Actions}}<ul>{{range .Actions}}<li><a href="/act/{{.ID}}">{{.Summary}}</a>, expires <time datetime="{{.Expires}}">{{.Expires}}</time></li>{{end}}</ul>{{else}}<p>No action needed.</p>{{end}}
 <p>Logged in with {{.Cred}}.</p>
 <form method="post" action="/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button>Log out</button></form>
 </body></html>
@@ -37,6 +40,12 @@ func init() {
 <button name="decision" value="approve">Approve</button>
 <button name="decision" value="deny">Deny</button>
 </form>
+<p><a href="/">Back to the inbox</a></p>
+</body></html>
+`))
+	template.Must(pages.New("action").Parse(head + `<h1>{{.Summary}}</h1>
+<p>Action {{.ID}} ({{.Kind}})</p>
+<p>Raised <time datetime="{{.Created}}">{{.Created}}</time>, expires <time datetime="{{.Expires}}">{{.Expires}}</time></p>
 <p><a href="/">Back to the inbox</a></p>
 </body></html>
 `))
@@ -67,7 +76,34 @@ func loginRedirect(w http.ResponseWriter, next string) {
 }
 
 func validNext(n string) bool {
-	return n == "/" || (len(n) == len("/p/")+idLen && n[:3] == "/p/" && validApprovalID(n[3:]))
+	for _, prefix := range []string{"/p/", "/act/"} {
+		if id, ok := strings.CutPrefix(n, prefix); ok && validApprovalID(id) {
+			return true
+		}
+	}
+	return n == "/"
+}
+
+type actionItem struct {
+	ID      string
+	Summary template.HTML
+	Expires string
+}
+
+func (s *Server) serveAction(w http.ResponseWriter, r *http.Request, id string) {
+	if _, ok := s.authenticate(r); !ok {
+		loginOrBounce(w, r, "/act/"+id)
+		return
+	}
+	a, ok := s.approvals.LookupAction(id)
+	if !ok {
+		notFound(w)
+		return
+	}
+	render(w, "action", map[string]any{
+		"Title": "Action needed", "ID": a.ID, "Kind": approval.InlineHTML(a.Kind), "Summary": approval.InlineHTML(a.Summary),
+		"Created": a.CreatedAt.UTC().Format(time.RFC3339), "Expires": a.ExpiresAt.UTC().Format(time.RFC3339),
+	}, false)
 }
 
 type inboxItem struct {
@@ -95,7 +131,11 @@ func (s *Server) serveInbox(w http.ResponseWriter, r *http.Request) {
 			Expires: v.ExpiresAt.UTC().Format(time.RFC3339),
 		})
 	}
-	render(w, "inbox", map[string]any{"Title": "gatekeeper", "Items": items, "Cred": ws.cred, "CSRF": ws.csrf}, false)
+	var acts []actionItem
+	for _, a := range s.approvals.ActionViews() {
+		acts = append(acts, actionItem{ID: a.ID, Summary: approval.InlineHTML(a.Summary), Expires: a.ExpiresAt.UTC().Format(time.RFC3339)})
+	}
+	render(w, "inbox", map[string]any{"Title": "gatekeeper", "Items": items, "Actions": acts, "Cred": ws.cred, "CSRF": ws.csrf}, false)
 }
 
 func (s *Server) serveApproval(w http.ResponseWriter, r *http.Request, id string) {
