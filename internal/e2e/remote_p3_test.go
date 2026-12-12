@@ -448,7 +448,7 @@ func TestRemoteP3RateAndPendingLimits(t *testing.T) {
 
 	t.Run("per host pending cap", func(t *testing.T) {
 		w := newP3(t, p3Opts{over: []cfgOverride{withHost(hostA, map[string]any{"tier2_per_minute": 60, "max_pending": 1})}})
-		repo2 := w.rworld.newRepo(t, "proj2", forkURL)
+		repo2 := w.newRepo(t, "proj2", forkURL)
 		sh(t, repo2, "fetch", "-q", w.forkBare, "main")
 		sh(t, repo2, "reset", "-q", "--hard", w.baseSHA)
 		tok2, _ := w.p.register(t, "lab2", repo2)

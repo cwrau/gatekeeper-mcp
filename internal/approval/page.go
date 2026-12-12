@@ -171,7 +171,7 @@ func validSecret(s string) bool {
 	if len(s) != secretLen {
 		return false
 	}
-	for i := 0; i < len(s); i++ {
+	for i := range len(s) {
 		c := s[i]
 		switch {
 		case c >= '0' && c <= '9', c >= 'a' && c <= 'f':
@@ -338,8 +338,7 @@ func (m *Manager) serveDecision(w http.ResponseWriter, r *http.Request) {
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxPostBody))
 	if err != nil {
-		var tooBig *http.MaxBytesError
-		if errors.As(err, &tooBig) {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			plain(w, http.StatusRequestEntityTooLarge, "request too large")
 			return
 		}
@@ -444,7 +443,7 @@ func renderHTML(s string, multiline bool) template.HTML {
 			b.WriteString(template.HTMLEscapeString(t.s))
 		}
 	}
-	return template.HTML(b.String())
+	return template.HTML(b.String()) //nolint:gosec // every text token goes through HTMLEscapeString; only fixed <br>, <wbr> and &nbsp; are written raw
 }
 
 // Invisible reports runes that unicode.IsPrint accepts but that render as

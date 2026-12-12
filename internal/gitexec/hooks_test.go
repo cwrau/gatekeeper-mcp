@@ -135,10 +135,8 @@ func TestHostHooksHookOutputIsCapped(t *testing.T) {
 }
 
 func TestHostHooksGlobalHooksPathRunsPrePush(t *testing.T) {
-	var w *hooksWorld
-	hooks := ""
-	w = newHooksWorld(t, "")
-	hooks = filepath.Join(w.tools, "hooks")
+	w := newHooksWorld(t, "")
+	hooks := filepath.Join(w.tools, "hooks")
 	script(t, hooks, "pre-push", w.hookBody("DIR-RAN"))
 	mustAppend(t, filepath.Join(w.home, ".gitconfig"), "[core]\n\thooksPath = "+hooks+"\n")
 	repo, tip, bare := hookedRepo(t)
@@ -1204,7 +1202,7 @@ func TestHostHooksNoHooksDirEntriesIsStillActive(t *testing.T) {
 
 func countLines(s, want string) int {
 	n := 0
-	for _, l := range strings.Split(s, "\n") {
+	for l := range strings.SplitSeq(s, "\n") {
 		if l == want {
 			n++
 		}
@@ -1428,7 +1426,7 @@ echo "rule: $(git config --local --get pushrules.x)"
 }
 
 func lineValue(log, prefix string) string {
-	for _, l := range strings.Split(log, "\n") {
+	for l := range strings.SplitSeq(log, "\n") {
 		if v, ok := strings.CutPrefix(l, prefix); ok {
 			return v
 		}

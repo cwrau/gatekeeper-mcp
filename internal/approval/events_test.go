@@ -2,6 +2,7 @@ package approval
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -69,7 +70,7 @@ func TestDecidedOutcomes(t *testing.T) {
 	canceled := m.Reserve("b", 2, desc())
 	timedOut := m.Reserve("c", 2, desc())
 	revoked := m.Reserve("d", 2, desc())
-	for i := 0; i < 4; i++ {
+	for range 4 {
 		recvEvent(t, s)
 	}
 	if err := m.DecideID(approved.ID, true, "admin-cli"); err != nil {
@@ -141,7 +142,7 @@ func TestResumeOutsideBufferResets(t *testing.T) {
 	probe, _ := m.Subscribe(0, false)
 	start := probe.LastID
 	probe.Close()
-	for i := 0; i < maxEvents+1; i++ {
+	for range maxEvents + 1 {
 		m.Reserve("a", 2, desc())
 	}
 	for name, since := range map[string]uint64{
@@ -172,7 +173,7 @@ func TestSlowSubscriberIsDroppedNotBlocking(t *testing.T) {
 	defer slow.Close()
 	done := make(chan struct{})
 	go func() {
-		for i := 0; i < subQueue+5; i++ {
+		for range subQueue + 5 {
 			m.Reserve("a", 2, desc())
 		}
 		close(done)
@@ -197,14 +198,14 @@ func TestSlowSubscriberIsDroppedNotBlocking(t *testing.T) {
 func TestSubscribeLimit(t *testing.T) {
 	m := NewManager(time.Minute, "https://g", nil)
 	var open []*Stream
-	for i := 0; i < MaxStreams; i++ {
+	for range MaxStreams {
 		s, err := m.Subscribe(0, false)
 		if err != nil {
 			t.Fatal(err)
 		}
 		open = append(open, s)
 	}
-	if _, err := m.Subscribe(0, false); err != ErrTooManyStreams {
+	if _, err := m.Subscribe(0, false); !errors.Is(err, ErrTooManyStreams) {
 		t.Fatalf("err = %v, want ErrTooManyStreams", err)
 	}
 	open[0].Close()
@@ -217,7 +218,7 @@ func TestSubscribeLimit(t *testing.T) {
 
 func TestNoSubscribersNoLeak(t *testing.T) {
 	m := NewManager(time.Minute, "https://g", nil)
-	for i := 0; i < maxEvents*2; i++ {
+	for range maxEvents * 2 {
 		m.Create("a", 2, desc()).Cancel()
 	}
 	if n := m.bufLen(); n != maxEvents {
@@ -245,12 +246,12 @@ func TestSanitizeReason(t *testing.T) {
 	}{
 		{"", "", true},
 		{"  plain  ", "plain", true},
-		{"a\nb\x00c‮d", "a b c d", true},
-		{"zero​width", "zero width", true},
+		{"a\nb\x00c\u202ed", "a b c d", true},
+		{"zero\u200bwidth", "zero width", true},
 		{long, long, true},
 		{long + "x", "", false},
 		{"bad \xff utf8", "", false},
-		{"‮\n ", "", true},
+		{"\u202e\n ", "", true},
 	} {
 		got, err := SanitizeReason(tc.in)
 		if (err == nil) != tc.ok || got != tc.want {

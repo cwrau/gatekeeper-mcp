@@ -431,7 +431,7 @@ func TestMCPCallToolNameShapeAndUnknownUpstream(t *testing.T) {
 	sid := e.sessionWith(&e.signer, "alpha")
 	osid := e.sessionWith(&other, "beta")
 	for _, tool := range []string{"mcp:", "mcp:alpha", "mcp:alpha/", "mcp:/echo", "mcp:alpha/a/b", "mcp:Alpha/echo",
-		"mcp:alpha/evil​name", "mcp:alpha/" + strings.Repeat("a", 129), "mcp:../x/echo", "mcp:alpha/ech o"} {
+		"mcp:alpha/evil\u200bname", "mcp:alpha/" + strings.Repeat("a", 129), "mcp:../x/echo", "mcp:alpha/ech o"} {
 		if rec := e.submit(&e.signer, sid, tool, map[string]any{}); rec.Code != http.StatusBadRequest && rec.Code != http.StatusNotFound {
 			t.Errorf("%q: %d %s", tool, rec.Code, rec.Body)
 		}

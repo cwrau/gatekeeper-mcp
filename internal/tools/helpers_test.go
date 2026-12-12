@@ -632,9 +632,9 @@ func (f *fixture) records(t *testing.T) []audit.Record {
 func (f *fixture) lastRecord(t *testing.T, tool string) audit.Record {
 	t.Helper()
 	recs := f.records(t)
-	for i := len(recs) - 1; i >= 0; i-- {
-		if recs[i].Tool == tool {
-			return recs[i]
+	for _, rec := range slices.Backward(recs) {
+		if rec.Tool == tool {
+			return rec
 		}
 	}
 	t.Fatalf("no audit record for %s in %+v", tool, recs)

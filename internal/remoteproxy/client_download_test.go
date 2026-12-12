@@ -194,7 +194,9 @@ func TestDownloadRefusesToOverwrite(t *testing.T) {
 	c, f := newTestClient(t)
 	info := f.serveDownload([]byte("x"), 0)
 	dest := filepath.Join(t.TempDir(), "d.bundle")
-	os.WriteFile(dest, []byte("keep"), 0o600)
+	if err := os.WriteFile(dest, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := c.Download(context.Background(), info, dest); err == nil {
 		t.Fatal("overwrote an existing file")
 	}

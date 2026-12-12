@@ -95,7 +95,7 @@ func ensureDir(dir string) error {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return fmt.Errorf("create state dir: %w", err)
 		}
-		return os.Chmod(dir, 0o700)
+		return os.Chmod(dir, 0o700) //nolint:gosec // dir is the state directory, which needs the search bit; 0700 is owner-only
 	case err != nil:
 		return fmt.Errorf("state dir: %w", err)
 	case !fi.IsDir():
@@ -113,8 +113,8 @@ func writeTemp(dir string, data []byte) (string, error) {
 	}
 	name := tmp.Name()
 	fail := func(err error) (string, error) {
-		tmp.Close()
-		os.Remove(name)
+		_ = tmp.Close()
+		_ = os.Remove(name)
 		return "", err
 	}
 	if err := tmp.Chmod(0o600); err != nil {
@@ -127,7 +127,7 @@ func writeTemp(dir string, data []byte) (string, error) {
 		return fail(err)
 	}
 	if err := tmp.Close(); err != nil {
-		os.Remove(name)
+		_ = os.Remove(name)
 		return "", err
 	}
 	return name, nil
@@ -154,7 +154,7 @@ func writeReplace(dir, name string, data []byte) error {
 		return err
 	}
 	if err := os.Rename(tmp, filepath.Join(dir, name)); err != nil {
-		os.Remove(tmp)
+		_ = os.Remove(tmp)
 		return err
 	}
 	return nil
@@ -174,15 +174,10 @@ func saveIdentity(dir string, id Identity) error {
 		return err
 	}
 	if err := writeNew(dir, IdentityFile, append(meta, '\n')); err != nil {
-		os.Remove(filepath.Join(dir, KeyFile))
+		_ = os.Remove(filepath.Join(dir, KeyFile))
 		return err
 	}
 	return nil
-}
-
-func removeIdentity(dir string) {
-	os.Remove(filepath.Join(dir, KeyFile))
-	os.Remove(filepath.Join(dir, IdentityFile))
 }
 
 func checkPrivate(path string) error {

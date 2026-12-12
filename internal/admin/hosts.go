@@ -57,8 +57,7 @@ func (a *API) addHost(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err != nil {
-		var tooBig *http.MaxBytesError
-		if errors.As(err, &tooBig) {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			fail(w, http.StatusRequestEntityTooLarge, "request body too large")
 			return
 		}

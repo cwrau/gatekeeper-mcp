@@ -166,7 +166,7 @@ func connectAt(t *testing.T, s *server, path, token string) *mcp.ClientSession {
 
 func statusAt(t *testing.T, s *server, path, token string) int {
 	t.Helper()
-	req, err := http.NewRequest("POST", "http://"+s.addrs.MCP+path, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+	req, err := http.NewRequest(http.MethodPost, "http://"+s.addrs.MCP+path, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -611,8 +611,7 @@ func TestUpstreamSecretsStayOutOfAuditResponsesAndErrors(t *testing.T) {
 	// the values it was given.
 	bad := map[string]json.RawMessage{"fake": json.RawMessage(`{"type":"http","command":"x","url":"` + up.URL + `","headers":{"Authorization":"Bearer ` + upstreamToken + `"}}`)}
 	_, err = s.admin.SetUpstreams(reg.ID, bad)
-	var ae *admin.Error
-	if !errors.As(err, &ae) {
+	if _, ok := errors.AsType[*admin.Error](err); !ok {
 		t.Fatalf("a bad definition was accepted or failed oddly: %v", err)
 	}
 	clean("registration error", []byte(err.Error()))

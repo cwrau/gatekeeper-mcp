@@ -78,16 +78,11 @@ func (staticFacts) Protected(context.Context, remote.Info, string) (bool, error)
 func (staticFacts) Forget(remote.Info) {}
 
 type notifier struct {
-	mu        sync.Mutex
 	approvals chan string
 	infos     chan string // summaries of tier 1 info notifications
-	count     int
 }
 
 func (n *notifier) Notify(_ context.Context, x approval.Notification) error {
-	n.mu.Lock()
-	n.count++
-	n.mu.Unlock()
 	if x.Kind == "info" && n.infos != nil {
 		select {
 		case n.infos <- x.Summary:
@@ -101,12 +96,6 @@ func (n *notifier) Notify(_ context.Context, x approval.Notification) error {
 		}
 	}
 	return nil
-}
-
-func (n *notifier) total() int {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return n.count
 }
 
 type fakeForge struct {
@@ -400,7 +389,7 @@ func rpcResult(t *testing.T, r rawResp) map[string]any {
 	data := strings.TrimSpace(r.body)
 	if strings.Contains(r.header.Get("Content-Type"), "text/event-stream") {
 		data = ""
-		for _, l := range strings.Split(r.body, "\n") {
+		for l := range strings.SplitSeq(r.body, "\n") {
 			if rest, ok := strings.CutPrefix(l, "data:"); ok {
 				data = strings.TrimSpace(rest)
 			}
@@ -495,7 +484,7 @@ func TestRejectsBadAuthorization(t *testing.T) {
 	}
 
 	// Two Authorization headers are never accepted.
-	req, _ := http.NewRequest("POST", e.srv.URL, strings.NewReader(listBody))
+	req, _ := http.NewRequest(http.MethodPost, e.srv.URL, strings.NewReader(listBody))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	req.Header.Add("Authorization", "Bearer "+e.tokA)
@@ -552,7 +541,7 @@ func TestOversizedBodyIs413(t *testing.T) {
 	}
 
 	// Unknown length (chunked): the limit is enforced while reading.
-	req, err := http.NewRequest("POST", e.srv.URL, io.NopCloser(strings.NewReader(big)))
+	req, err := http.NewRequest(http.MethodPost, e.srv.URL, io.NopCloser(strings.NewReader(big)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -788,7 +777,7 @@ func TestCancelledCallCancelsPendingApproval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req, err := http.NewRequestWithContext(ctx, "POST", e.srv.URL, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.srv.URL, bytes.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -934,7 +923,7 @@ func (l lockedWriter) Write(p []byte) (int, error) {
 
 func TestNoSessionInContextServesNothing(t *testing.T) {
 	e := setup(t)
-	req := httptest.NewRequest("POST", "/", strings.NewReader(listBody))
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(listBody))
 	if s := serverFor(e.deps, &proxy{})(req); s != nil {
 		t.Fatal("server built without an authenticated session")
 	}
@@ -960,7 +949,7 @@ func TestBearerTokenParsing(t *testing.T) {
 		"Bearerabc":    "",
 		"Bearer abc\n": "",
 	} {
-		r := httptest.NewRequest("POST", "/", nil)
+		r := httptest.NewRequest(http.MethodPost, "/", nil)
 		r.Header["Authorization"] = []string{hdr}
 		tok, ok := bearerToken(r)
 		if tok != want || ok != (want != "") {
@@ -1083,7 +1072,7 @@ func phases(t *testing.T, path, tool string) string {
 		t.Fatal(err)
 	}
 	var out []string
-	for _, l := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+	for l := range strings.SplitSeq(strings.TrimSpace(string(data)), "\n") {
 		var r audit.Record
 		if err := json.Unmarshal([]byte(l), &r); err != nil {
 			t.Fatal(err)
@@ -1174,7 +1163,7 @@ func TestApprovedMergeSurvivesClientDisconnect(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, "POST", e.srv.URL, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.srv.URL, bytes.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
 	}

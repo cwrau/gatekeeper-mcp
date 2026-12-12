@@ -72,7 +72,7 @@ func TestStageMatchesDiff(t *testing.T) {
 		t.Fatal(err)
 	}
 	var fromPatch []string
-	for _, l := range strings.Split(p.Stat, "\n") {
+	for l := range strings.SplitSeq(p.Stat, "\n") {
 		if f := strings.Fields(l); len(f) > 1 && f[1] == "|" {
 			fromPatch = append(fromPatch, f[0])
 		}

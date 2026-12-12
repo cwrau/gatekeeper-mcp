@@ -24,8 +24,7 @@ const (
 func (c *Committer) Fetch(ctx context.Context, sess Session, in FetchInput) (string, error) {
 	text, repo, err := c.fetch(ctx, sess, in)
 	if err != nil {
-		var fixed fixedError
-		if errors.As(err, &fixed) {
+		if _, ok := errors.AsType[fixedError](err); ok {
 			return "", err
 		}
 		return "", relayError(sess.PathMap, repo.WorkTree, err, fetchTimeoutText)

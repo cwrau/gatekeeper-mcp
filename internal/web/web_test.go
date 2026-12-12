@@ -297,7 +297,7 @@ func TestDenyWithReason(t *testing.T) {
 	if r := b.postForm("/p/"+h.ID, url.Values{"csrf": {csrf}, "decision": {"deny"}, "reason": {strings.Repeat("x", 201)}}, nil); r.code != 400 {
 		t.Fatalf("overlong reason: %d", r.code)
 	}
-	if r := b.postForm("/p/"+h.ID, url.Values{"csrf": {csrf}, "decision": {"deny"}, "reason": {"wrong‮branch"}}, nil); r.code != 200 {
+	if r := b.postForm("/p/"+h.ID, url.Values{"csrf": {csrf}, "decision": {"deny"}, "reason": {"wrong\u202ebranch"}}, nil); r.code != 200 {
 		t.Fatalf("deny: %d %q", r.code, r.body)
 	}
 	if res := waitResult(t, h); res.Outcome != approval.Denied || res.Reason != "wrong branch" || res.Channel != "web:phone" {
@@ -468,7 +468,7 @@ func TestSignCounterGoingBackIsRefused(t *testing.T) {
 	z := newSoftAuth(t, testHost, testOrigin)
 	z.step = 0
 	e.enroll(t, "phone", z)
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		if r := e.browser().login(t, z, ""); r.code != 200 {
 			t.Fatalf("zero counter login %d: %d", i, r.code)
 		}
@@ -487,7 +487,7 @@ func TestSessionIdleAndAbsoluteExpiry(t *testing.T) {
 		t.Fatalf("after idle: %d", r.code)
 	}
 	b, _ = loggedIn(t, e, "phone")
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		e.clk.Add(10 * time.Minute)
 		if r := b.get("/"); r.code != 200 {
 			t.Fatalf("active at %d min: %d", (i+1)*10, r.code)
@@ -651,7 +651,7 @@ func TestEnrollmentLinks(t *testing.T) {
 	if r := b.postJSON(p3+"/finish", string(again.create(t, []byte(begin.body)))); r.code != 409 {
 		t.Fatalf("enrolling an existing credential id: %d", r.code)
 	}
-	for i := 0; i < maxEnrollTries; i++ {
+	for range maxEnrollTries {
 		b.postJSON(p3+"/begin", "{}")
 		b.postJSON(p3+"/finish", "{}")
 	}
@@ -694,7 +694,7 @@ func TestLoginNextIsOnlyALocalPage(t *testing.T) {
 func TestRateLimits(t *testing.T) {
 	e := newEnv(t, func(c *Config) { c.RateLimit = 3 })
 	b := e.browser()
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if r := b.get("/nope"); r.code != 404 {
 			t.Fatalf("request %d: %d", i, r.code)
 		}
@@ -719,7 +719,7 @@ func TestRateLimits(t *testing.T) {
 
 	e = newEnv(t)
 	b = e.browser()
-	for i := 0; i < ceremonyLimit; i++ {
+	for range ceremonyLimit {
 		b.postJSON("/login/begin", "{}")
 	}
 	if r := b.postJSON("/login/begin", "{}"); r.code != 429 {
@@ -764,9 +764,9 @@ func TestSecurityHeadersAndScriptOnlyOnCeremonyPages(t *testing.T) {
 func TestApprovalPageEscapesUntrustedText(t *testing.T) {
 	e := newEnv(t)
 	b, _ := loggedIn(t, e, "yubikey")
-	h := e.m.ReserveMeta("sess-<b>1</b>", 2, approval.Desc{Tool: "git_push", Facts: map[string]string{"<k>": "<script>alert(1)</script>‮"}}, approval.Meta{SessionLabel: "<i>x</i>", Rule: "<r>"})
+	h := e.m.ReserveMeta("sess-<b>1</b>", 2, approval.Desc{Tool: "git_push", Facts: map[string]string{"<k>": "<script>alert(1)</script>\u202e"}}, approval.Meta{SessionLabel: "<i>x</i>", Rule: "<r>"})
 	r := b.get("/p/" + h.ID)
-	for _, bad := range []string{"<script>alert", "<b>1", "<i>x", "<k>", "<r>", "‮"} {
+	for _, bad := range []string{"<script>alert", "<b>1", "<i>x", "<k>", "<r>", "\u202e"} {
 		if strings.Contains(r.body, bad) {
 			t.Errorf("page contains %q", bad)
 		}

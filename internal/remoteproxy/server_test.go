@@ -270,7 +270,9 @@ func TestServeWaitsForAnInFlightRequestAtShutdown(t *testing.T) {
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		close(started)
 		<-release
-		w.Write([]byte("done"))
+		if _, err := w.Write([]byte("done")); err != nil {
+			t.Error(err)
+		}
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	served := make(chan error, 1)
@@ -289,8 +291,8 @@ func TestServeWaitsForAnInFlightRequestAtShutdown(t *testing.T) {
 	<-started
 	cancel()
 	select {
-	case <-served:
-		t.Fatal("Serve returned with a request in flight")
+	case err := <-served:
+		t.Fatalf("Serve returned with a request in flight: %v", err)
 	case <-time.After(300 * time.Millisecond):
 	}
 	close(release)

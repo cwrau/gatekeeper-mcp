@@ -47,7 +47,7 @@ func ValidRef(name string) error {
 	if strings.Contains(name, "..") {
 		return fmt.Errorf("invalid ref name %q", name)
 	}
-	for _, comp := range strings.Split(name, "/") {
+	for comp := range strings.SplitSeq(name, "/") {
 		if comp == "" || strings.HasPrefix(comp, ".") || strings.HasSuffix(comp, ".lock") {
 			return fmt.Errorf("invalid ref name %q", name)
 		}
@@ -82,16 +82,11 @@ func ValidRemoteName(name string) error {
 // subsection. Value is empty for both `key =` and a key without value.
 type Entry struct{ Key, Value string }
 
-func parseNull(out []byte) []Entry {
-	e, _ := parseNullBare(out)
-	return e
-}
-
 // parseNullBare also reports, per entry, whether the key had no `=` (a boolean true).
 func parseNullBare(out []byte) ([]Entry, []bool) {
 	var res []Entry
 	var bare []bool
-	for _, rec := range bytes.Split(out, []byte{0}) {
+	for rec := range bytes.SplitSeq(out, []byte{0}) {
 		if len(rec) == 0 {
 			continue
 		}
@@ -290,7 +285,7 @@ func CheckConfig(entries []Entry, extraAllow []string) error {
 		if matchAny(ignored, e.Key) {
 			continue
 		}
-		if matchAny(hardDeny, e.Key) || !(matchAny(defaultAllow, e.Key) || matchAny(extra, e.Key)) {
+		if matchAny(hardDeny, e.Key) || (!matchAny(defaultAllow, e.Key) && !matchAny(extra, e.Key)) {
 			bad = append(bad, fmt.Sprintf("%q", e.Key))
 		}
 	}
@@ -399,7 +394,7 @@ func CustomKey(key string) bool {
 		for i, r := range s {
 			switch {
 			case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z':
-			case (r >= '0' && r <= '9' || r == '-') && !(first && i == 0):
+			case (r >= '0' && r <= '9' || r == '-') && (!first || i != 0):
 			default:
 				return false
 			}

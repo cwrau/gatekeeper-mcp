@@ -43,7 +43,7 @@ func TestUpstreamsListNamesAndTypes(t *testing.T) {
 
 func TestUpstreamsToolsApplyTheLocalListingFilters(t *testing.T) {
 	p := setupProxy(t, "version: 2\nrules:\n  - tier: deny\n    match:\n      tools:\n        'mcp:fake/secret_.*': {}\n  - tier: 0\n    match:\n      tools:\n        'mcp:fake/echo': {}\n")
-	bad := []string{"a/b", "evil​name", strings.Repeat("a", 129)}
+	bad := []string{"a/b", "evil\u200bname", strings.Repeat("a", 129)}
 	for _, n := range bad {
 		p.srvUp.AddTool(&mcp.Tool{Name: n, InputSchema: objSchema()},
 			func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -163,7 +163,7 @@ func TestUpstreamsCallOfAnotherSessionsUpstreamNeverReachesIt(t *testing.T) {
 
 func TestUpstreamsCallInvalidToolNameIsRefused(t *testing.T) {
 	p := setupProxy(t, "version: 2\nrules:\n  - tier: 0\n    match:\n      tools:\n        'mcp:fake/.*': {}\n")
-	for _, n := range []string{"a/b", "", "evil​name", strings.Repeat("a", 129)} {
+	for _, n := range []string{"a/b", "", "evil\u200bname", strings.Repeat("a", 129)} {
 		if _, err := p.upstreams().Call(context.Background(), p.sessA, "fake", n, json.RawMessage(`{}`)); err == nil {
 			t.Fatalf("tool %q accepted", n)
 		}

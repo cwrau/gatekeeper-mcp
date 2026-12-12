@@ -104,7 +104,7 @@ func TestHavesReturnsIndependentCommitTipsNewestFirst(t *testing.T) {
 
 func TestHavesCapsAndIgnoresNonCommits(t *testing.T) {
 	dir, ids := historyRepo(t)
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		runGit(t, dir, "switch", "-q", "-c", "b"+string(rune('0'+i)), ids[0])
 		commit(t, dir, "f"+string(rune('0'+i)), "x\n", "b")
 	}

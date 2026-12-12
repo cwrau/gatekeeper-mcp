@@ -59,7 +59,7 @@ func NewScratch(repo Repo) (dir string, cleanup func() error, err error) {
 	fail := func(err error) (string, func() error, error) {
 		return "", nil, errors.Join(sc.err(err), cleanup())
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
+	if err := os.Chmod(dir, 0o700); err != nil { //nolint:gosec // directory: owner-only rwx, git needs the search bit
 		return fail(fmt.Errorf("chmod scratch dir: %w", osCause(err)))
 	}
 	for _, d := range []string{"objects", "objects/info", "refs"} {

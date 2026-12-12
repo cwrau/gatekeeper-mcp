@@ -85,9 +85,7 @@ func TestStressSwappedGitDirNeverPushesForeignCommits(t *testing.T) {
 	var wg sync.WaitGroup
 	var swaps atomic.Int64
 	swapErr := make(chan error, 1)
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for ctx.Err() == nil {
 			if err := renameExchange(dotgit, evil); err != nil {
 				swapErr <- err
@@ -101,7 +99,7 @@ func TestStressSwappedGitDirNeverPushesForeignCommits(t *testing.T) {
 				time.Sleep(rand.N(20 * time.Millisecond))
 			}
 		}
-	}()
+	})
 	var stopOnce sync.Once
 	stop := func() {
 		stopOnce.Do(func() {
@@ -121,9 +119,7 @@ func TestStressSwappedGitDirNeverPushesForeignCommits(t *testing.T) {
 	errs := make([]error, stressAttempts)
 	var workers sync.WaitGroup
 	for range stressWorkers {
-		workers.Add(1)
-		go func() {
-			defer workers.Done()
+		workers.Go(func() {
 			for {
 				i := next.Add(1) - 1
 				if i >= stressAttempts {
@@ -131,7 +127,7 @@ func TestStressSwappedGitDirNeverPushesForeignCommits(t *testing.T) {
 				}
 				_, errs[i] = f.deps.GitPush(bg(), f.sess, PushInput{RepoPath: "/workspace", Remote: "fork", Branch: "feat/x"})
 			}
-		}()
+		})
 	}
 	workers.Wait()
 	elapsed := time.Since(start)

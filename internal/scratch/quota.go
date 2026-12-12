@@ -72,22 +72,26 @@ func (r *Repo) Hold() func() {
 func dirSize(dir string) int64 {
 	var total int64
 	_ = filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		total += entryFootprint
-		if info, err := d.Info(); err == nil {
-			if st, ok := info.Sys().(*syscall.Stat_t); ok {
-				if used := st.Blocks * 512; used > entryFootprint {
-					total += used - entryFootprint
-				}
-			} else if d.Type().IsRegular() && info.Size() > entryFootprint {
-				total += info.Size() - entryFootprint
-			}
+		if err == nil {
+			total += entryFootprint + entryExtra(d)
 		}
 		return nil
 	})
 	return total
+}
+
+func entryExtra(d fs.DirEntry) int64 {
+	info, err := d.Info()
+	if err != nil {
+		return 0
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		return max(st.Blocks*512-entryFootprint, 0)
+	}
+	if d.Type().IsRegular() {
+		return max(info.Size()-entryFootprint, 0)
+	}
+	return 0
 }
 
 func (m *Manager) hostUsage(cfg Config, host string, fresh bool) int64 {
@@ -111,7 +115,6 @@ func (m *Manager) hostUsage(cfg Config, host string, fresh bool) int64 {
 type candidate struct {
 	dir  string
 	used time.Time
-	size int64
 }
 
 func (m *Manager) evictionCandidates(cfg Config, host, keep string) []candidate {

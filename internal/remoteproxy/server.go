@@ -215,7 +215,9 @@ func Serve(ctx context.Context, ln net.Listener, h http.Handler) error {
 	case <-ctx.Done():
 		sctx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
 		defer cancel()
-		srv.Shutdown(sctx)
+		if err := srv.Shutdown(sctx); err != nil {
+			return errors.Join(fmt.Errorf("shutdown: %w", err), srv.Close())
+		}
 		return nil
 	}
 }

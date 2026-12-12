@@ -147,11 +147,9 @@ func TestImportConcurrentSameRepo(t *testing.T) {
 	var wg sync.WaitGroup
 	errs := make(chan error, len(bundles))
 	for _, b := range bundles {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			errs <- e.repo.Import(ctx(), b)
-		}()
+		})
 	}
 	wg.Wait()
 	close(errs)

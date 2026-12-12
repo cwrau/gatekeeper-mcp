@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -23,6 +24,7 @@ import (
 )
 
 type fakeMain struct {
+	t        *testing.T
 	srv      *httptest.Server
 	mu       sync.Mutex
 	pub      ed25519.PublicKey
@@ -38,7 +40,7 @@ type fakeMain struct {
 
 func newFakeMain(t *testing.T) *fakeMain {
 	t.Helper()
-	f := &fakeMain{token: "enroll-token", sessions: map[string]string{}}
+	f := &fakeMain{t: t, token: "enroll-token", sessions: map[string]string{}}
 	f.verifier = &hostauth.Verifier{Lookup: func(host string) (ed25519.PublicKey, bool, bool) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -63,9 +65,7 @@ func (f *fakeMain) serveSigned(w http.ResponseWriter, r *http.Request) {
 	rec := httptest.NewRecorder()
 	f.handle(rec, r)
 	h := w.Header()
-	for k, v := range rec.Header() {
-		h[k] = v
-	}
+	maps.Copy(h, rec.Header())
 	body := rec.Body.Bytes()
 	if r.URL.Path == hostproto.PathServerKey {
 		h.Set(hostauth.HeaderRespSig, hostauth.SignServerKey(cliServerPriv, r.URL.Query().Get("nonce"), hostauth.BodyHash(body)))
@@ -74,14 +74,22 @@ func (f *fakeMain) serveSigned(w http.ResponseWriter, r *http.Request) {
 	}
 	h.Del("X-Test-Unauthed")
 	w.WriteHeader(rec.Code)
-	w.Write(body)
+	if _, err := w.Write(body); err != nil {
+		f.t.Errorf("write response: %v", err)
+	}
+}
+
+func (f *fakeMain) encode(w http.ResponseWriter, v any) {
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		f.t.Errorf("encode response: %v", err)
+	}
 }
 
 func (f *fakeMain) handle(w http.ResponseWriter, r *http.Request) {
 	{
 		body, _ := io.ReadAll(r.Body)
 		if r.URL.Path == hostproto.PathServerKey {
-			json.NewEncoder(w).Encode(hostauth.EnrollResponse{ServerKey: base64.StdEncoding.EncodeToString(cliServerPub)})
+			f.encode(w, hostauth.EnrollResponse{ServerKey: base64.StdEncoding.EncodeToString(cliServerPub)})
 			return
 		}
 		if r.URL.Path == hostproto.PathEnroll {
@@ -98,7 +106,7 @@ func (f *fakeMain) handle(w http.ResponseWriter, r *http.Request) {
 			f.mu.Lock()
 			f.pub = pub
 			f.mu.Unlock()
-			json.NewEncoder(w).Encode(hostauth.EnrollResponse{ServerKey: base64.StdEncoding.EncodeToString(cliServerPub)})
+			f.encode(w, hostauth.EnrollResponse{ServerKey: base64.StdEncoding.EncodeToString(cliServerPub)})
 			return
 		}
 		if _, err := f.verifier.Verify(r, body); err != nil {
@@ -113,7 +121,7 @@ func (f *fakeMain) handle(w http.ResponseWriter, r *http.Request) {
 			for _, n := range req.Upstreams {
 				if f.unknown[n] {
 					w.WriteHeader(http.StatusUnprocessableEntity)
-					json.NewEncoder(w).Encode(map[string]string{"error": "unknown upstream " + n})
+					f.encode(w, map[string]string{"error": "unknown upstream " + n})
 					return
 				}
 			}
@@ -133,7 +141,7 @@ func (f *fakeMain) handle(w http.ResponseWriter, r *http.Request) {
 				at := time.Now().Add(ttl)
 				resp.ExpiresAt = &at
 			}
-			json.NewEncoder(w).Encode(resp)
+			f.encode(w, resp)
 		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, hostproto.PathSessions+"/"):
 			f.mu.Lock()
 			f.deleted = append(f.deleted, strings.TrimPrefix(r.URL.Path, hostproto.PathSessions+"/"))

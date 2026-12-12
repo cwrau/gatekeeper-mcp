@@ -114,7 +114,7 @@ func (c *Committer) push(ctx context.Context, sess Session, in PushInput) (strin
 			if uploadID, err = c.Link.Upload(ctx, repoID, url, bundle); err != nil {
 				return "", repo, err
 			}
-			os.Remove(bundle)
+			_ = os.Remove(bundle)
 		}
 	}
 	callID, deadline, err := c.Link.Call(ctx, sess.RemoteID, ToolPush, hostproto.PushArgs{

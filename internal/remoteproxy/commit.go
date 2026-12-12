@@ -242,7 +242,7 @@ func (c *Committer) commit(ctx context.Context, sess Session, in CommitInput) (s
 	if err != nil {
 		return "", repo, err
 	}
-	os.Remove(bundle)
+	_ = os.Remove(bundle)
 	callID, deadline, err := c.Link.Call(ctx, sess.RemoteID, ToolCommit, hostproto.CommitArgs{
 		RepoID: repoID, RepoURL: repoURL, UploadID: uploadID,
 		Base: snap.Base, Tree: snap.Tree, Message: in.Message, Branch: snap.Branch, Config: custom,

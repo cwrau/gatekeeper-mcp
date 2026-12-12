@@ -114,7 +114,7 @@ func TestFailedAuthIsNotSigned(t *testing.T) {
 
 func TestResponseTooLargeBecomesASignedError(t *testing.T) {
 	e := newEnv(t, nil)
-	req := httptest.NewRequest("GET", "/x", nil)
+	req := httptest.NewRequest(http.MethodGet, "/x", nil)
 	req.Header.Set(hostauth.HeaderHost, "example-host")
 	req.Header.Set(hostauth.HeaderNonce, testNonce)
 	rec := httptest.NewRecorder()
@@ -142,7 +142,7 @@ func TestResponseTooLargeBecomesASignedError(t *testing.T) {
 func (e *env) enrollRequest(host, token string, pub ed25519.PublicKey, nonce string) (*http.Request, *httptest.ResponseRecorder) {
 	e.t.Helper()
 	body := mustJSON(e.t, hostproto.EnrollRequest{Host: host, Token: token, PubKey: base64.StdEncoding.EncodeToString(pub)})
-	req := httptest.NewRequest("POST", hostproto.PathEnroll, bytes.NewReader(body))
+	req := httptest.NewRequest(http.MethodPost, hostproto.PathEnroll, bytes.NewReader(body))
 	req.RemoteAddr = "192.0.2.7:1"
 	req.Header.Set(hostauth.HeaderHost, host)
 	req.Header.Set(hostauth.HeaderNonce, nonce)
@@ -194,7 +194,7 @@ func TestEnrollNeedsNonceAndMatchingHostHeader(t *testing.T) {
 		}
 	}
 	body := mustJSON(t, hostproto.EnrollRequest{Host: "fresh", Token: tok, PubKey: base64.StdEncoding.EncodeToString(pub)})
-	req := httptest.NewRequest("POST", hostproto.PathEnroll, bytes.NewReader(body))
+	req := httptest.NewRequest(http.MethodPost, hostproto.PathEnroll, bytes.NewReader(body))
 	req.Header.Set(hostauth.HeaderHost, "someone-else")
 	req.Header.Set(hostauth.HeaderNonce, testNonce)
 	rec := httptest.NewRecorder()
@@ -209,7 +209,7 @@ func TestEnrollNeedsNonceAndMatchingHostHeader(t *testing.T) {
 
 func (e *env) serverKeyRequest(nonce, ip string) *httptest.ResponseRecorder {
 	e.t.Helper()
-	req := httptest.NewRequest("GET", hostproto.PathServerKey+"?nonce="+nonce, nil)
+	req := httptest.NewRequest(http.MethodGet, hostproto.PathServerKey+"?nonce="+nonce, nil)
 	req.RemoteAddr = ip + ":1"
 	rec := httptest.NewRecorder()
 	e.srv.ServeHTTP(rec, req)

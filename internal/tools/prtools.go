@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -27,9 +28,7 @@ type prSite struct {
 }
 
 func (s prSite) facts(m map[string]string) map[string]string {
-	for k, v := range s.extra {
-		m[k] = v
-	}
+	maps.Copy(m, s.extra)
 	return m
 }
 

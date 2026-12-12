@@ -59,7 +59,7 @@ func TestFetchedBundleRoundTripsIntoAFreshRepository(t *testing.T) {
 	}
 	heads := g(t, t.TempDir(), nil, "bundle", "list-heads", out)
 	var names []string
-	for _, line := range strings.Split(heads, "\n") {
+	for line := range strings.SplitSeq(heads, "\n") {
 		_, ref, _ := strings.Cut(line, " ")
 		names = append(names, ref)
 	}

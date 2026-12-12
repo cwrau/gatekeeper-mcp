@@ -15,9 +15,7 @@ func TestReserveSignatureNeverOvershootsTheLimitUnderConcurrency(t *testing.T) {
 	var wg sync.WaitGroup
 	releases := make(chan func(), 32)
 	for range 32 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			release, err := m.ReserveSignature("example-host", since, 5)
 			switch {
 			case err == nil:
@@ -28,7 +26,7 @@ func TestReserveSignatureNeverOvershootsTheLimitUnderConcurrency(t *testing.T) {
 			default:
 				t.Error(err)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	if ok.Load() != 5 || refused.Load() != 27 {

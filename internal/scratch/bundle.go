@@ -58,7 +58,7 @@ func (r *Repo) existingCommits(ctx context.Context, shas []string) ([]string, er
 		return nil, err
 	}
 	var found []string
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+	for line := range strings.SplitSeq(strings.TrimSpace(string(out)), "\n") {
 		f := strings.Fields(line)
 		if len(f) == 3 && f[1] == "commit" && !slices.Contains(found, f[0]) {
 			found = append(found, f[0])
@@ -76,7 +76,7 @@ func (r *Repo) trackedRefs(ctx context.Context, remoteName string) ([]trackedRef
 		return nil, err
 	}
 	var refs []trackedRef
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+	for line := range strings.SplitSeq(strings.TrimSpace(string(out)), "\n") {
 		f := strings.Fields(line)
 		if len(f) != 3 || f[1] != "commit" || checkSHA("tracking tip", f[0]) != nil || !strings.HasPrefix(f[2], prefix) {
 			continue
@@ -90,7 +90,7 @@ func (r *Repo) trackedRefs(ctx context.Context, remoteName string) ([]trackedRef
 	return refs, nil
 }
 
-func (r *Repo) RemoteBranches(ctx context.Context, remoteName string, max int) ([]string, error) {
+func (r *Repo) RemoteBranches(ctx context.Context, remoteName string, limit int) ([]string, error) {
 	if err := gitsafe.ValidRemoteName(remoteName); err != nil {
 		return nil, err
 	}
@@ -100,8 +100,8 @@ func (r *Repo) RemoteBranches(ctx context.Context, remoteName string, max int) (
 	if err != nil {
 		return nil, err
 	}
-	if len(refs) > max {
-		return nil, &TooManyRefsError{Count: len(refs), Limit: max}
+	if len(refs) > limit {
+		return nil, &TooManyRefsError{Count: len(refs), Limit: limit}
 	}
 	names := make([]string, 0, len(refs))
 	for _, ref := range refs {
@@ -240,8 +240,7 @@ func (r *Repo) writeBundle(ctx context.Context, view, tmp string, haves []string
 		if cerr := ctx.Err(); cerr != nil {
 			return 0, fmt.Errorf("git bundle: %w", cerr)
 		}
-		var ee *exec.ExitError
-		if errors.As(runErr, &ee) {
+		if ee, ok := errors.AsType[*exec.ExitError](runErr); ok {
 			return 0, &gitError{args: args, code: ee.ExitCode(), stderr: stderr.buf.String()}
 		}
 		return 0, fmt.Errorf("git bundle: %w", runErr)

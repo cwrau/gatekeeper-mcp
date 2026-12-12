@@ -61,7 +61,7 @@ func (s *Server) reserveDownload(host string) (string, string, error) {
 		slog.Warn("hostlink download dir unavailable", "host", host, "error", err)
 		return "", "", errors.New(msgDownloadFailed)
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
+	if err := os.Chmod(dir, 0o700); err != nil { //nolint:gosec // directory: owner-only rwx, the search bit is required
 		slog.Warn("hostlink download dir unavailable", "host", host, "error", err)
 		return "", "", errors.New(msgDownloadFailed)
 	}
@@ -289,7 +289,7 @@ func prepareDownloadDir(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
+	if err := os.Chmod(dir, 0o700); err != nil { //nolint:gosec // directory: owner-only rwx, the search bit is required
 		return err
 	}
 	hosts, err := os.ReadDir(dir)

@@ -226,6 +226,10 @@ func (s *Store) Hosts() []Host {
 		}
 		out = append(out, h)
 	}
+	if err := rows.Err(); err != nil {
+		s.warnLoad(err)
+		return nil
+	}
 	return out
 }
 
@@ -250,20 +254,8 @@ func (s *Store) DisableHost(name string) ([]string, error) {
 	} else if n == 0 {
 		return nil, fmt.Errorf("%w: %s", ErrNoHost, name)
 	}
-	rows, err := tx.Query(`SELECT id FROM sessions WHERE host = ? ORDER BY id`, name)
+	ids, err := queryIDs(tx, `SELECT id FROM sessions WHERE host = ? ORDER BY id`, name)
 	if err != nil {
-		return nil, err
-	}
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			_ = rows.Close()
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	if err := rows.Close(); err != nil {
 		return nil, err
 	}
 	if _, err := tx.Exec(`DELETE FROM sessions WHERE host = ?`, name); err != nil {

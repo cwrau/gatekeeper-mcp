@@ -45,7 +45,7 @@ func Resolve(pm []session.PathPair, containerPath string) (string, error) {
 }
 
 func resolveInside(pm []session.PathPair, p string) (string, error) {
-	real, err := filepath.EvalSymlinks(p)
+	resolved, err := filepath.EvalSymlinks(p)
 	if err != nil {
 		return "", fmt.Errorf("resolve %s: %w", p, err)
 	}
@@ -54,8 +54,8 @@ func resolveInside(pm []session.PathPair, p string) (string, error) {
 		if err != nil {
 			continue
 		}
-		if within(root, real) {
-			return real, nil
+		if within(root, resolved) {
+			return resolved, nil
 		}
 	}
 	return "", ErrOutside
@@ -75,11 +75,11 @@ func openRegularFile(path string) (*os.File, error) {
 	// Verify the opened file is actually a regular file by fstat on the FD
 	fi, err := f.Stat()
 	if err != nil {
-		f.Close()
+		_ = f.Close()
 		return nil, err
 	}
 	if !fi.Mode().IsRegular() {
-		f.Close()
+		_ = f.Close()
 		return nil, fmt.Errorf("not a regular file: %v", fi.Mode())
 	}
 	return f, nil
@@ -163,36 +163,36 @@ func GitDirs(pm []session.PathPair, hostRepo string) (string, string, error) {
 
 	if fi.IsDir() {
 		// Plain .git directory
-		real, err := resolveInside(pm, dotgit)
+		resolved, err := resolveInside(pm, dotgit)
 		if err != nil {
 			return "", "", err
 		}
-		commonDir, err := readCommonDir(pm, real)
+		commonDir, err := readCommonDir(pm, resolved)
 		if err != nil {
 			return "", "", err
 		}
-		return real, commonDir, nil
+		return resolved, commonDir, nil
 	}
 
 	if fi.Mode()&os.ModeSymlink != 0 {
 		// Symlinked .git: resolve it and verify it points to a directory
-		real, err := resolveInside(pm, dotgit)
+		resolved, err := resolveInside(pm, dotgit)
 		if err != nil {
 			return "", "", err
 		}
 		// After resolving the symlink, verify it points to a directory, not a gitfile
-		st, err := os.Stat(real)
+		st, err := os.Stat(resolved)
 		if err != nil {
 			return "", "", fmt.Errorf("stat resolved .git: %w", err)
 		}
 		if !st.IsDir() {
 			return "", "", errors.New("symlinked .git does not resolve to a directory")
 		}
-		commonDir, err := readCommonDir(pm, real)
+		commonDir, err := readCommonDir(pm, resolved)
 		if err != nil {
 			return "", "", err
 		}
-		return real, commonDir, nil
+		return resolved, commonDir, nil
 	}
 
 	// .git is a regular file (gitdir pointer)
@@ -236,7 +236,7 @@ func RootOf(pm []session.PathPair, hostRepo string) (string, error) {
 	if !filepath.IsAbs(hostRepo) {
 		return "", errors.New("host path must be absolute")
 	}
-	real, err := filepath.EvalSymlinks(hostRepo)
+	resolved, err := filepath.EvalSymlinks(hostRepo)
 	if err != nil {
 		return "", fmt.Errorf("resolve %s: %w", hostRepo, err)
 	}
@@ -246,7 +246,7 @@ func RootOf(pm []session.PathPair, hostRepo string) (string, error) {
 		if err != nil {
 			continue
 		}
-		if within(root, real) && len(root) > len(best) {
+		if within(root, resolved) && len(root) > len(best) {
 			best = root
 		}
 	}

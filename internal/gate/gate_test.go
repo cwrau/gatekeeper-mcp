@@ -724,9 +724,9 @@ func (a *auditPeekNotifier) Notify(_ context.Context, n approval.Notification) e
 	f, err := os.ReadFile(a.e.audit)
 	if err != nil {
 		a.seen <- "read error: " + err.Error()
-		return nil
+	} else {
+		a.seen <- string(f)
 	}
-	a.seen <- string(f)
 	return nil
 }
 

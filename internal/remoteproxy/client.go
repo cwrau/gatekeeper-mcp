@@ -140,7 +140,7 @@ func transient(code int) bool {
 func (c *Client) do(ctx context.Context, method, path string, body []byte, contentType string, timeout time.Duration) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, bytes.NewReader(body)) //nolint:gosec // BaseURL comes from the enrolled identity, checked by ValidateURL (https or loopback http); path is built from hostproto constants
 	if err != nil {
 		return nil, err
 	}
@@ -148,7 +148,7 @@ func (c *Client) do(ctx context.Context, method, path string, body []byte, conte
 		req.Header.Set("Content-Type", contentType)
 	}
 	c.Signer.Sign(req, body)
-	resp, err := c.httpc().Do(req)
+	resp, err := c.httpc().Do(req) //nolint:gosec // request URL is the ValidateURL-checked enrolled BaseURL plus a hostproto path; redirects are disabled
 	if err != nil {
 		if cerr := ctx.Err(); cerr != nil && errors.Is(cerr, context.Canceled) {
 			return nil, cerr
@@ -216,7 +216,7 @@ func retryable(err error) bool { return errors.Is(err, ErrUnreachable) }
 
 func (c *Client) getRetry(ctx context.Context, path string, tries int) ([]byte, error) {
 	var lastErr error
-	for i := 0; i < tries; i++ {
+	for i := range tries {
 		data, err := c.do(ctx, http.MethodGet, path, nil, "", orDur(c.RequestTimeout, requestTimeout))
 		if err == nil {
 			return data, nil
@@ -363,7 +363,7 @@ func (c *Client) Upload(ctx context.Context, repoID, repoURL, bundlePath string)
 		return "", errors.New("main gatekeeper sent an invalid response")
 	}
 	buf := make([]byte, min(chunk, fi.Size()))
-	for n := 0; n < chunks; n++ {
+	for n := range chunks {
 		off := int64(n) * chunk
 		size := min(chunk, fi.Size()-off)
 		if _, err := f.ReadAt(buf[:size], off); err != nil {
@@ -382,7 +382,7 @@ func (c *Client) Upload(ctx context.Context, repoID, repoURL, bundlePath string)
 func (c *Client) putChunk(ctx context.Context, uploadID string, n int, body []byte) error {
 	tries := orInt(c.GetRetries, 3)
 	var lastErr error
-	for i := 0; i < tries; i++ {
+	for i := range tries {
 		_, err := c.do(ctx, http.MethodPut, hostproto.ChunkPath(uploadID, n), body, "application/octet-stream", chunkTimeout)
 		if err == nil {
 			return nil

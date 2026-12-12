@@ -375,16 +375,7 @@ func TestExampleConfigLoads(t *testing.T) {
 	}
 }
 
-func TestTierPtr(t *testing.T) {
-	for _, tier := range []Tier{Deny, Tier0, Tier1, Tier2} {
-		p := TierPtr(tier)
-		if p == nil || *p != tier {
-			t.Fatalf("TierPtr(%v) = %v", tier, p)
-		}
-	}
-	if TierPtr(Tier1) == TierPtr(Tier1) {
-		t.Fatal("TierPtr must return distinct pointers")
-	}
+func TestHandBuiltToolRule(t *testing.T) {
 	c := &Config{Rules: []Rule{ToolRule("git_commit", Tier1)}}
 	if got := c.Evaluate(Action{Tool: "git_commit"}).Tier; got != Tier1 {
 		t.Fatalf("hand-built rule: got %v, want 1", got)

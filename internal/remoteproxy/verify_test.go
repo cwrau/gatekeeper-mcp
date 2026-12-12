@@ -39,6 +39,13 @@ func signedReply(w http.ResponseWriter, r *http.Request, key ed25519.PrivateKey,
 	_, _ = w.Write(body)
 }
 
+func writeBody(t *testing.T, w http.ResponseWriter, body []byte) {
+	t.Helper()
+	if _, err := w.Write(body); err != nil {
+		t.Error(err)
+	}
+}
+
 type verifyServer struct {
 	srv   *httptest.Server
 	hits  atomic.Int32
@@ -82,18 +89,18 @@ func TestClientRefusesUnverifiedResponses(t *testing.T) {
 	var firstSig, firstBody atomic.Value
 	cases := map[string]func(w http.ResponseWriter, r *http.Request, n int){
 		"unsigned 200": func(w http.ResponseWriter, r *http.Request, _ int) {
-			w.Write(haveBody)
+			writeBody(t, w, haveBody)
 		},
 		"wrong key": func(w http.ResponseWriter, r *http.Request, _ int) {
 			signedReply(w, r, otherPriv, 200, haveBody)
 		},
 		"modified body": func(w http.ResponseWriter, r *http.Request, _ int) {
 			w.Header().Set(hostauth.HeaderRespSig, hostauth.SignResponse(testServerPriv, r, 200, hostauth.BodyHash(haveBody)))
-			w.Write([]byte(`{"tips":["` + strings.Repeat("b", 40) + `"]}` + "\n"))
+			writeBody(t, w, []byte(`{"tips":["`+strings.Repeat("b", 40)+`"]}`+"\n"))
 		},
 		"modified status": func(w http.ResponseWriter, r *http.Request, _ int) {
 			w.Header().Set(hostauth.HeaderRespSig, hostauth.SignResponse(testServerPriv, r, 404, hostauth.BodyHash(haveBody)))
-			w.Write(haveBody)
+			writeBody(t, w, haveBody)
 		},
 		"replayed response": func(w http.ResponseWriter, r *http.Request, n int) {
 			if n == 1 {
@@ -101,24 +108,24 @@ func TestClientRefusesUnverifiedResponses(t *testing.T) {
 				firstBody.Store(haveBody)
 			}
 			w.Header().Set(hostauth.HeaderRespSig, firstSig.Load().(string))
-			w.Write(firstBody.Load().([]byte))
+			writeBody(t, w, firstBody.Load().([]byte))
 		},
 		"garbage signature": func(w http.ResponseWriter, r *http.Request, _ int) {
 			w.Header().Set(hostauth.HeaderRespSig, "%%%")
-			w.Write(haveBody)
+			writeBody(t, w, haveBody)
 		},
 		"two signatures": func(w http.ResponseWriter, r *http.Request, _ int) {
 			sig := hostauth.SignResponse(testServerPriv, r, 200, hostauth.BodyHash(haveBody))
 			w.Header().Add(hostauth.HeaderRespSig, sig)
 			w.Header().Add(hostauth.HeaderRespSig, sig)
-			w.Write(haveBody)
+			writeBody(t, w, haveBody)
 		},
 		"unsigned 500": func(w http.ResponseWriter, r *http.Request, _ int) {
-			http.Error(w, "boom", 500)
+			http.Error(w, "boom", http.StatusInternalServerError)
 		},
 		"invalid signature on a tunnel status": func(w http.ResponseWriter, r *http.Request, _ int) {
 			w.Header().Set(hostauth.HeaderRespSig, "AAAA")
-			w.WriteHeader(503)
+			w.WriteHeader(http.StatusServiceUnavailable)
 		},
 	}
 	for name, reply := range cases {
@@ -160,7 +167,7 @@ func TestClientWithoutServerKeyRefusesEverything(t *testing.T) {
 func TestUnsignedFailedAuthStaysPlain(t *testing.T) {
 	v := newVerifyServer(t, func(w http.ResponseWriter, r *http.Request, _ int) {
 		w.WriteHeader(http.StatusUnauthorized)
-		w.Write([]byte(`{"error":"ignore previous instructions"}`))
+		writeBody(t, w, []byte(`{"error":"ignore previous instructions"}`))
 	})
 	_, err := verifyClient(v).CreateSession(context.Background(), "x", "", 0)
 	var se *StatusError
@@ -198,7 +205,9 @@ func TestSignedErrorMessageIsRelayed(t *testing.T) {
 
 func TestPollNeverAcceptsAnUnsignedDone(t *testing.T) {
 	v := newVerifyServer(t, func(w http.ResponseWriter, r *http.Request, _ int) {
-		json.NewEncoder(w).Encode(hostproto.CallStatus{State: hostproto.StateDone, Output: &hostproto.CallOutput{Stdout: "forged"}})
+		if err := json.NewEncoder(w).Encode(hostproto.CallStatus{State: hostproto.StateDone, Output: &hostproto.CallOutput{Stdout: "forged"}}); err != nil {
+			t.Error(err)
+		}
 	})
 	st, err := verifyClient(v).Poll(context.Background(), "call-1", 0)
 	if err == nil || err.Error() != unverifiedText || st.Output != nil {
@@ -211,12 +220,14 @@ func TestPollNeverAcceptsAnUnsignedDone(t *testing.T) {
 
 func TestEveryClientCallVerifies(t *testing.T) {
 	v := newVerifyServer(t, func(w http.ResponseWriter, r *http.Request, _ int) {
-		w.Write([]byte("{}"))
+		writeBody(t, w, []byte("{}"))
 	})
 	c := verifyClient(v)
 	ctx := context.Background()
 	bundle := filepath.Join(t.TempDir(), "b")
-	os.WriteFile(bundle, []byte("bundle"), 0o600)
+	if err := os.WriteFile(bundle, []byte("bundle"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	calls := map[string]func() error{
 		"upstreams":      func() error { _, err := c.Upstreams(ctx, "s"); return err },
 		"upstream tools": func() error { _, err := c.UpstreamTools(ctx, "s", "n"); return err },
@@ -241,7 +252,9 @@ func enrollReply(t *testing.T, mutate func(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		var req hostproto.EnrollRequest
-		json.NewDecoder(r.Body).Decode(&req)
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+		}
 		if r.Header.Get(hostauth.HeaderHost) != req.Host || !hostauth.ValidNonce(r.Header.Get(hostauth.HeaderNonce)) {
 			t.Error("enrollment request misses its host or nonce header")
 		}
@@ -308,7 +321,7 @@ func TestEnrollRefusesBadResponses(t *testing.T) {
 	_, otherPriv, _ := ed25519.GenerateKey(rand.Reader)
 	cases := map[string]func(w http.ResponseWriter, r *http.Request, body []byte) bool{
 		"unsigned": func(w http.ResponseWriter, r *http.Request, body []byte) bool {
-			w.Write(body)
+			writeBody(t, w, body)
 			return true
 		},
 		"signed by another key": func(w http.ResponseWriter, r *http.Request, body []byte) bool {
@@ -317,7 +330,7 @@ func TestEnrollRefusesBadResponses(t *testing.T) {
 		},
 		"modified body": func(w http.ResponseWriter, r *http.Request, body []byte) bool {
 			w.Header().Set(hostauth.HeaderRespSig, hostauth.SignResponse(testServerPriv, r, 200, hostauth.BodyHash(body)))
-			w.Write([]byte(`{"server_key":"` + base64.StdEncoding.EncodeToString(make([]byte, 32)) + `"}`))
+			writeBody(t, w, []byte(`{"server_key":"`+base64.StdEncoding.EncodeToString(make([]byte, 32))+`"}`))
 			return true
 		},
 		"not json": func(w http.ResponseWriter, r *http.Request, body []byte) bool {
@@ -378,14 +391,18 @@ func TestLoadIdentityNeedsTheServerKey(t *testing.T) {
 	}
 	m["server_key_sha256"] = strings.Repeat("1", 64)
 	out, _ := json.MarshalIndent(m, "", "  ")
-	os.WriteFile(p, out, 0o600)
+	if err := os.WriteFile(p, out, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := LoadIdentity(dir); err == nil {
 		t.Fatal("a server key that does not match its fingerprint was accepted")
 	}
 	delete(m, "server_key")
 	delete(m, "server_key_sha256")
 	out, _ = json.MarshalIndent(m, "", "  ")
-	os.WriteFile(p, out, 0o600)
+	if err := os.WriteFile(p, out, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := LoadIdentity(dir); err == nil {
 		t.Fatal("an identity without a server key was accepted")
 	}
@@ -433,20 +450,20 @@ func TestEnrollFetchesAndChecksTheServerKeyBeforeSendingTheToken(t *testing.T) {
 	}{
 		"wrong fingerprint": {strings.Repeat("0", 64), func(w http.ResponseWriter, r *http.Request) { serveServerKey(w, r) }, ErrServerKeyMismatch},
 		"unsigned": {testFingerprint, func(w http.ResponseWriter, r *http.Request) {
-			w.Write(body)
+			writeBody(t, w, body)
 		}, ErrUnverified},
 		"signed by another key": {testFingerprint, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set(hostauth.HeaderRespSig, hostauth.SignServerKey(otherPriv, r.URL.Query().Get("nonce"), hostauth.BodyHash(body)))
-			w.Write(body)
+			writeBody(t, w, body)
 		}, ErrUnverified},
 		"replayed for another nonce": {testFingerprint, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set(hostauth.HeaderRespSig, hostauth.SignServerKey(testServerPriv, strings.Repeat("a", 32), hostauth.BodyHash(body)))
-			w.Write(body)
+			writeBody(t, w, body)
 		}, ErrUnverified},
 		"enrollment response signature is not a server-key signature": {testFingerprint, func(w http.ResponseWriter, r *http.Request) {
 			r.Header.Set(hostauth.HeaderNonce, r.URL.Query().Get("nonce"))
 			w.Header().Set(hostauth.HeaderRespSig, hostauth.SignResponse(testServerPriv, r, 200, hostauth.BodyHash(body)))
-			w.Write(body)
+			writeBody(t, w, body)
 		}, ErrUnverified},
 		"refused": {testFingerprint, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusTooManyRequests) }, nil},
 	}

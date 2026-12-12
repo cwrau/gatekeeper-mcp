@@ -2,6 +2,7 @@ package remotegit
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -76,7 +77,7 @@ func TestImportFetchedWritesTrackingRefsAndObjectsOnly(t *testing.T) {
 	}
 	after := runGit(t, dir, "for-each-ref", "--format=%(refname) %(objectname)")
 	var added []string
-	for _, line := range strings.Split(after, "\n") {
+	for line := range strings.SplitSeq(after, "\n") {
 		if !strings.Contains(before, line) {
 			added = append(added, strings.Fields(line)[0])
 		}
@@ -128,9 +129,9 @@ func writeBlob(t *testing.T, dir, content string) string {
 
 func rawTree(t *testing.T, dir, mode, name, id string) string {
 	t.Helper()
-	raw := make([]byte, len(id)/2)
-	for i := range raw {
-		fmt.Sscanf(id[2*i:2*i+2], "%02x", &raw[i])
+	raw, err := hex.DecodeString(id)
+	if err != nil {
+		t.Fatal(err)
 	}
 	f := filepath.Join(t.TempDir(), "tree")
 	if err := os.WriteFile(f, append([]byte(mode+" "+name+"\x00"), raw...), 0o600); err != nil {
@@ -286,7 +287,7 @@ func TestImportFetchedRefusesMoreThan1000Refs(t *testing.T) {
 	l := newLaptop(t)
 	c := commit(t, l.dir, "a.txt", "a\n", "base")
 	var tx strings.Builder
-	for i := 0; i < MaxFetchedRefs+1; i++ {
+	for i := range MaxFetchedRefs + 1 {
 		fmt.Fprintf(&tx, "create refs/heads/b%d %s\n", i, c)
 	}
 	cmd := exec.Command("git", "-C", l.dir, "update-ref", "--stdin")

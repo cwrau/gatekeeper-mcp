@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -115,9 +116,7 @@ func TestRoundTripThroughHandler(t *testing.T) {
 	}
 
 	req2, _ := http.NewRequest(http.MethodPost, srv.URL+"/remote/v1/calls?x=1&y=a%20b", bytes.NewReader(body))
-	for k, v := range req.Header {
-		req2.Header[k] = v
-	}
+	maps.Copy(req2.Header, req.Header)
 	resp, err = http.DefaultClient.Do(req2)
 	if err != nil {
 		t.Fatal(err)
@@ -254,7 +253,7 @@ func TestSkew(t *testing.T) {
 			r := httptest.NewRequest(http.MethodGet, "/x", nil)
 			s.Sign(r, nil)
 			_, err := f.v.Verify(r, nil)
-			if !errors.Is(err, tt.want) && !(tt.want == nil && err == nil) {
+			if !errors.Is(err, tt.want) && (tt.want != nil || err != nil) {
 				t.Fatalf("got %v want %v", err, tt.want)
 			}
 		})
@@ -341,7 +340,7 @@ func TestNonceCacheCap(t *testing.T) {
 		_, err := f.v.Verify(r, nil)
 		return err
 	}
-	for i := 0; i < 4; i++ {
+	for range 4 {
 		if err := send(); err != nil {
 			t.Fatal(err)
 		}
@@ -364,7 +363,7 @@ func TestNonceCacheCap(t *testing.T) {
 func TestNonceCapIsPerHost(t *testing.T) {
 	f := newFixture(t, "host-a", "host-b")
 	f.v.MaxNonces = 2
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		r := f.request(t, "host-a", http.MethodGet, "/x", nil)
 		if _, err := f.v.Verify(r, nil); err != nil {
 			t.Fatal(err)
@@ -469,15 +468,13 @@ func TestSignReplacesExistingHeaders(t *testing.T) {
 func TestConcurrentVerify(t *testing.T) {
 	f := newFixture(t, "example-host")
 	var wg sync.WaitGroup
-	for i := 0; i < 32; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 32 {
+		wg.Go(func() {
 			r := f.request(t, "example-host", http.MethodGet, "/x", nil)
 			if _, err := f.v.Verify(r, nil); err != nil {
 				t.Error(err)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 }

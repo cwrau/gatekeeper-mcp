@@ -229,7 +229,7 @@ func expandHome(p, home string) (string, bool) {
 // (`/abs/python3 /abs/script`, `/abs/tool relative/path`).
 func parseHookCommand(name, command, home string) (string, error) {
 	words := strings.Fields(command)
-	if len(words) == 0 || !(strings.HasPrefix(words[0], "/") || strings.HasPrefix(words[0], "~/")) {
+	if len(words) == 0 || (!strings.HasPrefix(words[0], "/") && !strings.HasPrefix(words[0], "~/")) {
 		return "", fmt.Errorf("%w: hook %q: the command must start with a plain absolute or ~/ path (no quotes, variables, env prefix, shell wrapper or PATH lookup)", ErrHooks, name)
 	}
 	if strings.ContainsAny(command, metaChars) {
@@ -269,8 +269,8 @@ type hookKey struct{ key, value, name, variable string }
 // splitHookKey splits hook.<name>.<variable>; name is "" for a key like hook.jobs.
 func splitHookKey(key string) (name, variable string) {
 	rest := key[len("hook."):]
-	if i := strings.LastIndex(rest, "."); i >= 0 {
-		return rest[:i], strings.ToLower(rest[i+1:])
+	if before, after, ok := strings.CutLast(rest, "."); ok {
+		return before, strings.ToLower(after)
 	}
 	return "", strings.ToLower(rest)
 }
@@ -510,7 +510,7 @@ func checkChain(what, p string, roots []string) (string, error) {
 		return "", fmt.Errorf("%w: %s %q lies inside a mapped session root", ErrHooks, what, p)
 	}
 	cur := "/"
-	for _, c := range strings.Split(strings.TrimPrefix(p, "/"), "/") {
+	for c := range strings.SplitSeq(strings.TrimPrefix(p, "/"), "/") {
 		cur = filepath.Join(cur, c)
 		fi, err := os.Lstat(cur)
 		if err != nil {
@@ -775,7 +775,7 @@ func PrePushAs(ctx context.Context, r Runner, repo Repo, name, url, branch, sha,
 	}
 	defer os.Remove(f.Name())
 	if _, err := fmt.Fprintf(f, "%s %s refs/heads/%s %s\n", sha, sha, branch, remoteTip); err != nil {
-		f.Close()
+		_ = f.Close()
 		return Result{}, fmt.Errorf("hook input: %w", osCause(err))
 	}
 	if err := f.Close(); err != nil {

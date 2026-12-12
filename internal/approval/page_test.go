@@ -114,7 +114,7 @@ func TestPostChecksOriginAgainstTheServedHost(t *testing.T) {
 func TestPostOriginCheckFollowsTheHost(t *testing.T) {
 	e := newPageEnv(t, 1000)
 	_, _, path := e.create(t, Desc{Tool: "git_push"})
-	hr := httptest.NewRequest("POST", path, strings.NewReader(approveBody("approve")))
+	hr := httptest.NewRequest(http.MethodPost, path, strings.NewReader(approveBody("approve")))
 	hr.Host = "127.0.0.1:8788"
 	hr.Header.Set("Content-Type", formType)
 	hr.Header.Set("Origin", "https://gate.example.com")
@@ -123,7 +123,7 @@ func TestPostOriginCheckFollowsTheHost(t *testing.T) {
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("public origin on the loopback host: %d", rec.Code)
 	}
-	hr = httptest.NewRequest("POST", path, strings.NewReader(approveBody("approve")))
+	hr = httptest.NewRequest(http.MethodPost, path, strings.NewReader(approveBody("approve")))
 	hr.Host = "127.0.0.1:8788"
 	hr.Header.Set("Content-Type", formType)
 	hr.Header.Set("Origin", "http://127.0.0.1:8788")
@@ -278,7 +278,7 @@ func TestPageHasNoInlineScriptStyleOrHandlers(t *testing.T) {
 func TestGetAndHeadNeverDecide(t *testing.T) {
 	e := newPageEnv(t, 1000)
 	h, secret, path := e.create(t, desc())
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		if rec := serve(e.h, getReq(path)); rec.Code != 200 {
 			t.Fatalf("GET status = %d", rec.Code)
 		}
@@ -376,7 +376,7 @@ func TestPostRejectsMalformedWithoutDeciding(t *testing.T) {
 func TestPostWithBodyReaderErrorDoesNotDecide(t *testing.T) {
 	e := newPageEnv(t, 1000)
 	_, secret, path := e.create(t, desc())
-	hr := httptest.NewRequest("POST", path, io.MultiReader(strings.NewReader("decision="), errReader{}))
+	hr := httptest.NewRequest(http.MethodPost, path, io.MultiReader(strings.NewReader("decision="), errReader{}))
 	hr.Header.Set("Content-Type", formType)
 	hr.Header.Set("Origin", "http://"+hr.Host)
 	rec := httptest.NewRecorder()
@@ -566,7 +566,7 @@ func TestRateLimitKeys(t *testing.T) {
 	t.Run("unconfigured header is ignored", func(t *testing.T) {
 		h := newH("")
 		var last int
-		for i := 0; i < 5; i++ {
+		for i := range 5 {
 			last = status(h, "192.0.2.1:1", map[string]string{"CF-Connecting-IP": strconv.Itoa(i)})
 		}
 		if last != 429 {
@@ -602,7 +602,7 @@ func TestRateLimitKeys(t *testing.T) {
 	t.Run("overlong header values keep limiter memory bounded", func(t *testing.T) {
 		l := NewRateLimiter(1000, time.Hour)
 		h := newPageEnv(t, 1).m.PageHandler(l, "CF-Connecting-IP")
-		for i := 0; i < 20; i++ {
+		for i := range 20 {
 			big := strings.Repeat("x", 100000) + strconv.Itoa(i)
 			status(h, "10.0.0.1:1", map[string]string{"CF-Connecting-IP": big})
 		}
@@ -697,7 +697,7 @@ func TestDecideAfterEndIsUniform404AndKeepsOutcome(t *testing.T) {
 
 func TestConcurrentPostsExactlyOneWins(t *testing.T) {
 	const iterations = 300
-	for i := 0; i < iterations; i++ {
+	for i := range iterations {
 		e := newPageEnv(t, 1000000)
 		h, _, path := e.create(t, desc())
 		bodies := []string{"approve", "deny", "approve", "deny"}
@@ -710,13 +710,11 @@ func TestConcurrentPostsExactlyOneWins(t *testing.T) {
 		start := make(chan struct{})
 		var wg sync.WaitGroup
 		for j, d := range bodies {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				<-start
 				rec := serve(e.h, postReq(path, approveBody(d)))
 				results[j] = outcome{rec.Code, rec.Body.String(), d}
-			}()
+			})
 		}
 		close(start)
 		wg.Wait()
@@ -808,7 +806,7 @@ func TestEndToEndOverHTTP(t *testing.T) {
 	}
 	body, err := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if err != nil || resp.StatusCode != 200 || !strings.Contains(string(body), "git_push") {
+	if err != nil || resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "git_push") {
 		t.Fatalf("get: %d %v %q", resp.StatusCode, err, body)
 	}
 	if resp.Header.Get("Content-Length") != strconv.Itoa(len(body)) {
@@ -825,7 +823,7 @@ func TestEndToEndOverHTTP(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode != 200 {
+	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("post status = %d", resp.StatusCode)
 	}
 	if res := resultOf(t, h); res.Outcome != Approved {
@@ -842,7 +840,7 @@ func TestEndToEndOverHTTP(t *testing.T) {
 	resp, err = http.DefaultClient.Do(big)
 	if err == nil {
 		resp.Body.Close()
-		if resp.StatusCode != 413 {
+		if resp.StatusCode != http.StatusRequestEntityTooLarge {
 			t.Fatalf("oversized status = %d", resp.StatusCode)
 		}
 	}
@@ -884,13 +882,11 @@ func TestRateLimiterConcurrentExactCounts(t *testing.T) {
 	var wg sync.WaitGroup
 	allowed := make([]int, keys)
 	var mu sync.Mutex
-	for g := 0; g < goroutines; g++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range goroutines {
+		wg.Go(func() {
 			local := make([]int, keys)
-			for round := 0; round < 3; round++ {
-				for k := 0; k < keys; k++ {
+			for range 3 {
+				for k := range keys {
 					if l.Allow("key-" + strconv.Itoa(k)) {
 						local[k]++
 					}
@@ -901,7 +897,7 @@ func TestRateLimiterConcurrentExactCounts(t *testing.T) {
 				allowed[k] += n
 			}
 			mu.Unlock()
-		}()
+		})
 	}
 	wg.Wait()
 	for k, n := range allowed {
@@ -913,7 +909,7 @@ func TestRateLimiterConcurrentExactCounts(t *testing.T) {
 
 func TestRateLimiterBoundedFailsClosedForNewKeys(t *testing.T) {
 	l := NewRateLimiter(1, time.Hour)
-	for i := 0; i < maxLimiterKeys; i++ {
+	for i := range maxLimiterKeys {
 		if !l.Allow("k" + strconv.Itoa(i)) {
 			t.Fatalf("key %d denied below capacity", i)
 		}
@@ -1111,7 +1107,7 @@ func TestLongValueIsChunkedCompleteAndAfterFormOrder(t *testing.T) {
 func TestChunkingNeverSplitsMarkerOrEscape(t *testing.T) {
 	in := strings.Repeat("a", 79) + "\u202e" + strings.Repeat("<", 79) + "&"
 	got := string(valueHTML(in))
-	for _, c := range strings.Split(got, "<wbr>") {
+	for c := range strings.SplitSeq(got, "<wbr>") {
 		if strings.Count(c, "⟦") != strings.Count(c, "⟧") {
 			t.Errorf("marker split across chunks: %q", c)
 		}
@@ -1172,16 +1168,16 @@ func TestRateLimitKeyHeaderListIsUsedAsGiven(t *testing.T) {
 	}
 }
 
-func cellBetween(t *testing.T, body, open, close string) string {
+func cellBetween(t *testing.T, body, start, end string) string {
 	t.Helper()
-	i := strings.Index(body, open)
+	i := strings.Index(body, start)
 	if i < 0 {
-		t.Fatalf("%q not found", open)
+		t.Fatalf("%q not found", start)
 	}
-	i += len(open)
-	j := strings.Index(body[i:], close)
+	i += len(start)
+	j := strings.Index(body[i:], end)
 	if j < 0 {
-		t.Fatalf("%q not found after %q", close, open)
+		t.Fatalf("%q not found after %q", end, start)
 	}
 	return body[i : i+j]
 }

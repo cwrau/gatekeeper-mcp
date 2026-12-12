@@ -63,11 +63,9 @@ func TestHostPendingCapCountsAcrossSessions(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
 	for i := range 2 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			_, _ = e.g.Do(ctx, hostReq(fmt.Sprintf("s%d", i), "example-host"))
-		}()
+		})
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for len(e.mgr.PendingViews()) < 2 {
@@ -148,11 +146,9 @@ func TestOneHostNeverHoldsMoreThanHalfOfTheGlobalPendingCap(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
 	for i := range 2 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			_, _ = e.g.Do(ctx, hostReq(fmt.Sprintf("s%d", i), "example-host"))
-		}()
+		})
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for len(e.mgr.PendingViews()) < 2 {

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -177,7 +178,7 @@ func TestRevokeHostCancelsApprovalsAndCallsOnRevokePerSession(t *testing.T) {
 	if views := mgr.PendingViews(); len(views) != 1 || views[0].ID != ho.ID {
 		t.Fatalf("pending = %+v, want only the other host's", views)
 	}
-	if len(got) != 2 || !(got[0] == a.ID && got[1] == b.ID || got[0] == b.ID && got[1] == a.ID) {
+	if len(got) != 2 || ((got[0] != a.ID || got[1] != b.ID) && (got[0] != b.ID || got[1] != a.ID)) {
 		t.Fatalf("OnRevoke calls = %v", got)
 	}
 	if store.Active(a.ID) || store.Active(b.ID) || !store.Active(o.ID) || !store.Active(local.ID) {
@@ -194,7 +195,7 @@ func TestPanickingOnRevokeStillRevokesHost(t *testing.T) {
 	a, _, _ := store.RegisterForHost("example-host", "a", "", 0)
 	b, _, _ := store.RegisterForHost("example-host", "b", "", 0)
 	rec := httptest.NewRecorder()
-	api.Handler().ServeHTTP(rec, httptest.NewRequest("DELETE", "/hosts/example-host", nil))
+	api.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/hosts/example-host", nil))
 	if rec.Code != 200 || store.Active(a.ID) || store.Active(b.ID) {
 		t.Fatalf("status %d", rec.Code)
 	}

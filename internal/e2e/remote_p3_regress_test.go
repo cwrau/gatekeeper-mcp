@@ -11,8 +11,8 @@ func TestRemoteP3LocalSessionUnaffected(t *testing.T) {
 	w := newP3(t, p3Opts{rcfg: cfg})
 	local := connect(t, w.s, w.register(t, w.s, "local-agent").Token)
 
-	sh(t, w.rworld.proj, "switch", "-q", "-c", "feat/local")
-	tip := w.rworld.commit(t, "local.txt")
+	sh(t, w.proj, "switch", "-q", "-c", "feat/local")
+	tip := w.commit(t, "local.txt")
 	out := mustSucceed(t, call(t, local, "git_push", pushArgs("fork", "feat/local")))
 	if strings.Contains(out.Stdout, "re-signed") {
 		t.Fatalf("a local push reported a re-sign: %+v", out)
@@ -20,13 +20,13 @@ func TestRemoteP3LocalSessionUnaffected(t *testing.T) {
 	if got := sh(t, w.forkBare, "rev-parse", "feat/local"); got != tip {
 		t.Fatalf("the local push moved the remote to %s, want exactly %s", got, tip)
 	}
-	if got := sh(t, w.rworld.proj, "rev-parse", "refs/heads/feat/local"); got != tip {
+	if got := sh(t, w.proj, "rev-parse", "refs/heads/feat/local"); got != tip {
 		t.Fatalf("local branch = %s", got)
 	}
 
 	other := w.advanceRemote(t, "feat/elsewhere", "main", "else.txt", "else\n")
 	mustSucceed(t, call(t, local, "git_fetch", map[string]any{"repo_path": "/workspace", "remote": "fork"}))
-	if got := refOf(t, w.rworld.proj, "refs/remotes/fork/feat/elsewhere"); got != other {
+	if got := refOf(t, w.proj, "refs/remotes/fork/feat/elsewhere"); got != other {
 		t.Fatalf("local fetch tracking ref = %q, want %s", got, other)
 	}
 

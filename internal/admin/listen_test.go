@@ -111,18 +111,18 @@ func TestListenExistingParentMustBePrivate(t *testing.T) {
 
 func TestListenRefusesSymlinkedParent(t *testing.T) {
 	root := t.TempDir()
-	real := filepath.Join(root, "real")
-	if err := os.Mkdir(real, 0o700); err != nil {
+	realDir := filepath.Join(root, "real")
+	if err := os.Mkdir(realDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	link := filepath.Join(root, "link")
-	if err := os.Symlink(real, link); err != nil {
+	if err := os.Symlink(realDir, link); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Listen(filepath.Join(link, "admin.sock")); err == nil || !strings.Contains(err.Error(), "symbolic link") {
 		t.Fatalf("symlinked parent err = %v", err)
 	}
-	if _, err := os.Lstat(filepath.Join(real, "admin.sock")); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Lstat(filepath.Join(realDir, "admin.sock")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("socket created through symlink: %v", err)
 	}
 }

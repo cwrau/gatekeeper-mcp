@@ -72,8 +72,7 @@ func (r *Repo) checkTreeSize(ctx context.Context, tree string) (int64, error) {
 	limit := r.cfg.maxScratch() / 2
 	maxEntries := r.cfg.maxTreeEntries()
 	out, err := r.git(ctx, runOpts{outputCap: maxTreeListing}, "ls-tree", "-r", "-t", "-l", "-z", tree)
-	var ol *outputLimitError
-	if errors.As(err, &ol) {
+	if _, ok := errors.AsType[*outputLimitError](err); ok {
 		return 0, fmt.Errorf("%w: tree has more than %d entries", ErrQuotaExceeded, maxEntries)
 	}
 	if err != nil {
@@ -81,7 +80,7 @@ func (r *Repo) checkTreeSize(ctx context.Context, tree string) (int64, error) {
 	}
 	var total, footprint int64
 	var entries int
-	for _, entry := range bytes.Split(out, []byte{0}) {
+	for entry := range bytes.SplitSeq(out, []byte{0}) {
 		meta, _, _ := bytes.Cut(entry, []byte{'\t'})
 		fields := bytes.Fields(meta)
 		if len(fields) != 4 {

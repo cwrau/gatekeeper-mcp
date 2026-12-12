@@ -14,7 +14,7 @@ import (
 
 func TestRemoteP3DownloadIsolation(t *testing.T) {
 	w := newP3(t, p3Opts{})
-	b := w.rworld.enroll(t, w.s, hostB)
+	b := w.enroll(t, w.s, hostB)
 	w.advanceRemote(t, "main", "main", "outside.bin", randomText(41, 64<<10))
 
 	st, err := w.hostFetchCall(t, w.h, w.remote, hostproto.FetchArgs{

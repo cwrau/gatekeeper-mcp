@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -66,8 +67,7 @@ type pushJob struct {
 }
 
 func (c *call) rejectErr(err error) error {
-	var pe *publicError
-	if errors.As(err, &pe) {
+	if pe, ok := errors.AsType[*publicError](err); ok {
 		return c.rejectPublic(pe.text, pe.detail)
 	}
 	return c.reject(err)
@@ -226,20 +226,14 @@ func (d *Deps) RemotePush(ctx context.Context, sess session.Session, in hostprot
 
 	factsFor := func(remoteTip string, dec policy.Decision) map[string]string {
 		f := make(map[string]string, len(base)+len(prep.facts)+4)
-		for k, v := range base {
-			f[k] = v
-		}
-		for k, v := range prep.facts {
-			f[k] = v
-		}
+		maps.Copy(f, base)
+		maps.Copy(f, prep.facts)
 		f["remote_tip"] = cmp.Or(remoteTip, noRemoteBranch)
 		return withPolicy(f, dec)
 	}
 	desc := factsFor(prep.remoteTip, dec)
 	audit := make(map[string]string, len(desc)+2)
-	for k, v := range desc {
-		audit[k] = v
-	}
+	maps.Copy(audit, desc)
 	var result PushResult
 	_, err = c.do(ctx, cfg, gate.Request{
 		Action:     a,
@@ -280,11 +274,18 @@ type pushPrep struct {
 	branches  []string
 }
 
+func tipKindError(tip, kind string, err error) error {
+	if err == nil {
+		err = fmt.Errorf("object kind %q, want commit", kind)
+	}
+	return fmt.Errorf("tip %s: %w", tip, err)
+}
+
 func (j *pushJob) tipAvailable(ctx context.Context) error {
 	repo := j.env.repo
 	kind, err := repo.ObjectKind(ctx, j.in.Tip)
 	if err != nil || kind != "commit" {
-		return public(msgTipUnavailable, fmt.Errorf("tip %s: %v", j.in.Tip, err))
+		return public(msgTipUnavailable, tipKindError(j.in.Tip, kind, err))
 	}
 	if j.bundle != "" {
 		return nil
@@ -302,8 +303,11 @@ func (j *pushJob) tipAvailable(ctx context.Context) error {
 	}
 	args = append(args, "--")
 	res, err := gitexec.RunHardened(ctx, j.d.Git, j.gr, gitexec.HardenedOpts{}, args...)
-	if err != nil || res.ExitCode != 0 {
-		return public(msgPushPrepare, fmt.Errorf("known tip check failed: %v", err))
+	if err == nil && res.ExitCode != 0 {
+		err = fmt.Errorf("git exit code %d", res.ExitCode)
+	}
+	if err != nil {
+		return public(msgPushPrepare, fmt.Errorf("known tip check failed: %w", err))
 	}
 	if strings.TrimSpace(res.Stdout) != "" {
 		return public(msgTipUnavailable, errors.New("tip is not reachable from a known tip and no upload"))
@@ -415,7 +419,7 @@ func (j *pushJob) prepare(ctx context.Context, a policy.Action) (pushPrep, error
 	}
 	prep.remoteTip = remoteTip
 	if kind, err := repo.ObjectKind(ctx, in.Tip); err != nil || kind != "commit" {
-		return prep, public(msgTipUnavailable, fmt.Errorf("tip %s: %v", in.Tip, err))
+		return prep, public(msgTipUnavailable, tipKindError(in.Tip, kind, err))
 	}
 	if prep.branches, err = j.trackedBranches(ctx, a); err != nil {
 		return prep, err
@@ -583,7 +587,7 @@ func authorLine(c scratch.PlanCommit) string {
 func authorLines(raw []byte) []string {
 	head, _, _ := bytes.Cut(raw, []byte("\n\n"))
 	var out []string
-	for _, l := range strings.Split(string(head), "\n") {
+	for l := range strings.SplitSeq(string(head), "\n") {
 		if v, ok := strings.CutPrefix(l, "author "); ok {
 			out = append(out, v)
 		}
@@ -721,7 +725,7 @@ var ruleLineRe = regexp.MustCompile(`^\s+ERROR\s+([a-z0-9][a-z0-9-]{0,39})(\s|$)
 func pushHookStderr(stderr string) string {
 	var ids []string
 	saw := false
-	for _, l := range strings.Split(stderr, "\n") {
+	for l := range strings.SplitSeq(stderr, "\n") {
 		if strings.HasPrefix(l, "remote:") || strings.HasPrefix(l, "To ") || strings.HasPrefix(l, " ! [") || strings.HasPrefix(l, "fatal:") {
 			return ""
 		}
@@ -803,7 +807,7 @@ func serverMergeSubject(msg []byte) bool {
 // and nothing from the remote: the failures that count towards the host's back-off.
 func ruleRejected(stderr string) bool {
 	saw := false
-	for _, l := range strings.Split(stderr, "\n") {
+	for l := range strings.SplitSeq(stderr, "\n") {
 		if strings.HasPrefix(l, "remote:") || strings.HasPrefix(l, "To ") || strings.HasPrefix(l, " ! [") || strings.HasPrefix(l, "fatal:") {
 			return false
 		}

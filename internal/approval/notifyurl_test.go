@@ -51,7 +51,7 @@ func TestValidateNotifyURLTemplate(t *testing.T) {
 		{"https://a.example.com/a\tb", "whitespace"},
 		{"https://a.example.com/a\nb", "whitespace"},
 		{"https://a.example.com/a\x00b", "control"},
-		{"https://a.example.com/a‮b", "control"},
+		{"https://a.example.com/a\u202eb", "control"},
 		{"agent.example.com/{id}", "http(s)"},
 		{"ftp://a.example.com/{id}", "http(s)"},
 		{"javascript:alert({id})", "http(s)"},
@@ -191,7 +191,7 @@ func mustSetTemplate(t *testing.T, m *Manager, tpl string) {
 func TestSecretRedactedWhenNotifierEchoesOnlyTheSecret(t *testing.T) {
 	for name, echo := range map[string]func(secret string) string{
 		"raw secret":     func(s string) string { return s },
-		"escaped secret": func(s string) string { return url.PathEscape(s) },
+		"escaped secret": url.PathEscape,
 	} {
 		t.Run(name, func(t *testing.T) {
 			logs := captureSlog(t)

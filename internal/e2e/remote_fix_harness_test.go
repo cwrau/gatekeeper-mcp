@@ -89,11 +89,10 @@ func treeBytes(t *testing.T, dir string) int64 {
 	t.Helper()
 	var total int64
 	_ = filepath.WalkDir(dir, func(_ string, d os.DirEntry, err error) error {
-		if err != nil || !d.Type().IsRegular() {
-			return nil
-		}
-		if info, err := d.Info(); err == nil {
-			total += info.Size()
+		if err == nil && d.Type().IsRegular() {
+			if info, ierr := d.Info(); ierr == nil {
+				total += info.Size()
+			}
 		}
 		return nil
 	})
@@ -323,13 +322,13 @@ type mitm struct {
 	matched  int
 }
 
-func newMitm(t *testing.T, target string, real ed25519.PrivateKey) *mitm {
+func newMitm(t *testing.T, target string, realKey ed25519.PrivateKey) *mitm {
 	t.Helper()
 	_, rogue, err := ed25519.GenerateKey(crand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := &mitm{target: target, rogue: rogue, real: real}
+	m := &mitm{target: target, rogue: rogue, real: realKey}
 	m.srv = httptest.NewServer(m)
 	t.Cleanup(m.srv.Close)
 	return m

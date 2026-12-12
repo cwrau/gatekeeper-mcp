@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -378,9 +379,7 @@ const (
 
 func prArgs(extra map[string]any) map[string]any {
 	m := map[string]any{"repo_path": "/workspace", "remote": "origin"}
-	for k, v := range extra {
-		m[k] = v
-	}
+	maps.Copy(m, extra)
 	return m
 }
 

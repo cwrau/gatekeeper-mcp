@@ -270,7 +270,7 @@ func init() {
 func loginOrBounce(w http.ResponseWriter, r *http.Request, target string) {
 	switch r.Header.Get("Sec-Fetch-Site") {
 	case "cross-site", "same-site":
-		render(w, "bounce", map[string]any{"Target": template.URL(target)}, false)
+		render(w, "bounce", map[string]any{"Target": target}, false)
 	default:
 		loginRedirect(w, target)
 	}

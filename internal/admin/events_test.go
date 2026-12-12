@@ -28,7 +28,7 @@ func openStream(t *testing.T, url string, hdr map[string]string) *sseStream {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	req, _ := http.NewRequestWithContext(ctx, "GET", url, nil)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	for k, v := range hdr {
 		req.Header.Set(k, v)
 	}
@@ -36,8 +36,9 @@ func openStream(t *testing.T, url string, hdr map[string]string) *sseStream {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = resp.Body.Close() })
 	s := &sseStream{resp: resp, ch: make(chan sseEvent, 1024)}
-	if resp.StatusCode == 200 {
+	if resp.StatusCode == http.StatusOK {
 		go func() {
 			defer close(s.ch)
 			sc := bufio.NewScanner(resp.Body)
@@ -62,7 +63,6 @@ func openStream(t *testing.T, url string, hdr map[string]string) *sseStream {
 			}
 		}()
 	}
-	t.Cleanup(func() { _ = resp.Body.Close() })
 	return s
 }
 
@@ -180,7 +180,7 @@ func TestEventsBadSince(t *testing.T) {
 			t.Fatal(err)
 		}
 		_ = resp.Body.Close()
-		if resp.StatusCode != 400 {
+		if resp.StatusCode != http.StatusBadRequest {
 			t.Errorf("%s: %d", q, resp.StatusCode)
 		}
 	}
@@ -205,11 +205,11 @@ func TestEventsWrongMethodAndLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = resp.Body.Close()
-	if resp.StatusCode != 405 || resp.Header.Get("Allow") != "GET" {
+	if resp.StatusCode != http.StatusMethodNotAllowed || resp.Header.Get("Allow") != "GET" {
 		t.Fatalf("%d %q", resp.StatusCode, resp.Header.Get("Allow"))
 	}
 	var streams []*sseStream
-	for i := 0; i < approval.MaxStreams; i++ {
+	for range approval.MaxStreams {
 		s := openStream(t, srv.URL+"/pending/events", nil)
 		s.next(t)
 		streams = append(streams, s)
@@ -219,14 +219,14 @@ func TestEventsWrongMethodAndLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = over.Body.Close()
-	if over.StatusCode != 503 {
+	if over.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("%d", over.StatusCode)
 	}
 	_ = streams[0].resp.Body.Close()
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		s := openStream(t, srv.URL+"/pending/events", nil)
-		if s.resp.StatusCode == 200 {
+		if s.resp.StatusCode == http.StatusOK {
 			break
 		}
 		if time.Now().After(deadline) {

@@ -184,7 +184,7 @@ func TestAdminRegisterRefusesBadInput(t *testing.T) {
 
 func TestAdminRegisterNeedsAJSONContentType(t *testing.T) {
 	a := newAdminFx(t)
-	req := httptest.NewRequest("POST", "/sessions", strings.NewReader(`{}`))
+	req := httptest.NewRequest(http.MethodPost, "/sessions", strings.NewReader(`{}`))
 	rec := httptest.NewRecorder()
 	a.h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnsupportedMediaType {
@@ -325,7 +325,7 @@ func TestAdminSetUpstreamsOnAnExpiredSessionIs404(t *testing.T) {
 	id, _ := a.register("aoe:one", `,"expires_in":"1h"`)
 	a.store.Now = func() time.Time { return time.Now().Add(2 * time.Hour) }
 	adm := &Admin{Store: a.store, Link: a.link, Forbidden: DefaultForbidden(a.dir, ""), Now: a.store.Now}
-	req := httptest.NewRequest("PUT", "/sessions/"+id+"/upstreams", strings.NewReader(`{"names":[]}`))
+	req := httptest.NewRequest(http.MethodPut, "/sessions/"+id+"/upstreams", strings.NewReader(`{"names":[]}`))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	adm.Handler().ServeHTTP(rec, req)

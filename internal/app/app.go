@@ -478,13 +478,11 @@ func shutdown(servers []*http.Server, timeout time.Duration) error {
 	errs := make([]error, len(servers))
 	var wg sync.WaitGroup
 	for i, s := range servers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			if err := s.Shutdown(ctx); err != nil {
 				errs[i] = errors.Join(fmt.Errorf("shutdown: %w", err), s.Close())
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	return errors.Join(errs...)

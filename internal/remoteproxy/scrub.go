@@ -10,9 +10,9 @@ import (
 )
 
 const (
-	hostPathToken = "<host path>"
-	maxErrorRunes = 500
-	worktreeMark  = "\x01WT\x01"
+	hostPathPlaceholder = "<host path>"
+	maxErrorRunes       = 500
+	worktreeMark        = "\x01WT\x01"
 )
 
 type rootMap struct{ host, container string }
@@ -55,7 +55,7 @@ func mapToken(maps []rootMap, tok string) string {
 			return m.container + strings.TrimPrefix(clean, m.host)
 		}
 	}
-	return hostPathToken
+	return hostPathPlaceholder
 }
 
 func Scrub(pm []session.PathPair, workTree, s string) string {
@@ -80,7 +80,7 @@ func Scrub(pm []session.PathPair, workTree, s string) string {
 				j++
 			}
 			if tilde {
-				b.WriteString(hostPathToken)
+				b.WriteString(hostPathPlaceholder)
 			} else {
 				b.WriteString(mapToken(maps, s[i:j]))
 			}

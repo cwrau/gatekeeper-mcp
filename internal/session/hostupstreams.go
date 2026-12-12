@@ -147,28 +147,8 @@ func (s *Store) SetHostUpstreams(host string, defs map[string]StoredUpstream) (m
 			return nil, err
 		}
 	}
-	rows, err := tx.Query(
-		`SELECT id, upstream_names FROM sessions WHERE host = ? AND upstream_names != '' AND (expires_at IS NULL OR expires_at > ?) ORDER BY id`,
-		host, now,
-	)
+	requested, err := requestedUpstreamNames(tx, host, now)
 	if err != nil {
-		return nil, err
-	}
-	requested := map[string][]string{}
-	for rows.Next() {
-		var id, raw string
-		if err := rows.Scan(&id, &raw); err != nil {
-			_ = rows.Close()
-			return nil, err
-		}
-		names, err := decodeNames(raw)
-		if err != nil {
-			_ = rows.Close()
-			return nil, err
-		}
-		requested[id] = names
-	}
-	if err := rows.Close(); err != nil {
 		return nil, err
 	}
 	affected := make(map[string]map[string]string, len(requested))
@@ -190,6 +170,33 @@ func (s *Store) SetHostUpstreams(host string, defs map[string]StoredUpstream) (m
 		return nil, err
 	}
 	return affected, nil
+}
+
+func requestedUpstreamNames(q querier, host string, now int64) (map[string][]string, error) {
+	rows, err := q.Query(
+		`SELECT id, upstream_names FROM sessions WHERE host = ? AND upstream_names != '' AND (expires_at IS NULL OR expires_at > ?) ORDER BY id`,
+		host, now,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	requested := map[string][]string{}
+	for rows.Next() {
+		var id, raw string
+		if err := rows.Scan(&id, &raw); err != nil {
+			return nil, err
+		}
+		names, err := decodeNames(raw)
+		if err != nil {
+			return nil, err
+		}
+		requested[id] = names
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return requested, nil
 }
 
 func (s *Store) HostUpstreams(host string) ([]StoredUpstream, error) {

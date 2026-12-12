@@ -185,9 +185,9 @@ func validApprovalID(id string) bool {
 	if len(id) != idLen {
 		return false
 	}
-	for i := 0; i < len(id); i++ {
+	for i := range len(id) {
 		c := id[i]
-		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
 			return false
 		}
 	}
@@ -197,17 +197,17 @@ func validApprovalID(id string) bool {
 func validEnrollID(id string) bool { return len(id) == enrollIDLen && validHex(id) }
 
 func validHex(s string) bool {
-	for i := 0; i < len(s); i++ {
+	for i := range len(s) {
 		c := s[i]
-		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
 			return false
 		}
 	}
 	return true
 }
 
-func randToken(n int) []byte {
-	b := make([]byte, n)
+func randToken() []byte {
+	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
 		panic(err)
 	}
@@ -227,7 +227,7 @@ func (s *Server) originOK(r *http.Request) bool {
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		if rec := recover(); rec != nil {
-			if rec == http.ErrAbortHandler {
+			if rec == http.ErrAbortHandler { //nolint:errorlint // recover() value, not a wrapped error; net/http compares it the same way
 				panic(rec)
 			}
 			slog.Error("web handler panicked")
@@ -311,9 +311,9 @@ func (s *Server) routeEnroll(w http.ResponseWriter, r *http.Request, rest string
 }
 
 func (s *Server) newSession(cred string) (string, *webSession) {
-	tok := base64.RawURLEncoding.EncodeToString(randToken(32))
+	tok := base64.RawURLEncoding.EncodeToString(randToken())
 	now := s.now()
-	ws := &webSession{cred: cred, created: now, seen: now, csrf: base64.RawURLEncoding.EncodeToString(randToken(32))}
+	ws := &webSession{cred: cred, created: now, seen: now, csrf: base64.RawURLEncoding.EncodeToString(randToken())}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sweepLocked(now)
@@ -404,8 +404,7 @@ func readBody(w http.ResponseWriter, r *http.Request, wantType string, limit int
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	if err != nil {
-		var tooBig *http.MaxBytesError
-		if errors.As(err, &tooBig) {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			plain(w, http.StatusRequestEntityTooLarge, "request too large")
 			return nil, false
 		}

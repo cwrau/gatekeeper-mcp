@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -92,11 +91,6 @@ func newP3(t *testing.T, o p3Opts) *p3w {
 func (w *p3w) push(t *testing.T, branch string) *mcp.CallToolResult {
 	t.Helper()
 	return toolDo(t, w.cs, "git_push", map[string]any{"repo_path": "/workspace", "remote": "origin", "branch": branch})
-}
-
-func (w *p3w) pushForce(t *testing.T, branch string) *mcp.CallToolResult {
-	t.Helper()
-	return toolDo(t, w.cs, "git_push", map[string]any{"repo_path": "/workspace", "remote": "origin", "branch": branch, "force": true})
 }
 
 func (w *p3w) pushAsync(branch string, force bool) <-chan callResult {
@@ -386,9 +380,9 @@ func (m *p3mitm) resetChunks() {
 	m.chunks = nil
 }
 
-func newP3Mitm(t *testing.T, target string, real ed25519.PrivateKey) *p3mitm {
+func newP3Mitm(t *testing.T, target string, realKey ed25519.PrivateKey) *p3mitm {
 	t.Helper()
-	m := &p3mitm{target: target, real: real}
+	m := &p3mitm{target: target, real: realKey}
 	m.srv = httptest.NewServer(m)
 	t.Cleanup(m.srv.Close)
 	return m
@@ -490,10 +484,6 @@ func isChunkGet(r *http.Request) bool {
 	return r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/downloads/")
 }
 
-func isCallPost(r *http.Request) bool {
-	return r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/calls")
-}
-
 func isPollGet(r *http.Request) bool {
 	return r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/calls/")
 }
@@ -546,12 +536,4 @@ func (w *p3w) scratchWorktreeFiles(t *testing.T) []string {
 
 func (w *p3w) downloadsDir() string {
 	return filepath.Join(w.stateDir, "hostlink", "downloads")
-}
-
-func (w *p3w) gitOut(t *testing.T, repo string, args ...string) string {
-	t.Helper()
-	cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
-	cmd.Env = gitEnv()
-	out, _ := cmd.CombinedOutput()
-	return strings.TrimSpace(string(out))
 }

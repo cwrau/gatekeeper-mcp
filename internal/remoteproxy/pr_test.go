@@ -65,7 +65,9 @@ func TestPRRemoteDefaultsToOriginAndHonoursTheName(t *testing.T) {
 		t.Fatal(err)
 	}
 	var a hostproto.PRCommentArgs
-	json.Unmarshal(r.lastCall().Args, &a)
+	if err := json.Unmarshal(r.lastCall().Args, &a); err != nil {
+		t.Fatal(err)
+	}
 	if a.Remote != "origin" || a.RepoURL != "https://github.com/example-org/example-repo.git" || a.Number != 3 || a.Body != "hi" {
 		t.Fatalf("args = %+v", a)
 	}
@@ -73,7 +75,9 @@ func TestPRRemoteDefaultsToOriginAndHonoursTheName(t *testing.T) {
 	if _, err := r.c.PRComment(context.Background(), r.sess, in); err != nil {
 		t.Fatal(err)
 	}
-	json.Unmarshal(r.lastCall().Args, &a)
+	if err := json.Unmarshal(r.lastCall().Args, &a); err != nil {
+		t.Fatal(err)
+	}
 	if a.Remote != "fork" || a.RepoURL != "github.com:example-fork/example-repo.git" {
 		t.Fatalf("args = %+v", a)
 	}
@@ -90,7 +94,9 @@ func TestPRMergeRelaysMethodAndOutput(t *testing.T) {
 		t.Fatalf("out=%q err=%v", out, err)
 	}
 	var a hostproto.PRMergeArgs
-	json.Unmarshal(r.lastCall().Args, &a)
+	if err := json.Unmarshal(r.lastCall().Args, &a); err != nil {
+		t.Fatal(err)
+	}
 	if r.lastCall().Tool != "pr_merge" || a.Method != "squash" || a.Number != 9 {
 		t.Fatalf("args = %+v", a)
 	}
@@ -198,7 +204,9 @@ func TestPRHostileRepoConfigExecutesNothing(t *testing.T) {
 	runGit(t, r.repo, "config", "credential.helper", "!touch "+marker)
 	hook := filepath.Join(r.repo, ".git", "hooks", "reference-transaction")
 	writeFile(t, hook, "#!/bin/sh\ntouch "+marker+"\n")
-	os.Chmod(hook, 0o755)
+	if err := os.Chmod(hook, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	_, err := r.c.PRCreate(context.Background(), r.sess, createInput())
 	if err == nil {
 		t.Fatal("hostile config accepted")

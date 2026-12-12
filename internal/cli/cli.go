@@ -220,7 +220,7 @@ func ConfigPath(flagValue string, getenv func(string) string) (string, error) {
 	if flagValue != "" {
 		return flagValue, nil
 	}
-	p, from := "", ""
+	var p, from string
 	if dir := getenv("XDG_CONFIG_HOME"); dir != "" {
 		p, from = filepath.Join(dir, "gatekeeper", "config.yaml"), "$XDG_CONFIG_HOME"
 	} else if home := getenv("HOME"); home != "" {
@@ -271,7 +271,7 @@ func validID(id string) bool {
 		return false
 	}
 	for _, c := range id {
-		if !('0' <= c && c <= '9' || 'a' <= c && c <= 'f') {
+		if ('0' > c || c > '9') && ('a' > c || c > 'f') {
 			return false
 		}
 	}
@@ -460,7 +460,7 @@ func displaySafe(s string) string {
 const maxUpstreamInput = 64 << 10
 
 func readDefinitions(cmd, file string, env Env) (map[string]json.RawMessage, error) {
-	var src io.Reader = env.Stdin
+	var src = env.Stdin
 	if file != "-" {
 		f, err := os.Open(file)
 		if err != nil {

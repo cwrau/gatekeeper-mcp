@@ -486,7 +486,7 @@ func (r *Repo) knownTips(ctx context.Context) (tips, all []string, err error) {
 		return nil, nil, err
 	}
 	var ordered []string
-	for _, ref := range strings.Fields(string(out)) {
+	for ref := range strings.FieldsSeq(string(out)) {
 		sha := strings.TrimPrefix(ref, "refs/known/")
 		if checkSHA("known ref", sha) == nil {
 			ordered = append(ordered, sha)
@@ -500,7 +500,7 @@ func (r *Repo) knownTips(ctx context.Context) (tips, all []string, err error) {
 		return nil, nil, err
 	}
 	keep := map[string]bool{}
-	for _, sha := range strings.Fields(string(ind)) {
+	for sha := range strings.FieldsSeq(string(ind)) {
 		keep[sha] = true
 	}
 	for _, sha := range ordered {
@@ -539,8 +539,7 @@ func (r *Repo) ObjectKind(ctx context.Context, sha string) (string, error) {
 	}
 	out, err := r.git(ctx, runOpts{}, "cat-file", "-t", sha)
 	if err != nil {
-		var ge *gitError
-		if errors.As(err, &ge) {
+		if _, ok := errors.AsType[*gitError](err); ok {
 			return "", fmt.Errorf("%w: %s", ErrNotFound, sha)
 		}
 		return "", err

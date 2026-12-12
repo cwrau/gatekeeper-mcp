@@ -43,7 +43,7 @@ type Plan struct {
 	Recreated int
 }
 
-func (r *Repo) Plan(ctx context.Context, tip string, known []string, isSigned func(sha string) bool, max int) (Plan, error) {
+func (r *Repo) Plan(ctx context.Context, tip string, known []string, isSigned func(sha string) bool, limit int) (Plan, error) {
 	if err := checkSHA("tip", tip); err != nil {
 		return Plan{}, err
 	}
@@ -74,7 +74,7 @@ func (r *Repo) Plan(ctx context.Context, tip string, known []string, isSigned fu
 		return Plan{}, incompleteHistory(err)
 	}
 	var order []string
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+	for line := range strings.SplitSeq(strings.TrimSpace(string(out)), "\n") {
 		if line == "" {
 			continue
 		}
@@ -117,15 +117,14 @@ func (r *Repo) Plan(ctx context.Context, tip string, known []string, isSigned fu
 		}
 		plan.Commits = append(plan.Commits, c)
 	}
-	if plan.Recreated > max {
-		return Plan{}, fmt.Errorf("%w: %d commits would be re-created, limit is %d", ErrTooManyResign, plan.Recreated, max)
+	if plan.Recreated > limit {
+		return Plan{}, fmt.Errorf("%w: %d commits would be re-created, limit is %d", ErrTooManyResign, plan.Recreated, limit)
 	}
 	return plan, nil
 }
 
 func incompleteHistory(err error) error {
-	var ge *gitError
-	if errors.As(err, &ge) {
+	if _, ok := errors.AsType[*gitError](err); ok {
 		return fmt.Errorf("%w: history is incomplete: %w", ErrNotFound, err)
 	}
 	return err
@@ -171,7 +170,7 @@ func parseCommit(sha string, raw []byte) (PlanCommit, error) {
 		c.Message = msg
 	}
 	var author []string
-	for _, line := range strings.Split(string(head), "\n") {
+	for line := range strings.SplitSeq(string(head), "\n") {
 		if strings.HasPrefix(line, " ") {
 			continue
 		}

@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -138,9 +139,9 @@ func inputErr(format string, a ...any) error {
 }
 
 // checkLen bounds a field before any validator echoes it into an error or the audit log.
-func checkLen(field, s string, max int) error {
-	if len(s) > max {
-		return inputErr("%s is longer than %d bytes", field, max)
+func checkLen(field, s string, limit int) error {
+	if len(s) > limit {
+		return inputErr("%s is longer than %d bytes", field, limit)
 	}
 	return nil
 }
@@ -485,9 +486,7 @@ func policyFacts(dec policy.Decision) map[string]string {
 }
 
 func withPolicy(facts map[string]string, dec policy.Decision) map[string]string {
-	for k, v := range policyFacts(dec) {
-		facts[k] = v
-	}
+	maps.Copy(facts, policyFacts(dec))
 	return facts
 }
 
@@ -828,7 +827,7 @@ func toAgentIn(sess session.Session, workTree string, err error, also ...error) 
 	return &agentError{msg: containerizeIn(sess, workTree, err.Error()), causes: causes}
 }
 
-const hostPathToken = "<host path>"
+const hostPathPlaceholder = "<host path>"
 
 type hostMapping struct{ host, container string }
 
@@ -889,7 +888,7 @@ func tokenStart(s string, i int) bool {
 // replaceAbsPaths replaces every absolute-path token (a word-starting '/'
 // followed by a name byte) and every home-relative token (a word-starting '~'
 // followed by '/' or ending the token, as gitexec writes $HOME) with its
-// mapped container form, or hostPathToken when it is outside the mapped roots.
+// mapped container form, or hostPathPlaceholder when it is outside the mapped roots.
 func replaceAbsPaths(s string, maps []hostMapping, home string) string {
 	var b strings.Builder
 	for i := 0; i < len(s); {
@@ -900,7 +899,7 @@ func replaceAbsPaths(s string, maps []hostMapping, home string) string {
 			for j < len(s) && !pathEnd(s[j]) {
 				j++
 			}
-			repl := hostPathToken
+			repl := hostPathPlaceholder
 			if tilde && filepath.IsAbs(home) {
 				if m, ok := mapHost(maps, filepath.Clean(home+s[i+1:j])); ok {
 					repl = m
@@ -969,7 +968,7 @@ func containerizeIn(sess session.Session, workTree, s string) string {
 	slices.SortStableFunc(backstop, func(a, b string) int { return len(b) - len(a) })
 	for _, p := range backstop {
 		if p != "/" {
-			s = replaceRoot(s, p, hostPathToken, true)
+			s = replaceRoot(s, p, hostPathPlaceholder, true)
 		}
 	}
 	for i, m := range maps {

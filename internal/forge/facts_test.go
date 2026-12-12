@@ -166,7 +166,7 @@ func TestRepoFactsCacheTTLAndForget(t *testing.T) {
 	g := newTestGatherer(r)
 	g.Now = func() time.Time { return now }
 	info := remote.Info{Host: "github.com", Path: "example-user/example-repo"}
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		if _, err := g.Repo(context.Background(), info); err != nil {
 			t.Fatal(err)
 		}
@@ -328,14 +328,12 @@ func TestGatherSerializesConcurrentCallsSafely(t *testing.T) {
 	g := newTestGatherer(r)
 	info := remote.Info{Host: "github.com", Path: "example-user/example-repo"}
 	var wg sync.WaitGroup
-	for i := 0; i < 16; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 16 {
+		wg.Go(func() {
 			if _, err := g.Repo(context.Background(), info); err != nil {
 				t.Error(err)
 			}
-		}()
+		})
 	}
 	wg.Wait() // run with -race
 }
@@ -354,7 +352,7 @@ func TestFailedLookupsAreCachedAsFailures(t *testing.T) {
 	g.Now = func() time.Time { return now }
 	info := remote.Info{Host: "github.com", Path: "example-user/example-repo"}
 	ctx := context.Background()
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if _, err := g.Repo(ctx, info); err == nil || !strings.Contains(err.Error(), "502") {
 			t.Fatalf("repo lookup %d: %v", i, err)
 		}
@@ -408,13 +406,13 @@ func TestUncachedLookupsAreRateLimited(t *testing.T) {
 	info := func(i int) remote.Info {
 		return remote.Info{Host: "github.com", Path: fmt.Sprintf("example-user/repo-%d", i)}
 	}
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if _, err := g.Repo(ctx, info(i)); err != nil {
 			t.Fatalf("lookup %d within the burst: %v", i, err)
 		}
 	}
 	// Cached hits do not consume tokens.
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		if _, err := g.Repo(ctx, info(0)); err != nil {
 			t.Fatalf("cached hit %d: %v", i, err)
 		}
@@ -442,7 +440,7 @@ func TestDefaultLookupBudget(t *testing.T) {
 	g := newTestGatherer(r)
 	g.Now = func() time.Time { return now }
 	n := 0
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		if _, err := g.Repo(context.Background(), remote.Info{Host: "github.com", Path: fmt.Sprintf("example-user/r%d", i)}); err == nil {
 			n++
 		}
@@ -609,10 +607,10 @@ func TestForgeDetectionRemembersAHostWithoutLoginFor60Seconds(t *testing.T) {
 	}
 }
 
-func failingForgeGatherer(t *testing.T, cap int) (*Gatherer, *time.Time) {
+func failingForgeGatherer(t *testing.T, limit int) (*Gatherer, *time.Time) {
 	t.Helper()
 	old := maxCacheEntries
-	maxCacheEntries = cap
+	maxCacheEntries = limit
 	t.Cleanup(func() { maxCacheEntries = old })
 	r := &scriptRunner{err: map[string]error{
 		"gh auth status":   errors.New("exit 1"),
@@ -626,7 +624,7 @@ func failingForgeGatherer(t *testing.T, cap int) (*Gatherer, *time.Time) {
 
 func TestForgeNegativeCacheIsCappedAndEvictsTheOldest(t *testing.T) {
 	g, now := failingForgeGatherer(t, 8)
-	for i := 0; i < 20; i++ {
+	for i := range 20 {
 		*now = now.Add(time.Second)
 		if _, err := g.Forge(context.Background(), fmt.Sprintf("h%02d.example.test", i)); err == nil {
 			t.Fatal("want a failure")
@@ -645,7 +643,7 @@ func TestForgeNegativeCacheIsCappedAndEvictsTheOldest(t *testing.T) {
 
 func TestForgeNegativeCacheDropsExpiredEntriesOnPut(t *testing.T) {
 	g, now := failingForgeGatherer(t, 4096)
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		if _, err := g.Forge(context.Background(), fmt.Sprintf("h%02d.example.test", i)); err == nil {
 			t.Fatal("want a failure")
 		}

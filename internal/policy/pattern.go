@@ -36,11 +36,11 @@ func CompilePattern(src string) (Pattern, error) {
 		return Pattern{}, errors.New("pattern is not valid UTF-8")
 	}
 	if _, err := regexp.Compile(src); err != nil {
-		return Pattern{}, fmt.Errorf("invalid pattern %q: %v", src, err)
+		return Pattern{}, fmt.Errorf("invalid pattern %q: %w", src, err)
 	}
 	re, err := regexp.Compile("(?s)^(?:" + src + ")$")
 	if err != nil {
-		return Pattern{}, fmt.Errorf("invalid pattern %q: %v", src, err)
+		return Pattern{}, fmt.Errorf("invalid pattern %q: %w", src, err)
 	}
 	return Pattern{src: src, re: re}, nil
 }

@@ -716,15 +716,13 @@ func TestConcurrentRealFetchesSameRepo(t *testing.T) {
 	errs := make(chan error, len(names))
 	var wg sync.WaitGroup
 	for _, n := range names {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			res, err := Fetch(c, OSRunner{}, repo, bare, n)
 			if err == nil && res.ExitCode != 0 {
 				err = fmt.Errorf("fetch %s exit %d: %s", n, res.ExitCode, res.Stderr)
 			}
 			errs <- err
-		}()
+		})
 	}
 	wg.Wait()
 	close(errs)
@@ -1522,7 +1520,7 @@ func TestRepoPathsMustBeAbsoluteAndClean(t *testing.T) {
 	base := plainRepo(t)
 	for _, mut := range []func(*Repo){
 		func(r *Repo) { r.WorkTree = "rel" },
-		func(r *Repo) { r.GitDir = r.GitDir + "/../.git" },
+		func(r *Repo) { r.GitDir += "/../.git" },
 		func(r *Repo) { r.CommonDir = "" },
 	} {
 		repo := base
@@ -2027,10 +2025,10 @@ func TestScrub(t *testing.T) {
 		t.Errorf("root home / relative path: %q", got)
 	}
 
-	real := resolved(t, t.TempDir())
+	target := resolved(t, t.TempDir())
 	alias := filepath.Join(resolved(t, t.TempDir()), "alias")
-	mustSymlink(t, real, alias)
-	if got := (Repo{WorkTree: alias}).Scrub(real + "/f " + alias + "/g"); got != "<worktree>/f <worktree>/g" {
+	mustSymlink(t, target, alias)
+	if got := (Repo{WorkTree: alias}).Scrub(target + "/f " + alias + "/g"); got != "<worktree>/f <worktree>/g" {
 		t.Errorf("symlink-resolved variant: %q", got)
 	}
 }

@@ -206,7 +206,7 @@ func TestAuthFailuresAreIdentical(t *testing.T) {
 	path := hostproto.PathSessions
 
 	signed := func(mod func(*http.Request, *hostauth.Signer)) *httptest.ResponseRecorder {
-		req := httptest.NewRequest("POST", path, bytes.NewReader(body))
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
 		s := e.signer
 		mod(req, &s)
 		s.Sign(req, body)
@@ -214,24 +214,24 @@ func TestAuthFailuresAreIdentical(t *testing.T) {
 		e.srv.ServeHTTP(rec, req)
 		return rec
 	}
-	replay := httptest.NewRequest("POST", path, bytes.NewReader(body))
+	replay := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
 	e.signer.Sign(replay, body)
 	first := httptest.NewRecorder()
 	e.srv.ServeHTTP(first, replay)
 	if first.Code != http.StatusCreated {
 		t.Fatalf("first: %d %s", first.Code, first.Body)
 	}
-	replay2 := httptest.NewRequest("POST", path, bytes.NewReader(body))
+	replay2 := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
 	replay2.Header = replay.Header.Clone()
 	replayed := httptest.NewRecorder()
 	e.srv.ServeHTTP(replayed, replay2)
 
-	tampered := httptest.NewRequest("POST", path, bytes.NewReader(append(append([]byte{}, body...), ' ')))
+	tampered := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(append(append([]byte{}, body...), ' ')))
 	e.signer.Sign(tampered, body)
 	tamperedRec := httptest.NewRecorder()
 	e.srv.ServeHTTP(tamperedRec, tampered)
 
-	unsigned := httptest.NewRequest("POST", path, bytes.NewReader(body))
+	unsigned := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
 	unsignedRec := httptest.NewRecorder()
 	e.srv.ServeHTTP(unsignedRec, unsigned)
 
@@ -317,7 +317,7 @@ func TestEnrollRateLimits(t *testing.T) {
 	e := newEnv(t, nil)
 	pub := newKey(t).Public().(ed25519.PublicKey)
 	try := func(ip, host string) int {
-		req := httptest.NewRequest("POST", hostproto.PathEnroll, bytes.NewReader(mustJSON(t, hostproto.EnrollRequest{Host: host, Token: "x", PubKey: base64.StdEncoding.EncodeToString(pub)})))
+		req := httptest.NewRequest(http.MethodPost, hostproto.PathEnroll, bytes.NewReader(mustJSON(t, hostproto.EnrollRequest{Host: host, Token: "x", PubKey: base64.StdEncoding.EncodeToString(pub)})))
 		withEnrollHeaders(req, host)
 		req.RemoteAddr = ip + ":1"
 		rec := httptest.NewRecorder()
@@ -357,7 +357,7 @@ func TestClientIPHeader(t *testing.T) {
 	n := 0
 	try := func(ip string) int {
 		n++
-		req := httptest.NewRequest("POST", hostproto.PathEnroll, strings.NewReader(`{"host":"h`+strconv.Itoa(n)+`","token":"t","pub_key":"`+base64.StdEncoding.EncodeToString(make([]byte, 32))+`"}`))
+		req := httptest.NewRequest(http.MethodPost, hostproto.PathEnroll, strings.NewReader(`{"host":"h`+strconv.Itoa(n)+`","token":"t","pub_key":"`+base64.StdEncoding.EncodeToString(make([]byte, 32))+`"}`))
 		req.Header.Set("CF-Connecting-IP", ip)
 		withEnrollHeaders(req, "h"+strconv.Itoa(n))
 		rec := httptest.NewRecorder()
@@ -1016,7 +1016,8 @@ func TestUnauthenticatedChunkIsNotBuffered(t *testing.T) {
 func TestRateLimiter(t *testing.T) {
 	c := &clock{t: time.Unix(1, 0)}
 	l := newBucketLimiter(2, time.Second, 2, c.Now)
-	if !l.allow("a") || !l.allow("a") || l.allow("a") {
+	first, second, third := l.allow("a"), l.allow("a"), l.allow("a")
+	if !first || !second || third {
 		t.Fatal("burst of 2 expected")
 	}
 	c.add(1500 * time.Millisecond)

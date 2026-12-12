@@ -164,7 +164,11 @@ func TestDecisionReportsConsultedFactsAndFourEyes(t *testing.T) {
 	if m.FourEyes {
 		t.Error("rule four_eyes: false must override the default")
 	}
-	off := loadV2(t, "\nfour_eyes: false"+sampleV2[strings.Index(sampleV2, "\nversion"):])
+	_, rest, ok := strings.Cut(sampleV2, "\nversion")
+	if !ok {
+		t.Fatal("sampleV2 has no version line")
+	}
+	off := loadV2(t, "\nfour_eyes: false\nversion"+rest)
 	if off.Evaluate(Action{Tool: "pr_comment"}).FourEyes {
 		t.Error("top-level four_eyes: false must be the default")
 	}

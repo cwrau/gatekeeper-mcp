@@ -134,7 +134,7 @@ func trackingRefs(ctx context.Context, r gitexec.Runner, repo gitexec.Repo, pref
 		return nil, err
 	}
 	refs := map[string]trackingRef{}
-	for _, line := range strings.Split(out, "\n") {
+	for line := range strings.SplitSeq(out, "\n") {
 		f := strings.Fields(line)
 		if len(f) != 3 || !strings.HasPrefix(f[0], prefix) {
 			continue

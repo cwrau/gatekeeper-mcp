@@ -434,9 +434,7 @@ func TestConcurrentDecideWaitRaceYieldsOneResult(t *testing.T) {
 	}
 	var wg sync.WaitGroup
 	for w := range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for i := w; i < iterations; i += workers {
 				m := NewManager(time.Duration(1+i%3)*time.Millisecond, "https://g", nil)
 				h := m.Create("s", 2, desc())
@@ -498,7 +496,7 @@ func TestConcurrentDecideWaitRaceYieldsOneResult(t *testing.T) {
 					canceled.Add(1)
 				}
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	failures.Range(func(k, v any) bool {
@@ -519,11 +517,9 @@ func TestConcurrentDecidersExactlyOneWins(t *testing.T) {
 		errs := make([]error, deciders)
 		var wg sync.WaitGroup
 		for i := range deciders {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				errs[i] = m.DecideID(h.ID, i%2 == 0, fmt.Sprintf("ch%d", i))
-			}()
+			})
 		}
 		wg.Wait()
 		winner := -1
@@ -628,7 +624,7 @@ func TestSecretOnlyInNotificationURL(t *testing.T) {
 
 	var allText strings.Builder
 	record := func(v any) {
-		allText.WriteString(fmt.Sprintf("%v|%+v|%#v|", v, v, v))
+		fmt.Fprintf(&allText, "%v|%+v|%#v|", v, v, v)
 		b, err := json.Marshal(v)
 		if err != nil {
 			t.Fatal(err)
@@ -640,7 +636,7 @@ func TestSecretOnlyInNotificationURL(t *testing.T) {
 	}
 	for _, h := range handles {
 		record(h.ID)
-		allText.WriteString(fmt.Sprintf("%+v", h))
+		fmt.Fprintf(&allText, "%+v", h)
 	}
 
 	var errTexts []string
@@ -782,7 +778,7 @@ func TestSummarizeSanitizesAttackerControlledValues(t *testing.T) {
 		Tool: "git_push\nTOOL",
 		Facts: map[string]string{
 			"subject":          hostile,
-			"evil\nkey=\"x\" ": "v",
+			"evil\nkey=\"x\" ": "v", //nolint:gocritic // the newline and trailing space in the key are the hostile input under test
 			"quote":            `a" other="forged`,
 		},
 	}

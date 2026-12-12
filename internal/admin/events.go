@@ -83,7 +83,7 @@ func (a *API) events(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		_ = rc.SetWriteDeadline(time.Now().Add(streamWriteTimeout))
-		if _, err := fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", id, kind, data); err != nil {
+		if _, err := fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", id, kind, data); err != nil { //nolint:gosec // text/event-stream, not HTML: kind is a fixed internal constant and data is single-line JSON
 			return err
 		}
 		return rc.Flush()

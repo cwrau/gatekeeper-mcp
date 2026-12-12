@@ -284,8 +284,7 @@ func (g *Gatherer) Forge(ctx context.Context, host string) (string, error) {
 // CLIs wrap long lines). Anything else, such as an API error with an expired token, a missing
 // binary or an unexpected message, is not a missing login.
 func saysNotLoggedIn(err error, phrase string) bool {
-	var ee *exec.ExitError
-	if !errors.As(err, &ee) {
+	if _, ok := errors.AsType[*exec.ExitError](err); !ok {
 		return false
 	}
 	return strings.Contains(strings.Join(strings.Fields(err.Error()), " "), phrase)

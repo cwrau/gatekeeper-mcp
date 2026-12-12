@@ -29,8 +29,8 @@ func (r *Repo) commitTip(ctx context.Context, ref string) (string, bool, error) 
 		return "", false, err
 	}
 	sha := strings.TrimSpace(string(out))
-	if checkSHA("tracking tip", sha) != nil {
-		return "", false, nil
+	if err := checkSHA("tracking tip", sha); err != nil {
+		return "", false, err
 	}
 	return sha, true, nil
 }

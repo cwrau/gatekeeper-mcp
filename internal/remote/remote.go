@@ -40,8 +40,8 @@ func Parse(raw string) (Info, error) {
 	}
 	var host, path string
 	if strings.Contains(raw, "://") {
-		schemeEnd := strings.Index(raw, "://")
-		scheme := raw[:schemeEnd]
+		before, _, _ := strings.Cut(raw, "://")
+		scheme := before
 		if scheme != "https" && scheme != "ssh" {
 			return Info{}, fmt.Errorf("unsupported scheme %q", scheme)
 		}
@@ -78,11 +78,11 @@ func Parse(raw string) (Info, error) {
 		}
 		path = u.Path
 	} else {
-		i := strings.Index(raw, ":")
-		if i < 0 {
+		before, after, ok := strings.Cut(raw, ":")
+		if !ok {
 			return Info{}, errors.New("unsupported remote URL")
 		}
-		beforeColon := raw[:i]
+		beforeColon := before
 		if strings.ContainsAny(beforeColon, "/\\") {
 			return Info{}, errors.New("local paths are not allowed")
 		}
@@ -95,7 +95,7 @@ func Parse(raw string) (Info, error) {
 			hostPart = hostPart[at+1:]
 		}
 		host = hostPart
-		path = raw[i+1:]
+		path = after
 		if strings.Contains(path, ":") {
 			return Info{}, errors.New("invalid colon in scp path")
 		}
@@ -131,8 +131,8 @@ func Parse(raw string) (Info, error) {
 		return Info{}, errors.New("invalid hostname")
 	}
 	pathLower := strings.ToLower(path)
-	segments := strings.Split(pathLower, "/")
-	for _, seg := range segments {
+	segments := strings.SplitSeq(pathLower, "/")
+	for seg := range segments {
 		if seg == "." || seg == ".." || seg == "" {
 			return Info{}, errors.New("invalid path segment")
 		}

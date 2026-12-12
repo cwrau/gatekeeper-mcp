@@ -17,7 +17,7 @@ func chainBundles(t *testing.T, n int) (shas []string, bundles []string) {
 	t.Helper()
 	s := newSrc(t)
 	prev := ""
-	for i := 0; i < n; i++ {
+	for i := range n {
 		tree := s.tree(entry{"100644", "f", s.blob(fmt.Sprintf("v%d\n", i))})
 		var c string
 		if prev == "" {
@@ -56,7 +56,7 @@ func TestHaveCapKeepsNewestTips(t *testing.T) {
 	t.Cleanup(func() { maxHaveTips = old })
 	e := newEnv(t, Config{})
 	var shas []string
-	for i := 0; i < 6; i++ {
+	for i := range 6 {
 		s := newSrc(t)
 		tree := s.tree(entry{"100644", "f", s.blob(fmt.Sprintf("v%d\n", i))})
 		body := fmt.Sprintf("tree %s\nauthor t <t@x> %d +0000\ncommitter t <t@x> %d +0000\n\nm\n", tree, 1700000000+i*100, 1700000000+i*100)
@@ -82,7 +82,7 @@ func TestImportRejectsBundleWithTooManyRefs(t *testing.T) {
 	e := newEnv(t, Config{})
 	s := newSrc(t)
 	c := s.commit(s.tree(entry{"100644", "f", s.blob("x\n")}))
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		g(t, s.dir, nil, "update-ref", fmt.Sprintf("refs/heads/b%03d", i), c)
 	}
 	out := filepath.Join(t.TempDir(), "many.bundle")
@@ -196,7 +196,7 @@ func TestSignedMigratesOldTable(t *testing.T) {
 	}
 	_ = db.Close()
 	parent := t.TempDir()
-	for round := 0; round < 2; round++ {
+	for round := range 2 {
 		m, err := NewManager(state, func(string) (Config, bool) { return Config{Dir: parent}, true })
 		if err != nil {
 			t.Fatal(err)
