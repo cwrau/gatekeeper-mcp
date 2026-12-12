@@ -1279,3 +1279,18 @@ func TestNotifierConcurrencyIsBounded(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestReserveWithAPreallocatedID(t *testing.T) {
+	m := NewManager(time.Minute, "https://g", nil)
+	id := NewID()
+	if len(id) != 12 || id == NewID() {
+		t.Fatalf("id %q", id)
+	}
+	h := m.ReserveMeta("s1", 2, desc(), Meta{ID: id})
+	if h.ID != id {
+		t.Fatalf("handle id %q, want %q", h.ID, id)
+	}
+	if v, ok := m.LookupID(id); !ok || v.ID != id {
+		t.Fatalf("lookup %+v %v", v, ok)
+	}
+}

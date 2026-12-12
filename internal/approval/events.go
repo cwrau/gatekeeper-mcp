@@ -24,6 +24,7 @@ type Meta struct {
 	// SessionLabel is the label of the session at request time, so an entry of a revoked session
 	// still maps back to its owner.
 	SessionLabel string
+	ID           string
 }
 
 // Decided is the payload of a "decided" event.

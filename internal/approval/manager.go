@@ -171,6 +171,8 @@ func randHex(n int) string {
 	return hex.EncodeToString(b)
 }
 
+func NewID() string { return randHex(6) }
+
 func newUUID() string {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -205,8 +207,11 @@ func (m *Manager) Reserve(sessionID string, tier int, desc Desc) *Handle {
 // ReserveMeta is Reserve with the metadata the admin API shows.
 func (m *Manager) ReserveMeta(sessionID string, tier int, desc Desc, meta Meta) *Handle {
 	desc.Facts = cloneFacts(desc.Facts)
+	if meta.ID == "" {
+		meta.ID = NewID()
+	}
 	p := &pending{
-		id: randHex(6), secret: newUUID(), sessionID: sessionID, desc: desc, hash: desc.Hash(), tier: tier,
+		id: meta.ID, secret: newUUID(), sessionID: sessionID, desc: desc, hash: desc.Hash(), tier: tier,
 		rule: meta.Rule, label: meta.SessionLabel, done: make(chan struct{}),
 	}
 	m.mu.Lock()
