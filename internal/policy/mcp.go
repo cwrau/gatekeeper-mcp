@@ -240,7 +240,7 @@ func validArgName(n string) bool {
 	if n == "" || len(n) > maxArgNameLen {
 		return false
 	}
-	for i := 0; i < len(n); i++ {
+	for i := range len(n) {
 		if n[i] < 0x20 || n[i] >= 0x7f {
 			return false
 		}

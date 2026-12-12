@@ -111,7 +111,7 @@ func TestUpstreamEndpointRoutingAndAuth(t *testing.T) {
 
 func TestUpstreamEndpointIsNotServedToAnotherSession(t *testing.T) {
 	s := newServerRig(t)
-	other := s.rig.sess
+	other := s.sess
 	other.ID, other.Upstreams = "local-2", []string{"beta"}
 	tok, _ := NewToken()
 	other.TokenHash = HashToken(tok)
@@ -403,12 +403,10 @@ func TestUpstreamAllowsFourConcurrentCallsPerSessionAndRefusesTheFifth(t *testin
 	results := make(chan *mcp.CallToolResult, 4)
 	for range 4 {
 		cs := s.connectTo(t, "/mcp/alpha")
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			res, _ := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "echo"})
 			results <- res
-		}()
+		})
 	}
 	for range 4 {
 		select {
@@ -567,16 +565,16 @@ func TestServerPRCallsShareTheSessionConcurrencyCap(t *testing.T) {
 	}
 	var wg sync.WaitGroup
 	for range 2 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			s.connectTo(t, "/mcp/alpha").CallTool(context.Background(), &mcp.CallToolParams{Name: "echo"})
-		}()
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			s.connect(t).CallTool(context.Background(), &mcp.CallToolParams{Name: "pr_comment", Arguments: map[string]any{"repo_path": "/workspace", "remote": "origin", "number": 1, "body": "x"}})
-		}()
+		wg.Go(func() {
+			if _, err := s.connectTo(t, "/mcp/alpha").CallTool(context.Background(), &mcp.CallToolParams{Name: "echo"}); err != nil {
+				t.Error(err)
+			}
+		})
+		wg.Go(func() {
+			if _, err := s.connect(t).CallTool(context.Background(), &mcp.CallToolParams{Name: "pr_comment", Arguments: map[string]any{"repo_path": "/workspace", "remote": "origin", "number": 1, "body": "x"}}); err != nil {
+				t.Error(err)
+			}
+		})
 	}
 	for range 4 {
 		select {

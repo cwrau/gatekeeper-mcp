@@ -681,10 +681,10 @@ func TestHostUpstreamsSetFromFileAndEmptyClears(t *testing.T) {
 	if len(h.client.upstreamDefs) != 2 {
 		t.Fatalf("defs = %v", h.client.upstreamDefs)
 	}
-	clear := newHarness()
-	clear.stdin = `{}`
-	if got := clear.run("host", "upstreams", "set", "example-host"); got != ExitOK || clear.client.upstreamDefs == nil || len(clear.client.upstreamDefs) != 0 {
-		t.Fatalf("exit %d defs %#v", got, clear.client.upstreamDefs)
+	cleared := newHarness()
+	cleared.stdin = `{}`
+	if got := cleared.run("host", "upstreams", "set", "example-host"); got != ExitOK || cleared.client.upstreamDefs == nil || len(cleared.client.upstreamDefs) != 0 {
+		t.Fatalf("exit %d defs %#v", got, cleared.client.upstreamDefs)
 	}
 }
 

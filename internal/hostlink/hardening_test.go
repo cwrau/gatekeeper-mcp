@@ -265,15 +265,13 @@ func TestSessionCapIsRaceFree(t *testing.T) {
 	var mu sync.Mutex
 	created := 0
 	for i := range 10 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			if sessionReq(t, e, hostproto.SessionRequest{Label: "s" + strconv.Itoa(i)}).Code == http.StatusCreated {
 				mu.Lock()
 				created++
 				mu.Unlock()
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	if created != 3 {
@@ -322,8 +320,7 @@ func TestLongPollsAreBoundedPerHost(t *testing.T) {
 	oid := decode[hostproto.CallResponse](t, e.submit(&other, osid, "git_commit", hostproto.CommitArgs{RepoID: repoID})).CallID
 	var wg sync.WaitGroup
 	for range 2 {
-		wg.Add(1)
-		go func() { defer wg.Done(); e.poll(&e.signer, id, 2) }()
+		wg.Go(func() { ; e.poll(&e.signer, id, 2) })
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for {
@@ -397,7 +394,7 @@ func TestEnrollChargesTheHostBucketOnlyForFailedTokens(t *testing.T) {
 		t.Fatal(err)
 	}
 	post := func(ip, host, token, key string) int {
-		req := httptest.NewRequest("POST", hostproto.PathEnroll, bytes.NewReader(mustJSON(t, hostproto.EnrollRequest{Host: host, Token: token, PubKey: key})))
+		req := httptest.NewRequest(http.MethodPost, hostproto.PathEnroll, bytes.NewReader(mustJSON(t, hostproto.EnrollRequest{Host: host, Token: token, PubKey: key})))
 		withEnrollHeaders(req, host)
 		req.RemoteAddr = ip + ":1"
 		rec := httptest.NewRecorder()
@@ -423,7 +420,7 @@ func TestEnrollBlocksAHostNameAfterRepeatedBadTokens(t *testing.T) {
 		t.Fatal(err)
 	}
 	post := func(i int, token string) int {
-		req := httptest.NewRequest("POST", hostproto.PathEnroll, bytes.NewReader(mustJSON(t, hostproto.EnrollRequest{Host: "fresh", Token: token, PubKey: pub})))
+		req := httptest.NewRequest(http.MethodPost, hostproto.PathEnroll, bytes.NewReader(mustJSON(t, hostproto.EnrollRequest{Host: "fresh", Token: token, PubKey: pub})))
 		withEnrollHeaders(req, "fresh")
 		req.RemoteAddr = "198.51.100." + strconv.Itoa(i+1) + ":1"
 		rec := httptest.NewRecorder()
@@ -485,7 +482,7 @@ func TestEnrollIsRateLimitedBeforeTheBodyIsRead(t *testing.T) {
 	for range 6 {
 		body := newGatedBody()
 		close(body.release)
-		req := httptest.NewRequest("POST", hostproto.PathEnroll, nil)
+		req := httptest.NewRequest(http.MethodPost, hostproto.PathEnroll, nil)
 		req.Body = body
 		req.ContentLength = -1
 		req.RemoteAddr = "198.51.100.7:1"
@@ -505,14 +502,14 @@ func TestEnrollIsRateLimitedBeforeTheBodyIsRead(t *testing.T) {
 
 func TestEnrollBodyIsCappedAt4KiB(t *testing.T) {
 	e := newEnv(t, nil)
-	req := httptest.NewRequest("POST", hostproto.PathEnroll, bytes.NewReader(make([]byte, 4097)))
+	req := httptest.NewRequest(http.MethodPost, hostproto.PathEnroll, bytes.NewReader(make([]byte, 4097)))
 	req.RemoteAddr = "198.51.100.8:1"
 	rec := httptest.NewRecorder()
 	e.srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("declared oversize: %d", rec.Code)
 	}
-	req = httptest.NewRequest("POST", hostproto.PathEnroll, io.MultiReader(bytes.NewReader(make([]byte, 4097))))
+	req = httptest.NewRequest(http.MethodPost, hostproto.PathEnroll, io.MultiReader(bytes.NewReader(make([]byte, 4097))))
 	req.ContentLength = -1
 	req.RemoteAddr = "198.51.100.9:1"
 	rec = httptest.NewRecorder()
@@ -532,7 +529,7 @@ func TestUnauthenticatedEnrollsInFlightAreCapped(t *testing.T) {
 		bodies = append(bodies, b)
 		dones = append(dones, d)
 	}
-	req := httptest.NewRequest("POST", hostproto.PathEnroll, bytes.NewReader([]byte("{}")))
+	req := httptest.NewRequest(http.MethodPost, hostproto.PathEnroll, bytes.NewReader([]byte("{}")))
 	req.RemoteAddr = "203.0.113.50:1"
 	rec := httptest.NewRecorder()
 	e.srv.ServeHTTP(rec, req)
@@ -545,7 +542,7 @@ func TestUnauthenticatedEnrollsInFlightAreCapped(t *testing.T) {
 	for _, d := range dones {
 		<-d
 	}
-	req = httptest.NewRequest("POST", hostproto.PathEnroll, bytes.NewReader([]byte("{}")))
+	req = httptest.NewRequest(http.MethodPost, hostproto.PathEnroll, bytes.NewReader([]byte("{}")))
 	req.RemoteAddr = "203.0.113.51:1"
 	rec = httptest.NewRecorder()
 	e.srv.ServeHTTP(rec, req)

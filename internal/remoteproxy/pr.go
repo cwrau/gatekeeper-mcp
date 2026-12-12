@@ -46,10 +46,10 @@ type PRMergeInput struct {
 	Method   string `json:"method" jsonschema:"merge, squash or rebase"`
 }
 
-func checkField(field, s string, max int) error {
+func checkField(field, s string, limit int) error {
 	switch {
-	case len(s) > max:
-		return fmt.Errorf("%w: %s is longer than %d bytes", errInput, field, max)
+	case len(s) > limit:
+		return fmt.Errorf("%w: %s is longer than %d bytes", errInput, field, limit)
 	case !utf8.ValidString(s):
 		return fmt.Errorf("%w: %s is not valid UTF-8", errInput, field)
 	case strings.ContainsFunc(s, unicode.IsControl):

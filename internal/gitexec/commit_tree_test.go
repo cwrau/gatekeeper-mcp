@@ -303,8 +303,8 @@ func TestCommitTreeShapes(t *testing.T) {
 		headers, _ := splitCommit(t, catCommit(t, f.dir, sha))
 		var got []string
 		for _, h := range headers {
-			if strings.HasPrefix(h, "parent ") {
-				got = append(got, strings.TrimPrefix(h, "parent "))
+			if after, ok := strings.CutPrefix(h, "parent "); ok {
+				got = append(got, after)
 			}
 		}
 		if len(got) != 2 || got[0] != second || got[1] != f.parent {

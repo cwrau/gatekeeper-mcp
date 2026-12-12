@@ -175,7 +175,7 @@ func verifyCreated(ctx context.Context, r Runner, repo Repo, sha string, in Comm
 	head, msg, _ := strings.Cut(res.Stdout, "\n\n")
 	var parents []string
 	tree, author, encoding := "", "", false
-	for _, line := range strings.Split(head, "\n") {
+	for line := range strings.SplitSeq(head, "\n") {
 		switch {
 		case strings.HasPrefix(line, "tree "):
 			tree = strings.TrimPrefix(line, "tree ")

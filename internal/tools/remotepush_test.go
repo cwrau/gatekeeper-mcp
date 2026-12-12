@@ -90,7 +90,7 @@ func (p *pushFx) subs() []string { return p.runner.subcommands() }
 func rawHeader(raw []byte, prefix string) []string {
 	head, _, _ := bytes.Cut(raw, []byte("\n\n"))
 	var out []string
-	for _, l := range strings.Split(string(head), "\n") {
+	for l := range strings.SplitSeq(string(head), "\n") {
 		if v, ok := strings.CutPrefix(l, prefix); ok {
 			out = append(out, v)
 		}
@@ -379,7 +379,7 @@ func TestRemotePushStoresEveryRecreatedDiffBeforeTheDecision(t *testing.T) {
 
 func TestRemotePushCommitListIsSanitisedAndBounded(t *testing.T) {
 	p := newPushFx(t, 0)
-	p.commit(t, "feat: evil\x1b[31m red ‮RTL\ttab", map[string]string{"a.txt": "1\n"})
+	p.commit(t, "feat: evil\x1b[31m red \u202eRTL\ttab", map[string]string{"a.txt": "1\n"})
 	tip := p.commit(t, strings.Repeat("long ", 400), map[string]string{"b.txt": "1\n"})
 	p.upload(t)
 	p.mustPush(t, tip)

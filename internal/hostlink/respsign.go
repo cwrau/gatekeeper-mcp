@@ -78,7 +78,7 @@ func (rw *respWriter) finish() {
 	signResponseHeader(rw.w, rw.r, rw.key, status, hostauth.BodyHash(body))
 	rw.w.WriteHeader(status)
 	if len(body) > 0 {
-		_, _ = rw.w.Write(body)
+		_, _ = rw.w.Write(body) //nolint:gosec // replays the inner handler's buffered response verbatim for signing; it adds no content of its own
 	}
 }
 

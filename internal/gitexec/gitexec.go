@@ -453,7 +453,7 @@ func readBranchTip(root, commonDir, branch string, hexLen int) (_ string, err er
 	if err != nil || !filepath.IsLocal(rel) {
 		return "", fmt.Errorf("%w: common dir is not inside its mapped root", ErrInvalidRepo)
 	}
-	if real, err := filepath.EvalSymlinks(root); err != nil || real != root {
+	if resolved, err := filepath.EvalSymlinks(root); err != nil || resolved != root {
 		return "", fmt.Errorf("%w: mapped root path must not contain symlinks", ErrInvalidRepo)
 	}
 	want, err := os.Stat(root)
@@ -503,7 +503,7 @@ func readBranchTip(root, commonDir, branch string, hexLen int) (_ string, err er
 	}
 	tip := ""
 	if ok {
-		for _, line := range strings.Split(string(data), "\n") {
+		for line := range strings.SplitSeq(string(data), "\n") {
 			sha, name, found := strings.Cut(line, " ")
 			if !found || name != ref {
 				continue
@@ -575,7 +575,7 @@ func RemoteTip(ctx context.Context, r Runner, repo Repo, url, branch string) (st
 		return "", fmt.Errorf("%w: ls-remote exit %d: %s", ErrRemote, res.ExitCode, strings.TrimSpace(res.Stderr))
 	}
 	tip := ""
-	for _, line := range strings.Split(strings.TrimSuffix(res.Stdout, "\n"), "\n") {
+	for line := range strings.SplitSeq(strings.TrimSuffix(res.Stdout, "\n"), "\n") {
 		sha, name, ok := strings.Cut(line, "\t")
 		if !ok || name != ref {
 			continue
@@ -842,8 +842,7 @@ func (repo Repo) checkIdentity(snap []identEntry) error {
 
 // osCause drops the path an os error embeds, keeping the errno for errors.Is.
 func osCause(err error) error {
-	var errno syscall.Errno
-	if errors.As(err, &errno) {
+	if errno, ok := errors.AsType[syscall.Errno](err); ok {
 		return errno
 	}
 	return err
@@ -932,7 +931,7 @@ func prepareBase(repo Repo) (string, error) {
 	if !filepath.IsAbs(base) || filepath.Clean(base) != base || base == "/" {
 		return "", fmt.Errorf("%w: must be absolute and clean", ErrShadowBase)
 	}
-	real, err := resolveBase(base)
+	resolved, err := resolveBase(base)
 	if err != nil {
 		return "", fmt.Errorf("%w: resolve parent: %w", ErrShadowBase, osCause(err))
 	}
@@ -943,21 +942,21 @@ func prepareBase(repo Repo) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("%w: resolve %s: %w", ErrInvalidRepo, p.name, osCause(err))
 		}
-		if within(rp, real) || within(real, rp) {
+		if within(rp, resolved) || within(resolved, rp) {
 			return "", fmt.Errorf("%w: overlaps the repository %s", ErrShadowBase, p.name)
 		}
 	}
 	baseMu.Lock()
 	defer baseMu.Unlock()
-	if err := os.Mkdir(real, 0o700); err == nil {
+	if err := os.Mkdir(resolved, 0o700); err == nil {
 		// umask may have stripped bits; 0700 is what we want, not what umask allows.
-		if err := os.Chmod(real, 0o700); err != nil {
+		if err := os.Chmod(resolved, 0o700); err != nil { //nolint:gosec // directory: owner-only rwx, the search bit is required
 			return "", fmt.Errorf("%w: chmod: %w", ErrShadowBase, osCause(err))
 		}
 	} else if !errors.Is(err, fs.ErrExist) {
 		return "", fmt.Errorf("%w: create: %w", ErrShadowBase, osCause(err))
 	}
-	fi, err := os.Lstat(real)
+	fi, err := os.Lstat(resolved)
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", ErrShadowBase, osCause(err))
 	}
@@ -970,7 +969,7 @@ func prepareBase(repo Repo) (string, error) {
 	if !ownedByUs(fi) {
 		return "", fmt.Errorf("%w: not owned by the current user", ErrShadowBase)
 	}
-	return real, nil
+	return resolved, nil
 }
 
 func ownedByUs(fi fs.FileInfo) bool {
@@ -1126,7 +1125,7 @@ func readHead(gitDir string, hexLen int) (string, bool, error) {
 
 func prepareShadow(ctx context.Context, shadow, base string, kv, extra [][2]string) error {
 	// MkdirTemp honours umask; make the mode exact.
-	if err := os.Chmod(shadow, 0o700); err != nil {
+	if err := os.Chmod(shadow, 0o700); err != nil { //nolint:gosec // directory: owner-only rwx, git needs the search bit
 		return fmt.Errorf("chmod shadow git dir: %w", osCause(err))
 	}
 	return writeConfig(ctx, shadow, base, kv, extra)
@@ -1165,7 +1164,7 @@ func writeConfig(ctx context.Context, shadow, base string, kv, extra [][2]string
 		if add {
 			args = append(args, "--add")
 		}
-		cmd := exec.CommandContext(ctx, "git", append(args, "--", e[0], e[1])...)
+		cmd := exec.CommandContext(ctx, "git", append(args, "--", e[0], e[1])...) //nolint:gosec // fixed git binary, no shell; key and value are separate argv entries after --
 		cmd.Dir = shadow
 		cmd.Env = env
 		var out capped
@@ -1340,8 +1339,7 @@ func (sc scrubber) err(err error) error {
 			causes = append(causes, s)
 		}
 	}
-	var errno syscall.Errno
-	if errors.As(err, &errno) {
+	if errno, ok := errors.AsType[syscall.Errno](err); ok {
 		causes = append(causes, errno)
 	}
 	return &scrubbedError{msg: sc.scrub(err.Error()), causes: causes}

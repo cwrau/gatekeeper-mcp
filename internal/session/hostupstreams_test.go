@@ -94,7 +94,7 @@ func TestSetHostUpstreamsRejections(t *testing.T) {
 		t.Fatal(err)
 	}
 	tooMany := map[string]StoredUpstream{}
-	for i := 0; i < 65; i++ {
+	for i := range 65 {
 		n := fmt.Sprintf("u%d", i)
 		u := stdioDef(t, n)
 		u.Name = n
@@ -309,7 +309,7 @@ func TestSetHostUpstreamsRefreshesActiveSessions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(aff) != 2 || aff[none.ID] != nil && len(aff[none.ID]) != 0 {
+	if len(aff) != 2 || len(aff[none.ID]) != 0 {
 		t.Fatalf("affected %v", aff)
 	}
 	wantA := map[string]string{"alpha": alphaNew.Hash, "beta": catalog(t, "beta")["beta"].Hash}
@@ -457,11 +457,9 @@ func TestSetHostUpstreamsRacesRegister(t *testing.T) {
 	}
 	var wg sync.WaitGroup
 	ids := make(chan string, 64)
-	for i := 0; i < 8; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < 8; j++ {
+	for range 8 {
+		wg.Go(func() {
+			for range 8 {
 				sess, err := s.RegisterForHostWithUpstreams("example-host", "r", "", 0, []string{"alpha", "beta"})
 				if err != nil {
 					if errors.Is(err, ErrUnknownUpstream) {
@@ -472,13 +470,13 @@ func TestSetHostUpstreamsRacesRegister(t *testing.T) {
 				}
 				ids <- sess.ID
 			}
-		}()
+		})
 	}
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			for j := 0; j < 16; j++ {
+			for j := range 16 {
 				defs := catalog(t, "alpha", "beta")
 				if (i+j)%2 == 0 {
 					defs = catalog(t, "alpha")

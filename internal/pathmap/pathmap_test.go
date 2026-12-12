@@ -92,7 +92,7 @@ func TestResolveBestMatch(t *testing.T) {
 }
 
 func TestResolveSymlinkHostRoot(t *testing.T) {
-	root, pm := setup(t)
+	root, _ := setup(t)
 	// Create a symlink to proj and map that
 	symProj := filepath.Join(filepath.Dir(root), "sym")
 	if err := os.Symlink(filepath.Join(root, "proj"), symProj); err != nil {
@@ -100,7 +100,7 @@ func TestResolveSymlinkHostRoot(t *testing.T) {
 	}
 	defer os.Remove(symProj)
 
-	pm = []session.PathPair{{Container: "/workspace", Host: symProj}}
+	pm := []session.PathPair{{Container: "/workspace", Host: symProj}}
 	got, err := Resolve(pm, "/workspace/sub")
 	if err != nil || got != filepath.Join(root, "proj", "sub") {
 		t.Fatalf("got %q %v", got, err)
@@ -393,7 +393,11 @@ func TestGitDirsCommondirUnreadable(t *testing.T) {
 	if err := os.WriteFile(cdPath, []byte("../common\n"), 0o000); err != nil {
 		t.Fatal(err)
 	}
-	defer os.Chmod(cdPath, 0o644)
+	t.Cleanup(func() {
+		if err := os.Chmod(cdPath, 0o600); err != nil {
+			t.Error(err)
+		}
+	})
 	_, _, err := GitDirs(pm, filepath.Join(root, "proj"))
 	if err == nil {
 		t.Fatal("unreadable commondir accepted")

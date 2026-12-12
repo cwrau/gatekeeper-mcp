@@ -284,7 +284,9 @@ func RunWith(ctx context.Context, o Options) (err error) {
 		addrs.Hosts = hl.ln.Addr().String()
 	}
 	errc := make(chan error, len(servers))
+	fresh := make([]*newConns, len(servers))
 	for i, s := range servers {
+		fresh[i] = trackNewConns(s)
 		go func(s *http.Server, ln net.Listener) { errc <- s.Serve(ln) }(s, lns[i])
 	}
 	slog.Info("gatekeeper listening", "mcp", addrs.MCP, "web", addrs.Web, "admin_socket", addrs.AdminSocket)
@@ -311,7 +313,7 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	// Running actions are detached from their requests: they get the grace
 	// period, then the gate cancels them and the servers wait cancelMargin more.
 	closeGate := time.AfterFunc(grace, g.Close)
-	shutdownErr := shutdown(servers, grace+cancelMargin)
+	shutdownErr := shutdown(servers, fresh, grace+cancelMargin)
 	if !track.closeAndWait(inflightWait) {
 		shutdownErr = errors.Join(shutdownErr, fmt.Errorf("handlers still running %s after shutdown", inflightWait))
 	}
@@ -472,22 +474,70 @@ func webServer(h http.Handler, base func(net.Listener) context.Context) *http.Se
 }
 
 // shutdown stops all servers concurrently, forcing those that do not finish in time.
-func shutdown(servers []*http.Server, timeout time.Duration) error {
+func shutdown(servers []*http.Server, fresh []*newConns, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	errs := make([]error, len(servers))
 	var wg sync.WaitGroup
 	for i, s := range servers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
+			stop := make(chan struct{})
+			defer close(stop)
+			go fresh[i].closeUntil(stop)
 			if err := s.Shutdown(ctx); err != nil {
 				errs[i] = errors.Join(fmt.Errorf("shutdown: %w", err), s.Close())
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	return errors.Join(errs...)
+}
+
+const newConnSweep = 50 * time.Millisecond
+
+type newConns struct {
+	mu    sync.Mutex
+	conns map[net.Conn]struct{}
+}
+
+func trackNewConns(s *http.Server) *newConns {
+	n := &newConns{conns: map[net.Conn]struct{}{}}
+	prev := s.ConnState
+	s.ConnState = func(c net.Conn, st http.ConnState) {
+		n.mu.Lock()
+		if st == http.StateNew {
+			n.conns[c] = struct{}{}
+		} else {
+			delete(n.conns, c)
+		}
+		n.mu.Unlock()
+		if prev != nil {
+			prev(c, st)
+		}
+	}
+	return n
+}
+
+func (n *newConns) closeAll() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for c := range n.conns {
+		_ = c.Close()
+		delete(n.conns, c)
+	}
+}
+
+func (n *newConns) closeUntil(stop <-chan struct{}) {
+	t := time.NewTicker(newConnSweep)
+	defer t.Stop()
+	for {
+		n.closeAll()
+		select {
+		case <-stop:
+			return
+		case <-t.C:
+		}
+	}
 }
 
 // listenLoopback binds the approval listener. localhost is bound as

@@ -51,8 +51,8 @@ type callLimiter struct {
 	held map[string]int
 }
 
-func newCallLimiter(max int) *callLimiter {
-	return &callLimiter{max: max, held: map[string]int{}}
+func newCallLimiter(limit int) *callLimiter {
+	return &callLimiter{max: limit, held: map[string]int{}}
 }
 
 func (l *callLimiter) acquire(id string) (func(), bool) {

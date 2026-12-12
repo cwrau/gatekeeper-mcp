@@ -137,7 +137,7 @@ func (o *overlapRunner) Run(ctx context.Context, dir string, env []string, name 
 	add := exec.Command("git", "-C", dir, "add", f)
 	add.Env = append(cleanEnv(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
 	if out, err := add.CombinedOutput(); err != nil {
-		return Result{}, fmt.Errorf("git add: %v: %s", err, out)
+		return Result{}, fmt.Errorf("git add: %w: %s", err, out)
 	}
 	time.Sleep(o.hold)
 	return OSRunner{}.Run(ctx, dir, env, name, args...)
@@ -154,11 +154,9 @@ func TestConcurrentCommitsOnOneRepoAreSerialized(t *testing.T) {
 	results := make([]Result, n)
 	errs := make([]error, n)
 	for i := range n {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			results[i], errs[i] = Commit(c, r, repo, fmt.Sprintf("feat: %d", i), false)
-		}()
+		})
 	}
 	wg.Wait()
 	for i := range n {

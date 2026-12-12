@@ -105,7 +105,7 @@ func TestCloseRemovesOnlyItsOwnSocket(t *testing.T) {
 
 func TestConcurrentListenExactlyOneWins(t *testing.T) {
 	const goroutines = 8
-	for iter := 0; iter < 60; iter++ {
+	for iter := range 60 {
 		sock := filepath.Join(privateDir(t), "admin.sock")
 		type result struct {
 			ln  net.Listener
@@ -113,7 +113,7 @@ func TestConcurrentListenExactlyOneWins(t *testing.T) {
 		}
 		start := make(chan struct{})
 		results := make(chan result, goroutines)
-		for i := 0; i < goroutines; i++ {
+		for range goroutines {
 			go func() {
 				<-start
 				ln, err := Listen(sock)
@@ -122,7 +122,7 @@ func TestConcurrentListenExactlyOneWins(t *testing.T) {
 		}
 		close(start)
 		var winner net.Listener
-		for i := 0; i < goroutines; i++ {
+		for range goroutines {
 			r := <-results
 			switch {
 			case r.err == nil && winner == nil:
@@ -242,11 +242,11 @@ func TestListenFailsClosedOnUnreadableStaleSocket(t *testing.T) {
 
 func TestOwnedByUs(t *testing.T) {
 	dir := t.TempDir()
-	real, err := os.Stat(dir)
+	info, err := os.Stat(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	fake := func(uid uint32) os.FileInfo { return fakeInfo{real, &syscall.Stat_t{Uid: uid}} }
+	fake := func(uid uint32) os.FileInfo { return fakeInfo{info, &syscall.Stat_t{Uid: uid}} }
 	setUID(t, 1234)
 	if err := ownedByUs(fake(1234)); err != nil {
 		t.Fatalf("own file rejected: %v", err)
@@ -257,7 +257,7 @@ func TestOwnedByUs(t *testing.T) {
 	if err := ownedByUs(fake(0)); err == nil {
 		t.Fatal("root-owned file accepted")
 	}
-	if err := ownedByUs(fakeInfo{real, "not a stat_t"}); err == nil {
+	if err := ownedByUs(fakeInfo{info, "not a stat_t"}); err == nil {
 		t.Fatal("unknown Sys() accepted (must fail closed)")
 	}
 }

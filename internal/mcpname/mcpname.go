@@ -7,7 +7,7 @@ func Valid(name string) bool {
 	if name == "" || len(name) > 64 {
 		return false
 	}
-	for i := 0; i < len(name); i++ {
+	for i := range len(name) {
 		c := name[i]
 		switch {
 		case c >= 'a' && c <= 'z', c >= '0' && c <= '9':

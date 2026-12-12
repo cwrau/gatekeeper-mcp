@@ -269,7 +269,7 @@ echo out
 	}
 	assertNoScratchLeft(t, tmp)
 	env := map[string]string{}
-	for _, l := range strings.Split(readFile(t, rec+".env"), "\n") {
+	for l := range strings.SplitSeq(readFile(t, rec+".env"), "\n") {
 		if k, v, ok := strings.Cut(l, "="); ok {
 			env[k] = v
 		}

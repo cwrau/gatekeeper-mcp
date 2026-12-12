@@ -227,7 +227,9 @@ func TestCommitHostileRepoConfigExecutesNothing(t *testing.T) {
 	runGit(t, r.repo, "config", "alias.status", "!touch "+marker)
 	runGit(t, r.repo, "config", "core.sshCommand", "touch "+marker)
 	writeFile(t, filepath.Join(r.repo, ".git", "hooks", "pre-commit"), "#!/bin/sh\ntouch "+marker+"\n")
-	os.Chmod(filepath.Join(r.repo, ".git", "hooks", "pre-commit"), 0o755)
+	if err := os.Chmod(filepath.Join(r.repo, ".git", "hooks", "pre-commit"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	_, err := r.commit("feat: b")
 	if err == nil {
 		t.Fatal("hostile config accepted")
@@ -248,9 +250,13 @@ func TestCommitHooksInRepoNeverRun(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "hook-ran")
 	hook := filepath.Join(r.repo, ".git", "hooks", "pre-commit")
 	writeFile(t, hook, "#!/bin/sh\ntouch "+marker+"\n")
-	os.Chmod(hook, 0o755)
+	if err := os.Chmod(hook, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	writeFile(t, filepath.Join(r.repo, ".git", "hooks", "reference-transaction"), "#!/bin/sh\ntouch "+marker+"\n")
-	os.Chmod(filepath.Join(r.repo, ".git", "hooks", "reference-transaction"), 0o755)
+	if err := os.Chmod(filepath.Join(r.repo, ".git", "hooks", "reference-transaction"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	r.stage("b.txt", "b\n")
 	if _, err := r.commit("feat: b"); err != nil {
 		t.Fatal(err)
@@ -343,7 +349,9 @@ func TestCommitInputValidation(t *testing.T) {
 func TestCommitUnbornBranch(t *testing.T) {
 	r := newRig(t)
 	repo := filepath.Join(resolvedTemp(t), "fresh")
-	os.MkdirAll(repo, 0o755)
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	runGit(t, repo, "init", "-q", "-b", "main")
 	runGit(t, repo, "config", "user.email", "t@example.com")
 	runGit(t, repo, "config", "user.name", "T")

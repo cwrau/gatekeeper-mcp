@@ -21,10 +21,10 @@ func (p *pushFx) fargs(have ...string) hostproto.FetchArgs {
 	return hostproto.FetchArgs{RepoID: remoteRepoID, RepoURL: pushURL, RepoPath: "/home/sandbox/proj", Remote: "fork", Have: have}
 }
 
-func (p *pushFx) fetchCtx(t *testing.T, max int64) (context.Context, string) {
+func (p *pushFx) fetchCtx(t *testing.T, limit int64) (context.Context, string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "dl")
-	return WithDownloadTarget(bg(), DownloadTarget{Path: path, MaxBytes: max}), path
+	return WithDownloadTarget(bg(), DownloadTarget{Path: path, MaxBytes: limit}), path
 }
 
 func (p *pushFx) seedRemote(t *testing.T, n int) string {

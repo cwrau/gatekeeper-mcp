@@ -688,9 +688,9 @@ func (w *world) decisions(t *testing.T, tool string) []string {
 func (w *world) lastRecord(t *testing.T, tool string) audit.Record {
 	t.Helper()
 	recs := w.records(t)
-	for i := len(recs) - 1; i >= 0; i-- {
-		if recs[i].Tool == tool {
-			return recs[i]
+	for _, rec := range slices.Backward(recs) {
+		if rec.Tool == tool {
+			return rec
 		}
 	}
 	t.Fatalf("no audit record of %s", tool)

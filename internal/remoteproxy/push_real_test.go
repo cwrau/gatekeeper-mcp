@@ -50,7 +50,7 @@ func setLine(obj []byte, prefix, value string) []byte {
 func withParents(obj []byte, parents ...string) []byte {
 	var out []string
 	done := false
-	for _, l := range strings.Split(string(obj), "\n") {
+	for l := range strings.SplitSeq(string(obj), "\n") {
 		if strings.HasPrefix(l, "parent ") {
 			continue
 		}
@@ -71,7 +71,7 @@ func (r *rig) newForge(n int) *forge {
 	base := runGit(r.t, r.repo, "rev-parse", "HEAD")
 	f := &forge{r: r, base: base}
 	parent := base
-	for i := 0; i < n; i++ {
+	for i := range n {
 		name := "f" + string(rune('a'+i)) + ".txt"
 		writeFile(r.t, filepath.Join(r.repo, name), name+"\n")
 		runGit(r.t, r.repo, "add", name)
@@ -120,7 +120,7 @@ func (f *forge) answer(res []hostproto.ResignedCommit, newTip string) {
 func (r *rig) snapshot() string {
 	r.t.Helper()
 	var counts []string
-	for _, l := range strings.Split(runGit(r.t, r.repo, "count-objects", "-v"), "\n") {
+	for l := range strings.SplitSeq(runGit(r.t, r.repo, "count-objects", "-v"), "\n") {
 		if strings.HasPrefix(l, "count:") || strings.HasPrefix(l, "in-pack:") || strings.HasPrefix(l, "packs:") {
 			counts = append(counts, l)
 		}

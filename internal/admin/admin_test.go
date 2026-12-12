@@ -138,7 +138,7 @@ func TestRegisterValidationMatrix(t *testing.T) {
 		return func(r *RegisterRequest) {
 			host := r.PathMap[0].Host
 			r.PathMap = nil
-			for i := 0; i < n; i++ {
+			for i := range n {
 				r.PathMap = append(r.PathMap, session.PathPair{Container: "/w" + string(rune('a'+i)), Host: host})
 			}
 		}
@@ -169,7 +169,7 @@ func TestRegisterValidationMatrix(t *testing.T) {
 		{"empty host", func(r *RegisterRequest) { r.PathMap[0].Host = "" }, "path_map[0].host must be an absolute"},
 		{"unclean dotdot", func(r *RegisterRequest) { r.PathMap[0].Container = "/w/../x" }, "path_map[0].container must be a clean"},
 		{"unclean trailing slash", func(r *RegisterRequest) { r.PathMap[0].Container = "/w/" }, "path_map[0].container must be a clean"},
-		{"unclean host", func(r *RegisterRequest) { r.PathMap[0].Host = r.PathMap[0].Host + "/." }, "path_map[0].host must be a clean"},
+		{"unclean host", func(r *RegisterRequest) { r.PathMap[0].Host += "/." }, "path_map[0].host must be a clean"},
 		{"NUL in container", func(r *RegisterRequest) { r.PathMap[0].Container = "/w\x00x" }, "path_map[0].container contains invalid"},
 		{"newline in host", func(r *RegisterRequest) { r.PathMap[0].Host = "/h\nx" }, "path_map[0].host contains invalid"},
 		{"path too long", func(r *RegisterRequest) { r.PathMap[0].Container = "/" + strings.Repeat("a", 4096) }, "path_map[0].container is too long"},
@@ -319,7 +319,7 @@ func TestHardenRecoversPanics(t *testing.T) {
 
 	abort := harden(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }))
 	defer func() {
-		if rec := recover(); rec != http.ErrAbortHandler {
+		if rec := recover(); rec != http.ErrAbortHandler { //nolint:errorlint // recover() value, not a wrapped error
 			t.Fatalf("recovered %v, want http.ErrAbortHandler re-panicked", rec)
 		}
 	}()
@@ -473,23 +473,23 @@ func TestUncleanPathsGetGenericJSON404BeforeTheMux(t *testing.T) {
 }
 
 func TestRegisterHostPathHardening(t *testing.T) {
-	h, store, _, storePath := newHandlerAt(t)
+	_, store, _, storePath := newHandlerAt(t)
 	storeDir := filepath.Dir(storePath)
 	sockDir := t.TempDir()
 	api := &API{Sessions: store, Approvals: approval.NewManager(time.Second, "https://g", nil), ForbiddenRoots: []string{storeDir, sockDir}}
-	h = api.Handler()
+	h := api.Handler()
 
 	base := t.TempDir()
-	real := filepath.Join(base, "real")
-	if err := os.Mkdir(real, 0o700); err != nil {
+	realDir := filepath.Join(base, "real")
+	if err := os.Mkdir(realDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	resolvedReal, err := filepath.EvalSymlinks(real)
+	resolvedReal, err := filepath.EvalSymlinks(realDir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	link := filepath.Join(base, "link")
-	if err := os.Symlink(real, link); err != nil {
+	if err := os.Symlink(realDir, link); err != nil {
 		t.Fatal(err)
 	}
 	toStore := filepath.Join(base, "tostore")
@@ -665,7 +665,7 @@ func TestSetAndListUpstreams(t *testing.T) {
 		t.Fatalf("views = %+v, %v", views, err)
 	}
 	get := httptest.NewRecorder()
-	h.ServeHTTP(get, httptest.NewRequest("GET", "/sessions/"+sess.ID+"/upstreams", nil))
+	h.ServeHTTP(get, httptest.NewRequest(http.MethodGet, "/sessions/"+sess.ID+"/upstreams", nil))
 	if get.Code != 200 || strings.Contains(get.Body.String(), upstreamSecret) {
 		t.Fatalf("GET = %d %s", get.Code, get.Body)
 	}
@@ -703,7 +703,7 @@ func TestSetUpstreamsRejectsInvalidInputWithoutEchoingValues(t *testing.T) {
 		t.Fatalf("seed PUT = %d", rec.Code)
 	}
 	tooMany := "{"
-	for i := 0; i < 65; i++ {
+	for i := range 65 {
 		if i > 0 {
 			tooMany += ","
 		}
@@ -754,7 +754,7 @@ func TestUpstreamsUnknownSessionAndWrongContentType(t *testing.T) {
 		t.Fatalf("unknown session PUT = %d", rec.Code)
 	}
 	get := httptest.NewRecorder()
-	h.ServeHTTP(get, httptest.NewRequest("GET", "/sessions/nope/upstreams", nil))
+	h.ServeHTTP(get, httptest.NewRequest(http.MethodGet, "/sessions/nope/upstreams", nil))
 	if get.Code != 404 {
 		t.Fatalf("unknown session GET = %d", get.Code)
 	}
@@ -770,12 +770,12 @@ func TestRevokeCallsOnRevoke(t *testing.T) {
 	h := api.Handler()
 	sess := registerSession(t, store)
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("DELETE", "/sessions/"+sess.ID, nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/sessions/"+sess.ID, nil))
 	if rec.Code != 200 || len(got) != 1 || got[0] != sess.ID {
 		t.Fatalf("status = %d, OnRevoke calls = %v", rec.Code, got)
 	}
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("DELETE", "/sessions/"+sess.ID, nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/sessions/"+sess.ID, nil))
 	if rec.Code != 404 || len(got) != 1 {
 		t.Fatalf("second revoke: status = %d, calls = %v", rec.Code, got)
 	}
@@ -850,12 +850,12 @@ func TestPanickingOnRevokeStillRevokes(t *testing.T) {
 	h := api.Handler()
 	sess := registerSession(t, store)
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("DELETE", "/sessions/"+sess.ID, nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/sessions/"+sess.ID, nil))
 	if rec.Code != 200 {
 		t.Fatalf("revoke = %d, want 200 (%s)", rec.Code, rec.Body)
 	}
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("DELETE", "/sessions/"+sess.ID, nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/sessions/"+sess.ID, nil))
 	if rec.Code != 404 {
 		t.Fatalf("session must be gone, second revoke = %d", rec.Code)
 	}

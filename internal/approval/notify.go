@@ -29,7 +29,7 @@ func (e ExecNotifier) Notify(ctx context.Context, n Notification) error {
 	if len(e.Argv) == 0 {
 		return nil
 	}
-	cmd := exec.CommandContext(ctx, e.Argv[0], e.Argv[1:]...)
+	cmd := exec.CommandContext(ctx, e.Argv[0], e.Argv[1:]...) //nolint:gosec // Argv is the operator-configured notify_command; notification data only travels in env vars
 	cmd.Env = append(os.Environ(),
 		"GATEKEEPER_KIND="+n.Kind,
 		"GATEKEEPER_APPROVAL_ID="+n.ID,

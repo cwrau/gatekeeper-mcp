@@ -106,7 +106,7 @@ func TestServerPushCountsInThePerSessionLimit(t *testing.T) {
 	s := newServerRig(t)
 	fo := s.gitRig()
 	var releases []func()
-	for i := 0; i < maxSessionCalls; i++ {
+	for range maxSessionCalls {
 		rel, ok := s.server.limiter.acquire(s.sess.ID)
 		if !ok {
 			t.Fatal("limiter refused")

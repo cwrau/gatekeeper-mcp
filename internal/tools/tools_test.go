@@ -1794,7 +1794,7 @@ func moveRemote(f *fixture, clone string) error {
 	cmd := exec.Command("git", "-C", clone, "push", "-q", "--force", f.bare, "main:feat/x")
 	cmd.Env = gitEnv()
 	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("move remote: %v: %s", err, out)
+		return fmt.Errorf("move remote: %w: %s", err, out)
 	}
 	return nil
 }

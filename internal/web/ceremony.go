@@ -59,13 +59,13 @@ func (s *Server) loadUser() (user, []storedCred, error) {
 	return u, stored, nil
 }
 
-func writeJSON(w http.ResponseWriter, code int, v any) {
+func writeJSON(w http.ResponseWriter, v any) {
 	body, err := json.Marshal(v)
 	if err != nil {
 		plain(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	respond(w, code, "application/json", body, false)
+	respond(w, http.StatusOK, "application/json", body, false)
 }
 
 func (s *Server) ceremonyGuard(w http.ResponseWriter, r *http.Request) bool {
@@ -101,7 +101,7 @@ func (s *Server) serveLoginBegin(w http.ResponseWriter, r *http.Request) {
 		plain(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	tok := hex.EncodeToString(randToken(32))
+	tok := hex.EncodeToString(randToken())
 	now := s.now()
 	s.mu.Lock()
 	s.sweepLocked(now)
@@ -113,7 +113,7 @@ func (s *Server) serveLoginBegin(w http.ResponseWriter, r *http.Request) {
 	s.logins[tokenKey(tok)] = &loginCeremony{data: *data, expires: now.Add(loginTTL)}
 	s.mu.Unlock()
 	s.setCookie(w, loginCookie, tok, loginTTL)
-	writeJSON(w, http.StatusOK, opts)
+	writeJSON(w, opts)
 }
 
 func (s *Server) takeLogin(r *http.Request) (*loginCeremony, bool) {
@@ -197,7 +197,7 @@ func (s *Server) serveLoginFinish(w http.ResponseWriter, r *http.Request) {
 	tok, _ := s.newSession(before.name)
 	s.setCookie(w, sessionCookie, tok, s.cfg.SessionMax)
 	slog.Info("passkey login", "credential", before.name)
-	writeJSON(w, http.StatusOK, map[string]string{"redirect": next})
+	writeJSON(w, map[string]string{"redirect": next})
 }
 
 type CredentialView struct {
@@ -278,7 +278,7 @@ func (s *Server) CreateEnrollment(name string) (string, time.Time, error) {
 	if len(s.enrolls) >= maxEnrollments {
 		return "", time.Time{}, errors.New("too many enrollments are pending; let one expire first")
 	}
-	id := hex.EncodeToString(randToken(32))
+	id := hex.EncodeToString(randToken())
 	exp := now.Add(enrollTTL)
 	s.enrolls[id] = &enrollment{name: name, expires: exp}
 	return s.cfg.Origin + "/enroll/" + id, exp, nil
@@ -336,7 +336,7 @@ func (s *Server) serveEnrollBegin(w http.ResponseWriter, r *http.Request, id str
 		notFound(w)
 		return
 	}
-	writeJSON(w, http.StatusOK, opts)
+	writeJSON(w, opts)
 }
 
 func (s *Server) serveEnrollFinish(w http.ResponseWriter, r *http.Request, id string) {
@@ -401,7 +401,7 @@ func (s *Server) serveEnrollFinish(w http.ResponseWriter, r *http.Request, id st
 		return
 	}
 	slog.Info("passkey enrolled", "name", name, "backup_eligible", cred.Flags.BackupEligible)
-	writeJSON(w, http.StatusOK, map[string]string{"message": "Passkey " + name + " added. You can log in now.", "redirect": "/login?" + url.Values{"next": {"/"}}.Encode()})
+	writeJSON(w, map[string]string{"message": "Passkey " + name + " added. You can log in now.", "redirect": "/login?" + url.Values{"next": {"/"}}.Encode()})
 }
 
 func clientKeyOf(s *Server, r *http.Request) string {

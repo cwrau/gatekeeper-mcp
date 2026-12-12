@@ -265,7 +265,7 @@ func (c *Config) validateRemoteHosts() error {
 			}
 		}
 		if len(h.Profile) > 64 || strings.ContainsFunc(h.Profile, func(r rune) bool {
-			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '-')
+			return (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '.' && r != '_' && r != '-'
 		}) {
 			return fmt.Errorf("remote_hosts.%s.profile may only contain letters, digits, '.', '_' and '-' (at most 64)", name)
 		}
@@ -560,7 +560,7 @@ func (c *Config) validate() error {
 		return fmt.Errorf("upstreams.max_processes must be between 1 and %d (0 or unset: default), got %d", maxUpstreamProcesses, c.Upstreams.MaxProcesses)
 	}
 	if p := c.Upstreams.Path; p != "" {
-		for _, dir := range strings.Split(p, ":") {
+		for dir := range strings.SplitSeq(p, ":") {
 			if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
 				return fmt.Errorf("upstreams.path must be a colon-separated list of absolute, clean directories, got %q", p)
 			}

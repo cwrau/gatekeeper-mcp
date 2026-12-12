@@ -138,7 +138,7 @@ func (p *pushFx) commitAs(t *testing.T, name, mail, msg string, files map[string
 func TestRemotePushFactsListTheDistinctAuthorsSanitised(t *testing.T) {
 	p := newPushFx(t, 0)
 	p.commitAs(t, "Alice", "alice@example.org", "feat: a", map[string]string{"a": "1\n"})
-	p.commitAs(t, "Eve ‮RTL", "eve@example.org", "feat: b", map[string]string{"b": "1\n"})
+	p.commitAs(t, "Eve \u202eRTL", "eve@example.org", "feat: b", map[string]string{"b": "1\n"})
 	tip := p.commitAs(t, "Alice", "alice@example.org", "feat: c", map[string]string{"c": "1\n"})
 	p.upload(t)
 	p.mustPush(t, tip)

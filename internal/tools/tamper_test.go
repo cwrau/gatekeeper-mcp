@@ -162,7 +162,7 @@ func moveLocal(f *fixture) error {
 		"commit", "-q", "--allow-empty", "-m", "moved")
 	cmd.Env = gitEnv()
 	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("move local branch: %v: %s", err, out)
+		return fmt.Errorf("move local branch: %w: %s", err, out)
 	}
 	return nil
 }
@@ -316,7 +316,7 @@ func TestOnTamperReasonIsBounded(t *testing.T) {
 	}
 	huge := fmt.Errorf("%w: %s", gitexec.ErrTampered, strings.Repeat("é", 5000))
 	agent := errors.New("agent error")
-	if err := c.checkTamper(map[string]string{"k": "v"}, huge, agent); err != agent {
+	if err := c.checkTamper(map[string]string{"k": "v"}, huge, agent); !errors.Is(err, agent) {
 		t.Fatalf("err = %v", err)
 	}
 	reasons := f.tamperReasons()

@@ -83,7 +83,7 @@ func (r *Repo) changedBlobSize(ctx context.Context, from, tree string) (int64, e
 		return 0, err
 	}
 	var total int64
-	for _, line := range strings.Fields(string(sizes)) {
+	for line := range strings.FieldsSeq(string(sizes)) {
 		n, err := strconv.ParseInt(line, 10, 64)
 		if err != nil {
 			return 0, fmt.Errorf("unexpected object size %q", line)
@@ -115,8 +115,7 @@ func (r *Repo) Diff(ctx context.Context, base, tree string) (Patch, error) {
 	common := []string{"diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color",
 		"--src-prefix=a/", "--dst-prefix=b/"}
 	patch, err := r.git(ctx, o, append(append([]string{}, common...), "--binary", "--full-index", from, tree, "--")...)
-	var ol *outputLimitError
-	if errors.As(err, &ol) {
+	if _, ok := errors.AsType[*outputLimitError](err); ok {
 		return Patch{}, &TooLargeError{What: "patch", Size: int64(len(patch)), Limit: limit}
 	}
 	if err != nil {

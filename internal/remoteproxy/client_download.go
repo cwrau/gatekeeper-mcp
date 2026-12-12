@@ -48,12 +48,14 @@ func (c *Client) Download(ctx context.Context, info hostproto.DownloadInfo, dest
 		return errors.New("cannot create the download file")
 	}
 	defer func() {
-		f.Close()
+		if cerr := f.Close(); cerr != nil && err == nil {
+			err = errors.New("cannot write the download file")
+		}
 		if err != nil {
-			os.Remove(dest)
+			_ = os.Remove(dest)
 		}
 	}()
-	for n := 0; n < info.Chunks; n++ {
+	for n := range info.Chunks {
 		off := int64(n) * chunk
 		if err := c.chunkRetry(ctx, info.ID, n, f, off, min(chunk, info.Size-off)); err != nil {
 			return err
@@ -92,7 +94,7 @@ func (c *Client) DeleteDownload(ctx context.Context, id string) error {
 func (c *Client) chunkRetry(ctx context.Context, id string, n int, f *os.File, off, want int64) error {
 	tries := orInt(c.GetRetries, 3)
 	var lastErr error
-	for i := 0; i < tries; i++ {
+	for i := range tries {
 		if err := f.Truncate(off); err != nil {
 			return errors.New("cannot write the download file")
 		}

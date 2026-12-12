@@ -24,7 +24,6 @@ type runOpts struct {
 	outputCap int
 	timeout   time.Duration
 	extraEnv  []string
-	noRepo    bool
 	memLimit  int64
 	limiter   string
 }
@@ -114,8 +113,7 @@ func runGit(ctx context.Context, dir string, o runOpts, args ...string) ([]byte,
 		if cerr := ctx.Err(); cerr != nil {
 			return nil, fmt.Errorf("git %s: %w", args[0], cerr)
 		}
-		var ee *exec.ExitError
-		if errors.As(err, &ee) {
+		if ee, ok := errors.AsType[*exec.ExitError](err); ok {
 			return stdout.buf.Bytes(), &gitError{args: args, code: ee.ExitCode(), stderr: stderr.buf.String()}
 		}
 		return nil, fmt.Errorf("git %s: %w", args[0], err)

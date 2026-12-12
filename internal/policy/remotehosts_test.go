@@ -168,13 +168,13 @@ remote_hosts:
 }
 
 func TestRemoteHostQuotaAndRateValidation(t *testing.T) {
-	for key, max := range map[string]int{
+	for key, limit := range map[string]int{
 		"max_scratch_mib": 65536, "max_diff_store_mib": 65536, "max_upload_mib_per_day": 65536,
 		"calls_per_minute": 6000, "tier2_per_minute": 600, "max_pending": 20,
 	} {
 		loadErr(t, hostsBase+fmt.Sprintf("remote_hosts:\n  h:\n    %s: -1\n", key), key)
-		loadErr(t, hostsBase+fmt.Sprintf("remote_hosts:\n  h:\n    %s: %d\n", key, max+1), key)
-		load(t, hostsBase+fmt.Sprintf("remote_hosts:\n  h:\n    %s: %d\n", key, max))
+		loadErr(t, hostsBase+fmt.Sprintf("remote_hosts:\n  h:\n    %s: %d\n", key, limit+1), key)
+		load(t, hostsBase+fmt.Sprintf("remote_hosts:\n  h:\n    %s: %d\n", key, limit))
 	}
 }
 

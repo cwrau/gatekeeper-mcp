@@ -26,7 +26,7 @@ gatekeeper serve
 gatekeeper session register -label demo -map /workspace=/path/to/checkout
 ```
 
-The last command prints the session `id` and a bearer token, shown once. Point the sandbox's MCP client at `listen.mcp` with `Authorization: Bearer <token>`. Details: [Integration contract](#integration-contract) and [Deployment](#deployment). From a checkout, `go-task ci` runs vet, gofmt, the race tests and the build.
+The last command prints the session `id` and a bearer token, shown once. Point the sandbox's MCP client at `listen.mcp` with `Authorization: Bearer <token>`. Details: [Integration contract](#integration-contract) and [Deployment](#deployment). From a checkout, `go-task ci` runs vet, gofmt, golangci-lint (pinned in `tools/go.mod`), the race tests and the build.
 
 The config is one YAML file. A minimal shape (placeholders, see `examples/gatekeeper.yaml` for the full commented one):
 

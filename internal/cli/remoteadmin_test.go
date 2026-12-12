@@ -71,7 +71,7 @@ func TestRemoteServeServesTheAdminSocket(t *testing.T) {
 	raw, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	var reg struct{ ID, Token string }
-	if resp.StatusCode != 201 || json.Unmarshal(raw, &reg) != nil || reg.ID == "" || reg.Token == "" {
+	if resp.StatusCode != http.StatusCreated || json.Unmarshal(raw, &reg) != nil || reg.ID == "" || reg.Token == "" {
 		t.Fatalf("register %d %s", resp.StatusCode, raw)
 	}
 	resp, err = c.Get("http://admin/sessions")
@@ -83,9 +83,14 @@ func TestRemoteServeServesTheAdminSocket(t *testing.T) {
 	if !bytes.Contains(raw, []byte(reg.ID)) || bytes.Contains(raw, []byte(reg.Token)) {
 		t.Fatalf("list %s", raw)
 	}
-	req, _ := http.NewRequest("DELETE", "http://admin/sessions/"+reg.ID, nil)
-	if resp, err = c.Do(req); err != nil || resp.StatusCode != 204 {
-		t.Fatalf("delete %v %v", resp, err)
+	req, _ := http.NewRequest(http.MethodDelete, "http://admin/sessions/"+reg.ID, nil)
+	resp, err = c.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete %d", resp.StatusCode)
 	}
 
 	cancel()

@@ -555,11 +555,9 @@ func TestAdoptRace(t *testing.T) {
 	shas := make([]string, 2)
 	var wg sync.WaitGroup
 	for i := range objs {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			shas[i], errs[i] = Adopt(ctx, gitexec.OSRunner{}, repo, snap, objs[i], "main")
-		}()
+		})
 	}
 	wg.Wait()
 	wins, moved := 0, 0

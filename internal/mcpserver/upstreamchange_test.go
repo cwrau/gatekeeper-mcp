@@ -15,7 +15,7 @@ func defWith(token string) session.StoredUpstream {
 	return session.StoredUpstream{Name: "fake", Definition: d.Canonical(), Hash: d.Hash()}
 }
 
-func approveAfter(t *testing.T, p *proxyEnv, sess session.Session, kept map[string]string, change func()) (error, int32) {
+func approveAfter(t *testing.T, p *proxyEnv, sess session.Session, kept map[string]string, change func()) (int32, error) {
 	t.Helper()
 	errc := make(chan error, 1)
 	go func() {
@@ -29,7 +29,7 @@ func approveAfter(t *testing.T, p *proxyEnv, sess session.Session, kept map[stri
 	if err := p.mgr.DecideID(id, true, "test"); err != nil {
 		t.Fatal(err)
 	}
-	return recv(t, errc, "the call result"), before
+	return before, recv(t, errc, "the call result")
 }
 
 func requireRefusedUnstarted(t *testing.T, p *proxyEnv, err error, before int32) {
@@ -44,7 +44,7 @@ func requireRefusedUnstarted(t *testing.T, p *proxyEnv, err error, before int32)
 
 func TestApprovedCallRefusedWhenTheUpstreamWasReplaced(t *testing.T) {
 	p := setupProxy(t, "version: 2\n")
-	err, before := approveAfter(t, p, p.sessA, map[string]string{"fake": defWith("changed").Hash}, func() {
+	before, err := approveAfter(t, p, p.sessA, map[string]string{"fake": defWith("changed").Hash}, func() {
 		if serr := p.store.SetUpstreams(p.sessA.ID, map[string]session.StoredUpstream{"fake": defWith("changed")}); serr != nil {
 			t.Fatal(serr)
 		}
@@ -54,7 +54,7 @@ func TestApprovedCallRefusedWhenTheUpstreamWasReplaced(t *testing.T) {
 
 func TestApprovedCallRefusedWhenTheUpstreamWasRemoved(t *testing.T) {
 	p := setupProxy(t, "version: 2\n")
-	err, before := approveAfter(t, p, p.sessA, nil, func() {
+	before, err := approveAfter(t, p, p.sessA, nil, func() {
 		if serr := p.store.SetUpstreams(p.sessA.ID, nil); serr != nil {
 			t.Fatal(serr)
 		}
@@ -80,7 +80,7 @@ func TestApprovedHostCallRefusedWhenTheCatalogChanged(t *testing.T) {
 		if u, ok := c["fake"]; ok {
 			kept["fake"] = u.Hash
 		}
-		err, before := approveAfter(t, p, hs, kept, func() {
+		before, err := approveAfter(t, p, hs, kept, func() {
 			if _, serr := p.store.SetHostUpstreams("example-host", c); serr != nil {
 				t.Fatal(serr)
 			}
@@ -98,7 +98,7 @@ func TestApprovedHostCallRefusedWhenTheCatalogChanged(t *testing.T) {
 
 func TestApprovedCallRefusedDistinctlyWhenTheStoreFailsAtTheRecheck(t *testing.T) {
 	p := setupProxy(t, "version: 2\n")
-	err, before := approveAfter(t, p, p.sessA, map[string]string{"fake": defWith("x").Hash}, func() {
+	before, err := approveAfter(t, p, p.sessA, map[string]string{"fake": defWith("x").Hash}, func() {
 		if cerr := p.store.Close(); cerr != nil {
 			t.Fatal(cerr)
 		}

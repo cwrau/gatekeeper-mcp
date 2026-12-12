@@ -218,7 +218,7 @@ func TestUploadIDIsKeptWhenTheCallIsRefusedAsBusy(t *testing.T) {
 		t.Fatalf("busy: %d", rec.Code)
 	}
 	close(release)
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		e.srv.cmu.Lock()
 		n := e.srv.running["example-host"]
 		e.srv.cmu.Unlock()
@@ -304,7 +304,7 @@ func TestEnrollmentFailuresAreCountedPerClientAddressAndHost(t *testing.T) {
 		t.Fatal(err)
 	}
 	post := func(ip, token string) int {
-		req := httptest.NewRequest("POST", hostproto.PathEnroll, bytes.NewReader(mustJSON(t, hostproto.EnrollRequest{Host: "fresh", Token: token, PubKey: pub})))
+		req := httptest.NewRequest(http.MethodPost, hostproto.PathEnroll, bytes.NewReader(mustJSON(t, hostproto.EnrollRequest{Host: "fresh", Token: token, PubKey: pub})))
 		withEnrollHeaders(req, "fresh")
 		req.RemoteAddr = ip + ":1"
 		rec := httptest.NewRecorder()

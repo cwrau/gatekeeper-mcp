@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -130,16 +131,16 @@ func (f *fakeHost) forced(key string) int {
 
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(v)
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+	}
 }
 
 func (f *fakeHost) serve(w http.ResponseWriter, r *http.Request) {
 	rec := httptest.NewRecorder()
 	f.serveInner(rec, r)
 	h := w.Header()
-	for k, v := range rec.Header() {
-		h[k] = v
-	}
+	maps.Copy(h, rec.Header())
 	body := rec.Body.Bytes()
 	if rec.Header().Get("X-Test-Unauthed") == "" && !transient(rec.Code) {
 		signHash := hostauth.BodyHash(body)
@@ -151,7 +152,7 @@ func (f *fakeHost) serve(w http.ResponseWriter, r *http.Request) {
 	h.Del("X-Test-Unauthed")
 	h.Del("X-Test-Sig-Hash")
 	w.WriteHeader(rec.Code)
-	w.Write(body)
+	_, _ = w.Write(body)
 }
 
 func (f *fakeHost) serveInner(w http.ResponseWriter, r *http.Request) {
@@ -167,29 +168,29 @@ func (f *fakeHost) serveInner(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 	var key string
 	switch {
-	case r.Method == "POST" && path == hostproto.PathSessions:
+	case r.Method == http.MethodPost && path == hostproto.PathSessions:
 		key = "create-session"
-	case r.Method == "DELETE" && strings.HasPrefix(path, hostproto.PathSessions+"/"):
+	case r.Method == http.MethodDelete && strings.HasPrefix(path, hostproto.PathSessions+"/"):
 		key = "delete-session"
-	case r.Method == "GET" && strings.HasSuffix(path, "/have"):
+	case r.Method == http.MethodGet && strings.HasSuffix(path, "/have"):
 		key = "have"
-	case r.Method == "POST" && strings.HasSuffix(path, "/uploads"):
+	case r.Method == http.MethodPost && strings.HasSuffix(path, "/uploads"):
 		key = "upload-create"
-	case r.Method == "PUT" && strings.Contains(path, "/chunks/"):
+	case r.Method == http.MethodPut && strings.Contains(path, "/chunks/"):
 		key = "chunk"
-	case r.Method == "POST" && strings.HasSuffix(path, "/commit"):
+	case r.Method == http.MethodPost && strings.HasSuffix(path, "/commit"):
 		key = "upload-commit"
-	case r.Method == "GET" && strings.HasSuffix(path, "/tools") && strings.Contains(path, "/upstreams/"):
+	case r.Method == http.MethodGet && strings.HasSuffix(path, "/tools") && strings.Contains(path, "/upstreams/"):
 		key = "upstream-tools"
-	case r.Method == "GET" && strings.HasSuffix(path, "/upstreams"):
+	case r.Method == http.MethodGet && strings.HasSuffix(path, "/upstreams"):
 		key = "upstreams"
-	case r.Method == "POST" && path == hostproto.PathCalls:
+	case r.Method == http.MethodPost && path == hostproto.PathCalls:
 		key = "call"
-	case r.Method == "GET" && strings.HasPrefix(path, hostproto.Base+"/downloads/"):
+	case r.Method == http.MethodGet && strings.HasPrefix(path, hostproto.Base+"/downloads/"):
 		key = "download"
-	case r.Method == "DELETE" && strings.HasPrefix(path, hostproto.Base+"/downloads/"):
+	case r.Method == http.MethodDelete && strings.HasPrefix(path, hostproto.Base+"/downloads/"):
 		key = "delete-download"
-	case r.Method == "GET" && strings.HasPrefix(path, hostproto.PathCalls+"/"):
+	case r.Method == http.MethodGet && strings.HasPrefix(path, hostproto.PathCalls+"/"):
 		key = "poll"
 	default:
 		http.NotFound(w, r)
@@ -202,7 +203,9 @@ func (f *fakeHost) serveInner(w http.ResponseWriter, r *http.Request) {
 		if f.errorBody != "" {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(code)
-			json.NewEncoder(w).Encode(map[string]string{"error": f.errorBody})
+			if err := json.NewEncoder(w).Encode(map[string]string{"error": f.errorBody}); err != nil {
+				f.t.Error(err)
+			}
 			return
 		}
 		http.Error(w, "forced", code)
@@ -254,7 +257,7 @@ func (f *fakeHost) serveInner(w http.ResponseWriter, r *http.Request) {
 	case "upload-commit":
 		var uc hostproto.UploadCommit
 		if json.Unmarshal(body, &uc) != nil {
-			http.Error(w, "bad", 400)
+			http.Error(w, "bad", http.StatusBadRequest)
 			return
 		}
 		id := strings.Split(path, "/")[4]
@@ -263,17 +266,17 @@ func (f *fakeHost) serveInner(w http.ResponseWriter, r *http.Request) {
 		defer f.mu.Unlock()
 		up := f.uploads[id]
 		var all []byte
-		for i := 0; i < uc.Chunks; i++ {
+		for i := range uc.Chunks {
 			c, ok := up.chunks[i]
 			if !ok {
-				http.Error(w, "missing chunk", 400)
+				http.Error(w, "missing chunk", http.StatusBadRequest)
 				return
 			}
 			all = append(all, c...)
 		}
 		sum := sha256.Sum256(all)
 		if hex.EncodeToString(sum[:]) != uc.SHA256 {
-			http.Error(w, "sha mismatch", 400)
+			http.Error(w, "sha mismatch", http.StatusBadRequest)
 			return
 		}
 		f.committed[id] = uc
@@ -296,7 +299,9 @@ func (f *fakeHost) serveInner(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case rawOK:
 			w.Header().Set("Content-Type", "application/json")
-			w.Write([]byte(raw))
+			if _, err := w.Write([]byte(raw)); err != nil {
+				f.t.Error(err)
+			}
 		case ok:
 			writeJSON(w, hostproto.ToolsResponse{Tools: tools})
 		default:
@@ -305,7 +310,7 @@ func (f *fakeHost) serveInner(w http.ResponseWriter, r *http.Request) {
 	case "call":
 		var cr hostproto.CallRequest
 		if json.Unmarshal(body, &cr) != nil {
-			http.Error(w, "bad", 400)
+			http.Error(w, "bad", http.StatusBadRequest)
 			return
 		}
 		if cr.Tool != "git_commit" {
@@ -319,7 +324,7 @@ func (f *fakeHost) serveInner(w http.ResponseWriter, r *http.Request) {
 		}
 		var args hostproto.CommitArgs
 		if json.Unmarshal(cr.Args, &args) != nil {
-			http.Error(w, "bad", 400)
+			http.Error(w, "bad", http.StatusBadRequest)
 			return
 		}
 		f.mu.Lock()
@@ -357,7 +362,9 @@ func (f *fakeHost) serveInner(w http.ResponseWriter, r *http.Request) {
 		if f.dlUnsigned {
 			w.Header().Set("X-Test-Unauthed", "1")
 		}
-		w.Write(part)
+		if _, err := w.Write(part); err != nil {
+			f.t.Error(err)
+		}
 	case "poll":
 		id := path[strings.LastIndex(path, "/")+1:]
 		f.mu.Lock()
@@ -387,7 +394,7 @@ func (f *fakeHost) serveInner(w http.ResponseWriter, r *http.Request) {
 			obj, err := f.buildCommit(args)
 			if err != nil {
 				f.t.Errorf("build commit: %v", err)
-				http.Error(w, "x", 500)
+				http.Error(w, "x", http.StatusInternalServerError)
 				return
 			}
 			writeJSON(w, hostproto.CallStatus{State: hostproto.StateDone, Output: &hostproto.CallOutput{CommitObject: obj}})

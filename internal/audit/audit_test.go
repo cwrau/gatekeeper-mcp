@@ -91,8 +91,8 @@ func TestWriteAfterCloseFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if closeErr := l.Close(); closeErr != nil {
-		// Close error OK; file should still reject writes
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
 	}
 
 	writeErr := l.Write(Record{})
@@ -107,7 +107,6 @@ func TestOpenMultiLevelCreateWithUmask(t *testing.T) {
 	baseDir := t.TempDir()
 
 	for _, umask := range []int{0, 0o277} {
-		umask := umask
 		t.Run(fmt.Sprintf("umask_%o", umask), func(t *testing.T) {
 			oldUmask := syscall.Umask(umask)
 			t.Cleanup(func() {
@@ -391,7 +390,9 @@ func TestOpenOnUnwritableDirectory(t *testing.T) {
 	}
 
 	t.Cleanup(func() {
-		os.Chmod(subdir, 0o700)
+		if err := os.Chmod(subdir, 0o700); err != nil {
+			t.Error(err)
+		}
 	})
 
 	if err := os.Chmod(subdir, 0o500); err != nil {
@@ -778,7 +779,7 @@ func TestConcurrentWrites(t *testing.T) {
 	var wg sync.WaitGroup
 	wg.Add(numGoroutines)
 
-	for i := 0; i < numGoroutines; i++ {
+	for i := range numGoroutines {
 		go func(id int) {
 			defer wg.Done()
 			rec := Record{
@@ -858,10 +859,10 @@ func TestConcurrentWriteAndClose(t *testing.T) {
 	)
 
 	wg.Add(numWriters)
-	for i := 0; i < numWriters; i++ {
+	for range numWriters {
 		go func() {
 			defer wg.Done()
-			for n := 0; n < maxPerWriter; n++ {
+			for range maxPerWriter {
 				err := l.Write(Record{RequestID: writerSuccess})
 				if err != nil {
 					mu.Lock()
@@ -896,7 +897,7 @@ func TestConcurrentWriteAndClose(t *testing.T) {
 	mu.Unlock()
 
 	// Writes after Close must report os.ErrClosed.
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		if err := l.Write(Record{RequestID: "post-close"}); !errors.Is(err, os.ErrClosed) {
 			t.Fatalf("write after close: expected os.ErrClosed, got %v", err)
 		}
@@ -1035,7 +1036,7 @@ func TestWritePartialWithTruncateFailure(t *testing.T) {
 	if stickyErr == nil {
 		t.Fatalf("expected poisoned log to error")
 	}
-	if stickyErr != firstErr {
+	if !errors.Is(stickyErr, firstErr) {
 		t.Errorf("second Write must return the sticky error from the first failure:\n first:  %v\n second: %v", firstErr, stickyErr)
 	}
 	after, err := os.ReadFile(p)

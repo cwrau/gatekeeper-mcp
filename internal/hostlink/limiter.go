@@ -19,8 +19,8 @@ type bucketLimiter struct {
 	m     map[string]*bucket
 }
 
-func newBucketLimiter(burst int, every time.Duration, max int, now func() time.Time) *bucketLimiter {
-	return &bucketLimiter{burst: float64(burst), every: every, max: max, now: now, m: map[string]*bucket{}}
+func newBucketLimiter(burst int, every time.Duration, maxKeys int, now func() time.Time) *bucketLimiter {
+	return &bucketLimiter{burst: float64(burst), every: every, max: maxKeys, now: now, m: map[string]*bucket{}}
 }
 
 func (l *bucketLimiter) refill(b *bucket, now time.Time) {

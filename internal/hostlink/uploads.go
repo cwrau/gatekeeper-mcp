@@ -171,7 +171,7 @@ func (s *Server) createUpload(w http.ResponseWriter, r *http.Request, host strin
 	if err := os.MkdirAll(hostDir, 0o700); err == nil {
 		err = os.Mkdir(dir, 0o700)
 		if err == nil {
-			err = os.Chmod(dir, 0o700)
+			err = os.Chmod(dir, 0o700) //nolint:gosec // directory: owner-only rwx, the search bit is required
 		}
 		if err != nil {
 			_ = os.RemoveAll(dir)
@@ -210,15 +210,15 @@ func (s *Server) dropUpload(u *upload) {
 }
 
 func (s *Server) maxChunks(host string) int {
-	max := s.hostLimits(host).MaxUploadBytes
-	return int((max + s.o.ChunkSize - 1) / s.o.ChunkSize)
+	limit := s.hostLimits(host).MaxUploadBytes
+	return int((limit + s.o.ChunkSize - 1) / s.o.ChunkSize)
 }
 
 func parseIndex(raw string) (int, bool) {
 	if raw == "" || len(raw) > 6 {
 		return 0, false
 	}
-	for i := 0; i < len(raw); i++ {
+	for i := range len(raw) {
 		if raw[i] < '0' || raw[i] > '9' {
 			return 0, false
 		}
@@ -276,13 +276,13 @@ func (s *Server) putChunk(w http.ResponseWriter, r *http.Request, host string, b
 		u.charged[n] += extra
 	}
 	tmp := filepath.Join(u.dir, ".tmp-"+strconv.Itoa(n))
-	if err := os.WriteFile(tmp, body, 0o600); err != nil {
-		_ = os.Remove(tmp)
+	if err := os.WriteFile(tmp, body, 0o600); err != nil { //nolint:gosec // u.dir is server-created and n is a parseIndex-validated decimal integer
+		_ = os.Remove(tmp) //nolint:gosec // u.dir is server-created and n is a parseIndex-validated decimal integer
 		writeError(w, http.StatusInternalServerError, msgStoreUpload)
 		return
 	}
-	if err := os.Rename(tmp, filepath.Join(u.dir, strconv.Itoa(n))); err != nil {
-		_ = os.Remove(tmp)
+	if err := os.Rename(tmp, filepath.Join(u.dir, strconv.Itoa(n))); err != nil { //nolint:gosec // u.dir is server-created and n is a parseIndex-validated decimal integer
+		_ = os.Remove(tmp) //nolint:gosec // u.dir is server-created and n is a parseIndex-validated decimal integer
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
@@ -334,9 +334,9 @@ func validSHA256(s string) bool {
 	if len(s) != 64 {
 		return false
 	}
-	for i := 0; i < len(s); i++ {
+	for i := range len(s) {
 		c := s[i]
-		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
 			return false
 		}
 	}
@@ -444,7 +444,7 @@ func prepareUploadDir(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
+	if err := os.Chmod(dir, 0o700); err != nil { //nolint:gosec // directory: owner-only rwx, the search bit is required
 		return err
 	}
 	hosts, err := os.ReadDir(dir)

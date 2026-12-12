@@ -59,7 +59,7 @@ func requireStatus(t *testing.T, what string, err error, code int, msg string) {
 
 func TestRemoteP3HostileUploadBinding(t *testing.T) {
 	w := newP3(t, p3Opts{})
-	b := w.rworld.enroll(t, w.s, hostB)
+	b := w.enroll(t, w.s, hostB)
 	ctx, cancel := contextWithRemoteWait()
 	defer cancel()
 	sessB, err := b.client.CreateSession(ctx, "lab-b", "", time.Hour)

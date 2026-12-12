@@ -298,7 +298,7 @@ func (p *Pool) sessionDir(session string) (string, error) {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			return "", err
 		}
-		if err := os.Chmod(d, 0o700); err != nil {
+		if err := os.Chmod(d, 0o700); err != nil { //nolint:gosec // directory needs the search bit, 0700 is owner-only
 			return "", err
 		}
 	}
@@ -357,7 +357,7 @@ func (p *Pool) lookPath(command string) (string, error) {
 			continue
 		}
 		cand := filepath.Join(dir, command)
-		if st, err := os.Stat(cand); err == nil && st.Mode().IsRegular() && st.Mode().Perm()&0o111 != 0 {
+		if st, err := os.Stat(cand); err == nil && st.Mode().IsRegular() && st.Mode().Perm()&0o111 != 0 { //nolint:gosec // command has no slash so cand stays inside the PATH entry, stat only probes like exec.LookPath
 			return cand, nil
 		}
 	}
@@ -545,8 +545,7 @@ func (p *Pool) Call(ctx context.Context, sessionID, name string, d Def, tool str
 	}
 	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: arguments})
 	if err != nil {
-		var rpcErr *jsonrpc.Error
-		if errors.As(err, &rpcErr) {
+		if rpcErr, ok := errors.AsType[*jsonrpc.Error](err); ok {
 			return nil, fmt.Errorf("upstream rejected the call: code %d", rpcErr.Code)
 		}
 		if ctx.Err() != nil {
@@ -563,11 +562,9 @@ func (p *Pool) Call(ctx context.Context, sessionID, name string, d Def, tool str
 func retireAll(es []*entry) {
 	var wg sync.WaitGroup
 	for _, e := range es {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			e.retire()
-		}()
+		})
 	}
 	wg.Wait()
 }
@@ -652,15 +649,13 @@ func (p *Pool) Sweep(active func(sessionID string) bool) {
 		if p.o.IdleTimeout <= 0 {
 			continue
 		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			e.mu.Lock()
 			defer e.mu.Unlock()
 			if e.cs != nil && e.live && e.inflight == 0 && now.Sub(e.last) >= p.o.IdleTimeout {
 				e.closeLocked()
 			}
-		}()
+		})
 	}
 	retireAll(gone)
 	wg.Wait()

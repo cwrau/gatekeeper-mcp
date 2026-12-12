@@ -57,7 +57,7 @@ func (u *Upstreams) lookupDef(sessionID, name string) (upstream.Def, bool, error
 		def, perr := upstream.ParseDef(s.Definition)
 		if perr != nil {
 			slog.Warn("stored upstream definition is invalid", "session_id", sessionID, "upstream", name)
-			return upstream.Def{}, false, nil
+			return upstream.Def{}, false, nil //nolint:nilerr // an unparsable stored definition counts as absent; its parse error may echo secret values
 		}
 		return def, true, nil
 	}

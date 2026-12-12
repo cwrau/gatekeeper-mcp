@@ -71,7 +71,7 @@ func (r *Repo) Import(ctx context.Context, bundlePath string) error {
 		return err
 	}
 	var tips []string
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+	for line := range strings.SplitSeq(strings.TrimSpace(string(out)), "\n") {
 		if line == "" {
 			continue
 		}
@@ -106,7 +106,7 @@ func (r *Repo) deleteRefs(ctx context.Context, prefix string) {
 		return
 	}
 	var tx strings.Builder
-	for _, ref := range strings.Fields(string(out)) {
+	for ref := range strings.FieldsSeq(string(out)) {
 		fmt.Fprintf(&tx, "delete %s\n", ref)
 	}
 	if tx.Len() == 0 {

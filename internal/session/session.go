@@ -305,18 +305,10 @@ func (s *Store) Revoke(id string) (bool, error) {
 }
 
 func (s *Store) List() []Session {
-	rows, err := s.db.Query(`SELECT id FROM sessions ORDER BY id`)
+	ids, err := queryIDs(s.db, `SELECT id FROM sessions ORDER BY id`)
 	if err != nil {
 		return nil
 	}
-	var ids []string
-	for rows.Next() {
-		var id string
-		if rows.Scan(&id) == nil {
-			ids = append(ids, id)
-		}
-	}
-	_ = rows.Close()
 	out := make([]Session, 0, len(ids))
 	for _, id := range ids {
 		if sess, ok := s.load("id", id); ok {
@@ -329,20 +321,8 @@ func (s *Store) List() []Session {
 // PurgeExpired deletes every expired session (its paths and upstreams go with
 // it) and returns their ids.
 func (s *Store) PurgeExpired() ([]string, error) {
-	rows, err := s.db.Query(`SELECT id FROM sessions WHERE expires_at IS NOT NULL AND expires_at <= ?`, s.now().UnixNano())
+	ids, err := queryIDs(s.db, `SELECT id FROM sessions WHERE expires_at IS NOT NULL AND expires_at <= ?`, s.now().UnixNano())
 	if err != nil {
-		return nil, err
-	}
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			_ = rows.Close()
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	if err := rows.Close(); err != nil {
 		return nil, err
 	}
 	for _, id := range ids {
@@ -483,6 +463,30 @@ func (s *Store) ImportLegacy(jsonPath string) (int, error) {
 
 type execer interface {
 	Exec(query string, args ...any) (sql.Result, error)
+}
+
+type querier interface {
+	Query(query string, args ...any) (*sql.Rows, error)
+}
+
+func queryIDs(q querier, query string, args ...any) ([]string, error) {
+	rows, err := q.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return ids, nil
 }
 
 func (s *Store) markLegacyImported(e execer) error {

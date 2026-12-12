@@ -201,7 +201,7 @@ func TestAdoptVerifiesOpenPGPSignatures(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, l := range strings.Split(string(fp), "\n") {
+		for l := range strings.SplitSeq(string(fp), "\n") {
 			if strings.HasPrefix(l, "fpr:") {
 				return strings.Split(l, ":")[9]
 			}

@@ -13,7 +13,7 @@ func packState(t *testing.T, dir string) string {
 	t.Helper()
 	out := runGit(t, dir, "count-objects", "-v")
 	var keep []string
-	for _, l := range strings.Split(out, "\n") {
+	for l := range strings.SplitSeq(out, "\n") {
 		if !strings.HasPrefix(l, "size") {
 			keep = append(keep, l)
 		}
@@ -70,7 +70,7 @@ func TestImportFetchedLeavesNoGarbageOnFailure(t *testing.T) {
 			l := newLaptop(t)
 			c := commit(t, l.dir, "a.txt", "a\n", "base")
 			var tx strings.Builder
-			for i := 0; i < MaxFetchedRefs+1; i++ {
+			for i := range MaxFetchedRefs + 1 {
 				fmt.Fprintf(&tx, "create refs/heads/b%d %s\n", i, c)
 			}
 			cmd := exec.Command("git", "-C", l.dir, "update-ref", "--stdin")

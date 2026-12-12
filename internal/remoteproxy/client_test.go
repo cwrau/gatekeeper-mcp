@@ -193,7 +193,9 @@ func TestUploadRetriesTransientChunk(t *testing.T) {
 	c, f := newTestClient(t)
 	f.statusFor["chunk"] = []int{524}
 	path := filepath.Join(t.TempDir(), "b.bundle")
-	os.WriteFile(path, []byte("x"), 0o600)
+	if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := c.Upload(context.Background(), testRepoID, "", path); err != nil || f.count("chunk") != 2 {
 		t.Fatalf("err=%v chunks=%d", err, f.count("chunk"))
 	}
@@ -221,7 +223,9 @@ func TestHaveAndUploadSendTheRepoURL(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(t.TempDir(), "b.bundle")
-	os.WriteFile(path, []byte("x"), 0o600)
+	if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := c.Upload(context.Background(), testRepoID, url, path); err != nil {
 		t.Fatal(err)
 	}
@@ -239,7 +243,9 @@ func TestUploadCommitStepHasItsOwnTimeout(t *testing.T) {
 	c.CommitTimeout = 5 * time.Second
 	f.commitDelay = 300 * time.Millisecond
 	path := filepath.Join(t.TempDir(), "b.bundle")
-	os.WriteFile(path, []byte("x"), 0o600)
+	if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := c.Upload(context.Background(), testRepoID, "", path); err != nil {
 		t.Fatalf("slow commit step was cut: %v", err)
 	}

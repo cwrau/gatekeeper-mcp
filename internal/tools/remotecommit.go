@@ -247,7 +247,7 @@ func storeDiffLocked(dir string, p scratch.Patch, budget int64) (final string, c
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", false, err
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
+	if err := os.Chmod(dir, 0o700); err != nil { //nolint:gosec // directory needs the search bit, 0700 is owner-only
 		return "", false, err
 	}
 	final = filepath.Join(dir, p.SHA256+".patch.gz")
@@ -358,7 +358,7 @@ func configEntries(cfg map[string]string) ([]gitsafe.Entry, error) {
 
 func parseCommitHeaders(raw []byte) (tree string, parents []string) {
 	head, _, _ := bytes.Cut(raw, []byte("\n\n"))
-	for _, line := range strings.Split(string(head), "\n") {
+	for line := range strings.SplitSeq(string(head), "\n") {
 		switch {
 		case strings.HasPrefix(line, "tree "):
 			tree = strings.TrimPrefix(line, "tree ")
@@ -377,7 +377,7 @@ func commitMessageOf(raw []byte) string {
 func cleanCommitMessage(m string) string {
 	var out []string
 	blank := false
-	for _, line := range strings.Split(m, "\n") {
+	for line := range strings.SplitSeq(m, "\n") {
 		line = strings.TrimRight(line, " \t\v\f\r")
 		if line == "" {
 			blank = len(out) > 0
@@ -400,7 +400,7 @@ func (d *Deps) scratchRepo(sess session.Session, repoID, repoURL string) (*scrat
 }
 
 func (d *Deps) checkScratchLocation(dir string) (string, []string, error) {
-	real, err := filepath.EvalSymlinks(dir)
+	resolved, err := filepath.EvalSymlinks(dir)
 	if err != nil {
 		return "", nil, errors.New("scratch repository is not available")
 	}
@@ -414,12 +414,12 @@ func (d *Deps) checkScratchLocation(dir string) (string, []string, error) {
 			roots = append(roots, r)
 		}
 		for _, r := range roots {
-			if within(r, real) || within(real, r) {
+			if within(r, resolved) || within(resolved, r) {
 				return "", nil, errors.New("scratch repository is reachable from a mapped session root")
 			}
 		}
 	}
-	return real, others, nil
+	return resolved, others, nil
 }
 
 func (d *Deps) RemoteCommit(ctx context.Context, sess session.Session, in hostproto.CommitArgs) (CommitResult, error) {

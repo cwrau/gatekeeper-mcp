@@ -29,7 +29,7 @@ func (w *p3w) objectIDs(t *testing.T, repo string, args ...string) []string {
 	t.Helper()
 	out := sh(t, repo, append([]string{"rev-list", "--objects"}, args...)...)
 	var ids []string
-	for _, l := range strings.Split(out, "\n") {
+	for l := range strings.SplitSeq(out, "\n") {
 		if f := strings.Fields(l); len(f) > 0 {
 			ids = append(ids, f[0])
 		}

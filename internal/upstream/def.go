@@ -82,7 +82,7 @@ func hasNUL(s string) bool { return strings.IndexByte(s, 0) >= 0 }
 // hasControl reports control characters other than HTAB (CR, LF and NUL allow
 // header injection; the rest are never valid in a field value).
 func hasControl(s string) bool {
-	for i := 0; i < len(s); i++ {
+	for i := range len(s) {
 		if c := s[i]; (c < 0x20 && c != '\t') || c == 0x7f {
 			return true
 		}
@@ -94,7 +94,7 @@ func validEnvKey(k string) bool {
 	if k == "" || len(k) > 256 {
 		return false
 	}
-	for i := 0; i < len(k); i++ {
+	for i := range len(k) {
 		c := k[i]
 		switch {
 		case c == '_', c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z':
@@ -110,7 +110,7 @@ func validHeaderName(k string) bool {
 	if k == "" || len(k) > 256 {
 		return false
 	}
-	for i := 0; i < len(k); i++ {
+	for i := range len(k) {
 		c := k[i]
 		switch {
 		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9', strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0:

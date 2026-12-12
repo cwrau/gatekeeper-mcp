@@ -35,7 +35,9 @@ func enrollServer(t *testing.T, status int, got *hostproto.EnrollRequest) *httpt
 			t.Error("enroll must be unsigned")
 		}
 		if got != nil {
-			json.NewDecoder(r.Body).Decode(got)
+			if err := json.NewDecoder(r.Body).Decode(got); err != nil {
+				t.Error(err)
+			}
 		}
 		if status == http.StatusOK {
 			body, _ := json.Marshal(hostauth.EnrollResponse{ServerKey: base64.StdEncoding.EncodeToString(testServerPub)})
@@ -304,7 +306,9 @@ func TestStoreRefusesLooseFile(t *testing.T) {
 	if err := st.Add(Session{ID: "a", TokenHash: HashToken(tok)}); err != nil {
 		t.Fatal(err)
 	}
-	os.Chmod(filepath.Join(dir, SessionsFile), 0o644)
+	if err := os.Chmod(filepath.Join(dir, SessionsFile), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if _, ok := st.Lookup(tok); ok {
 		t.Fatal("loose sessions file accepted")
 	}
@@ -343,10 +347,17 @@ func TestValidatePathMap(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	os.WriteFile(filepath.Join(home, ".gitconfig"), []byte("x"), 0o644)
-	os.WriteFile(filepath.Join(home, "file"), []byte("x"), 0o644)
-	os.Symlink(proj, filepath.Join(root, "link"))
-	os.Symlink(filepath.Join(home, ".ssh"), filepath.Join(root, "sshlink"))
+	for _, f := range []string{".gitconfig", "file"} {
+		if err := os.WriteFile(filepath.Join(home, f), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(proj, filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(home, ".ssh"), filepath.Join(root, "sshlink")); err != nil {
+		t.Fatal(err)
+	}
 	forb := DefaultForbidden(state, home)
 
 	good, err := ValidatePathMap([]session.PathPair{{Container: "/workspace", Host: filepath.Join(root, "link")}}, forb)
@@ -395,7 +406,9 @@ func TestValidatePathMap(t *testing.T) {
 func TestScrubMapsAndHidesHostPaths(t *testing.T) {
 	root := resolvedTemp(t)
 	proj := filepath.Join(root, "proj")
-	os.MkdirAll(proj, 0o755)
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	pm := []session.PathPair{{Container: "/workspace", Host: proj}}
 	got := Scrub(pm, proj, "fatal: "+proj+"/a/b failed; also /etc/passwd and ~/.ssh/id and <worktree>/x https://example.com/p")
 	for _, bad := range []string{root, "/etc", ".ssh"} {
@@ -418,9 +431,7 @@ func TestStoreSerializesWritersAcrossInstances(t *testing.T) {
 	const per = 25
 	var wg sync.WaitGroup
 	for w := range 2 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			st := OpenStore(dir)
 			for i := range per {
 				id := fmt.Sprintf("%d-%d", w, i)
@@ -429,7 +440,7 @@ func TestStoreSerializesWritersAcrossInstances(t *testing.T) {
 					return
 				}
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	list, err := OpenStore(dir).List()
@@ -437,9 +448,7 @@ func TestStoreSerializesWritersAcrossInstances(t *testing.T) {
 		t.Fatalf("%d sessions after concurrent adds from two stores, want %d (%v)", len(list), 2*per, err)
 	}
 	for w := range 2 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			st := OpenStore(dir)
 			for i := range per {
 				if _, err := st.Remove(fmt.Sprintf("%d-%d", w, i)); err != nil {
@@ -447,7 +456,7 @@ func TestStoreSerializesWritersAcrossInstances(t *testing.T) {
 					return
 				}
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	if list, err := OpenStore(dir).List(); err != nil || len(list) != 0 {

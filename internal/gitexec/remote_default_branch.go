@@ -18,7 +18,7 @@ func RemoteDefaultBranch(ctx context.Context, r Runner, repo Repo, url string) (
 		return "", fmt.Errorf("%w: ls-remote exit %d: %s", ErrRemote, res.ExitCode, strings.TrimSpace(res.Stderr))
 	}
 	branch := ""
-	for _, line := range strings.Split(strings.TrimSuffix(res.Stdout, "\n"), "\n") {
+	for line := range strings.SplitSeq(strings.TrimSuffix(res.Stdout, "\n"), "\n") {
 		target, name, ok := strings.Cut(line, "\t")
 		if !ok || name != "HEAD" {
 			continue

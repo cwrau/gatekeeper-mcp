@@ -728,13 +728,13 @@ func TestInflightWaitsAndRefusesAfterClose(t *testing.T) {
 		close(entered)
 		<-release
 	}))
-	go h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil))
+	go h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/", nil))
 	<-entered
 	if tr.closeAndWait(50 * time.Millisecond) {
 		t.Fatal("closeAndWait returned true while a handler runs")
 	}
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/", nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", nil))
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("after close: %d", rec.Code)
 	}

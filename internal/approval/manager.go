@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/url"
 	"sort"
 	"strconv"
@@ -155,9 +156,7 @@ func NewManager(timeout time.Duration, baseURL string, n Notifier) *Manager {
 // cloneFacts copies facts so neither callers nor View readers share the internal map; nil becomes empty.
 func cloneFacts(f map[string]string) map[string]string {
 	out := make(map[string]string, len(f))
-	for k, v := range f {
-		out[k] = v
-	}
+	maps.Copy(out, f)
 	return out
 }
 

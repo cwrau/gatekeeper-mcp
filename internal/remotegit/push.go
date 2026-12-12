@@ -28,11 +28,11 @@ var (
 	ErrNothingToBundle = errors.New("the tip is already reachable from the have commits")
 )
 
-func Haves(ctx context.Context, r gitexec.Runner, repo gitexec.Repo, max int) ([]string, error) {
-	if max <= 0 {
-		max = defaultHaves
+func Haves(ctx context.Context, r gitexec.Runner, repo gitexec.Repo, limit int) ([]string, error) {
+	if limit <= 0 {
+		limit = defaultHaves
 	}
-	max = min(max, maxHave)
+	limit = min(limit, maxHave)
 	out, err := git(ctx, r, repo, gitexec.HardenedOpts{}, "for-each-ref", "--sort=-committerdate", "--format=%(objecttype) %(objectname)", "refs/heads", "refs/remotes")
 	if err != nil {
 		return nil, err
@@ -52,7 +52,7 @@ func Haves(ctx context.Context, r gitexec.Runner, repo gitexec.Repo, max int) ([
 	if res.ExitCode == 0 {
 		add(res.Stdout)
 	}
-	for _, line := range strings.Split(out, "\n") {
+	for line := range strings.SplitSeq(out, "\n") {
 		if kind, id, ok := strings.Cut(line, " "); ok && kind == "commit" {
 			add(id)
 		}
@@ -65,14 +65,14 @@ func Haves(ctx context.Context, r gitexec.Runner, repo gitexec.Repo, max int) ([
 		return nil, err
 	}
 	keep := map[string]bool{}
-	for _, l := range strings.Fields(ind) {
+	for l := range strings.FieldsSeq(ind) {
 		if id, err := objectID(repo, l); err == nil {
 			keep[id] = true
 		}
 	}
 	var tips []string
 	for _, id := range ordered {
-		if keep[id] && len(tips) < max {
+		if keep[id] && len(tips) < limit {
 			tips = append(tips, id)
 		}
 	}
@@ -167,7 +167,7 @@ func parseOldCommit(raw string) (commitParts, error) {
 	}
 	p := commitParts{message: []byte(msg)}
 	haveTree := false
-	for _, l := range strings.Split(head, "\n") {
+	for l := range strings.SplitSeq(head, "\n") {
 		if strings.HasPrefix(l, " ") {
 			continue
 		}

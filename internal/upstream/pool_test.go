@@ -17,8 +17,9 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func newTestPool(t *testing.T, o Options) *Pool {
@@ -283,14 +284,12 @@ func TestConcurrentCallsSweepAndCloseSession(t *testing.T) {
 	p := newTestPool(t, Options{IdleTimeout: time.Millisecond, Now: clk.Now, Dial: fakeDial(echoServer(&calls), &dials)})
 	var wg sync.WaitGroup
 	for range 4 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for range 30 {
 				_, _ = p.Call(context.Background(), "a1", "up", stdioDef(), "echo", echoArgs(t, "x"))
 				_, _ = p.Tools(context.Background(), "a1", "up", stdioDef())
 			}
-		}()
+		})
 	}
 	wg.Add(2)
 	go func() {
@@ -1018,7 +1017,7 @@ func TestCallAfterRetireExceptRefusesAReplacedDefinition(t *testing.T) {
 
 func TestReplacementRacingACallNeverStartsTheOldDefinition(t *testing.T) {
 	oldD, newD := Def{Command: "old"}, Def{Command: "new"}
-	for i := 0; i < 300; i++ {
+	for i := range 300 {
 		var calls, dials, late atomic.Int32
 		var retired atomic.Bool
 		inner := fakeDial(echoServer(&calls), &dials)

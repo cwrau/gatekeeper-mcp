@@ -13,7 +13,7 @@ func dirBomb(t *testing.T, e *env, dirs int) string {
 	s := newSrc(t)
 	empty := s.blob("")
 	var top []entry
-	for i := 0; i < dirs; i++ {
+	for i := range dirs {
 		sub := s.tree(entry{"100644", "f", empty})
 		top = append(top, entry{"40000", fmt.Sprintf("d%05d", i), sub})
 	}
@@ -75,7 +75,7 @@ func TestUnstageRemovesWorktreeButKeepsRepo(t *testing.T) {
 
 func TestDirSizeCountsDirectoriesAndEmptyFiles(t *testing.T) {
 	root := t.TempDir()
-	for i := 0; i < 50; i++ {
+	for i := range 50 {
 		d := filepath.Join(root, fmt.Sprintf("d%d", i))
 		if err := os.Mkdir(d, 0o700); err != nil {
 			t.Fatal(err)

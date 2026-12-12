@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -88,8 +89,7 @@ func Open(path string) (*Log, error) {
 		// We need to create the final directory.
 		// Create directories top-down (reverse toCreate order) with explicit chmod.
 		// This works correctly under restrictive umasks (e.g., 0o277).
-		for i := len(toCreate) - 1; i >= 0; i-- {
-			dir := toCreate[i]
+		for _, dir := range slices.Backward(toCreate) {
 			if err := mkdir(dir, 0o700); err != nil {
 				if errors.Is(err, os.ErrExist) {
 					// Someone else created it concurrently; never chmod a directory we did not create.
@@ -98,7 +98,7 @@ func Open(path string) (*Log, error) {
 				return nil, fmt.Errorf("mkdir audit directory %q: %w", dir, err)
 			}
 			// Mkdir succeeded; explicitly chmod to be umask-independent
-			if err := os.Chmod(dir, 0o700); err != nil {
+			if err := os.Chmod(dir, 0o700); err != nil { //nolint:gosec // directory needs the search bit, 0700 is owner-only
 				return nil, fmt.Errorf("chmod audit directory %q: %w", dir, err)
 			}
 		}
@@ -121,8 +121,7 @@ func Open(path string) (*Log, error) {
 
 	// Always chmod to 0o600 to ensure even pre-existing files have correct mode
 	if err := f.Chmod(0o600); err != nil {
-		f.Close()
-		return nil, fmt.Errorf("chmod audit log %q: %w", path, err)
+		return nil, errors.Join(fmt.Errorf("chmod audit log %q: %w", path, err), f.Close())
 	}
 
 	return &Log{w: f}, nil

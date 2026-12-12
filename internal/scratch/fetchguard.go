@@ -105,7 +105,7 @@ func (r *Repo) dropNamespace(ctx context.Context, remoteName string) error {
 		return err
 	}
 	var refs []string
-	for _, ref := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+	for ref := range strings.SplitSeq(strings.TrimSpace(string(out)), "\n") {
 		if strings.HasPrefix(ref, prefix) {
 			refs = append(refs, ref)
 		}
@@ -215,7 +215,7 @@ func (r *Repo) EndFetch(ctx context.Context, remoteName string) error {
 	err := r.m.ensureRoom(r.cfg, r.host, 0, r.Dir)
 	if errors.Is(err, ErrQuotaExceeded) {
 		if derr := r.dropNamespace(ctx, remoteName); derr != nil {
-			return fmt.Errorf("%w (dropping the fetched refs failed: %v)", err, derr)
+			return fmt.Errorf("%w (dropping the fetched refs failed: %w)", err, derr)
 		}
 	}
 	return err

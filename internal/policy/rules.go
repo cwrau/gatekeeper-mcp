@@ -76,14 +76,11 @@ type compiledTool struct {
 	args, facts []namedSet
 }
 
-// TierPtr returns a pointer to t, for building Rule values.
-func TierPtr(t Tier) *Tier { return &t }
-
 // ToolRule builds a compiled rule that matches a tool name and nothing else.
 // It panics on an invalid regular expression and is meant for tests and
 // embedding, not for configuration files.
 func ToolRule(toolRegex string, tier Tier) Rule {
-	r := Rule{Tier: TierPtr(tier), Match: Match{Tools: map[string]ToolMatch{toolRegex: {}}}}
+	r := Rule{Tier: new(tier), Match: Match{Tools: map[string]ToolMatch{toolRegex: {}}}}
 	if err := r.compile("rule"); err != nil {
 		panic(err)
 	}

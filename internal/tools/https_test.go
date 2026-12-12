@@ -194,7 +194,7 @@ func (h *hostFacts) Forge(_ context.Context, host string) (string, error) {
 
 func TestHTTPSRepoBranches(t *testing.T) {
 	cfg := &policy.Config{GitHTTPS: true}
-	hf := &hostFacts{fakeFacts: fakeFacts{forge: "github"}}
+	hf := &hostFacts{forge: "github"}
 	d := &Deps{Facts: hf}
 	repo, err := d.httpsRepo(bg(), cfg, gitexec.Repo{}, "ssh://git@Git.Example.com:2222/o/r.git")
 	if err != nil || !slices.Equal(hf.asked, []string{"git.example.com"}) || repo.HTTPS["git.example.com"] != "gh" {

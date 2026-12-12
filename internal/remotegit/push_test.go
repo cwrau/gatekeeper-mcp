@@ -66,7 +66,7 @@ func objectCount(t *testing.T, dir string) string {
 	t.Helper()
 	out := runGit(t, dir, "count-objects", "-v")
 	var keep []string
-	for _, l := range strings.Split(out, "\n") {
+	for l := range strings.SplitSeq(out, "\n") {
 		if strings.HasPrefix(l, "count:") || strings.HasPrefix(l, "in-pack:") {
 			keep = append(keep, l)
 		}
@@ -262,7 +262,7 @@ func stripSignature(obj []byte) []byte {
 	head, msg, _ := bytes.Cut(obj, []byte("\n\n"))
 	var keep []string
 	skip := false
-	for _, l := range strings.Split(string(head), "\n") {
+	for l := range strings.SplitSeq(string(head), "\n") {
 		switch {
 		case strings.HasPrefix(l, "gpgsig"):
 			skip = true
@@ -350,7 +350,7 @@ func TestAdoptResignedRejectsAndLeavesTheRepositoryUntouched(t *testing.T) {
 		}, ErrInvalidCommit},
 		{"more than 50 entries", func(s *scenario) {
 			s.res = nil
-			for i := 0; i < 51; i++ {
+			for i := range 51 {
 				s.res = append(s.res, hostproto.ResignedCommit{Old: strings.Repeat(strconv.FormatInt(int64(i%10), 16), 40), New: fmt.Sprintf("%040x", i+1), Object: []byte("x")})
 			}
 		}, ErrBadResign},
@@ -370,8 +370,8 @@ func TestAdoptResignedRejectsAndLeavesTheRepositoryUntouched(t *testing.T) {
 			saved, savedOlds, tip := s.res, s.olds, s.newTip
 			s.olds = []string{side}
 			s.chain(nil)
-			entry := s.res[0]
-			s.olds, s.res, s.newTip = savedOlds, append(saved, entry), tip
+			saved = append(saved, s.res[0])
+			s.olds, s.res, s.newTip = savedOlds, saved, tip
 		}, ErrBadResign},
 		{"tip mapping mismatch", func(s *scenario) { s.newTip = s.res[1].New }, ErrBadResign},
 		{"old tip not replaced", func(s *scenario) { s.res = s.res[:2]; s.newTip = s.res[1].New }, ErrBadResign},
@@ -394,7 +394,7 @@ func TestAdoptResignedRejectsAndLeavesTheRepositoryUntouched(t *testing.T) {
 		{"second author line", func(s *scenario) {
 			head, msg, _ := bytes.Cut(s.res[2].Object, []byte("\n\n"))
 			var author string
-			for _, l := range strings.Split(string(head), "\n") {
+			for l := range strings.SplitSeq(string(head), "\n") {
 				if strings.HasPrefix(l, "author ") {
 					author = l
 				}
@@ -404,7 +404,7 @@ func TestAdoptResignedRejectsAndLeavesTheRepositoryUntouched(t *testing.T) {
 		{"missing committer", func(s *scenario) {
 			var keep []string
 			head, msg, _ := bytes.Cut(s.res[2].Object, []byte("\n\n"))
-			for _, l := range strings.Split(string(head), "\n") {
+			for l := range strings.SplitSeq(string(head), "\n") {
 				if !strings.HasPrefix(l, "committer ") {
 					keep = append(keep, l)
 				}

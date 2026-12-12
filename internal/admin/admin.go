@@ -301,8 +301,7 @@ func (a *API) register(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err != nil {
-		var tooBig *http.MaxBytesError
-		if errors.As(err, &tooBig) {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			fail(w, http.StatusRequestEntityTooLarge, "request body too large")
 			return
 		}
@@ -380,8 +379,7 @@ func decodeUpstreamDefs(w http.ResponseWriter, r *http.Request) (map[string]sess
 		}
 	}
 	if err != nil {
-		var tooBig *http.MaxBytesError
-		if errors.As(err, &tooBig) {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			fail(w, http.StatusRequestEntityTooLarge, "request body too large")
 			return nil, false
 		}
@@ -559,7 +557,7 @@ func harden(next http.Handler) http.Handler {
 		r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 		defer func() {
 			if rec := recover(); rec != nil {
-				if rec == http.ErrAbortHandler {
+				if rec == http.ErrAbortHandler { //nolint:errorlint // recover() value, not a wrapped error; net/http compares it the same way
 					panic(rec)
 				}
 				fail(w, http.StatusInternalServerError, "internal error")

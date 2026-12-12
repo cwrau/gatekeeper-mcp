@@ -15,10 +15,6 @@ const (
 	maxResignedBytes = 4 << 20
 )
 
-func isGitTool(tool string) bool {
-	return tool == hostproto.ToolGitPush || tool == hostproto.ToolGitFetch
-}
-
 func (s *Server) callPush(w http.ResponseWriter, host string, sess session.Session, req hostproto.CallRequest) {
 	var args hostproto.PushArgs
 	if err := decodeJSON(req.Args, &args); err != nil {

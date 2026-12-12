@@ -2,7 +2,7 @@ package remotegit
 
 import (
 	"context"
-	"crypto/sha1"
+	"crypto/sha1" //nolint:gosec // SHA-1 repos define object ids as SHA-1, recompute must match git
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -171,7 +171,7 @@ func existing(ctx context.Context, r gitexec.Runner, repo gitexec.Repo, scratch 
 		return nil, err
 	}
 	var known []string
-	for _, l := range strings.Fields(out) {
+	for l := range strings.FieldsSeq(out) {
 		if id, err := objectID(repo, l); err == nil && slices.Contains(have, id) {
 			known = append(known, id)
 		}
@@ -322,7 +322,7 @@ func checkCommit(snap Snap, obj []byte) error {
 	}
 	var trees, parents []string
 	signed := false
-	for _, line := range strings.Split(header, "\n") {
+	for line := range strings.SplitSeq(header, "\n") {
 		if strings.HasPrefix(line, " ") {
 			continue
 		}
@@ -360,11 +360,11 @@ func firstLine(s string) string {
 }
 
 func recompute(repo gitexec.Repo, obj []byte) string {
-	h := sha1.New()
+	h := sha1.New() //nolint:gosec // SHA-1 repos define object ids as SHA-1, recompute must match git
 	if repo.HexLen() == 64 {
 		h = sha256.New()
 	}
-	io.WriteString(h, "commit "+strconv.Itoa(len(obj))+"\x00")
+	h.Write([]byte("commit " + strconv.Itoa(len(obj)) + "\x00"))
 	h.Write(obj)
 	return hex.EncodeToString(h.Sum(nil))
 }

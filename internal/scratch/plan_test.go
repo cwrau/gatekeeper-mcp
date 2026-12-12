@@ -112,7 +112,7 @@ func TestPlanTipInKnownIsEmpty(t *testing.T) {
 }
 
 func TestPlanKeepsMessageBytesAndOddAuthors(t *testing.T) {
-	msg := "subject\n\nbody with ‮ bidi\ttab\r\nCRLF and no trailing newline"
+	msg := "subject\n\nbody with \u202e bidi\ttab\r\nCRLF and no trailing newline"
 	authors := []string{
 		"Ada Author <ada@example.com> 1700000000 +0100",
 		"A <a@b> 1 +0000",

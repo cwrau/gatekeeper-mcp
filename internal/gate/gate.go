@@ -223,8 +223,7 @@ type DetailedError interface {
 }
 
 func auditError(err error) string {
-	var d DetailedError
-	if errors.As(err, &d) {
+	if d, ok := errors.AsType[DetailedError](err); ok {
 		return d.AuditDetail()
 	}
 	return err.Error()

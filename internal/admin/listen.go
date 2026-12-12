@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -49,7 +50,7 @@ func Listen(socketPath string) (net.Listener, error) {
 		return nil, errors.Join(err, lock.Close())
 	}
 	return &guardedListener{
-		Listener: newPeerListener(ln, peerUID, uint32(os.Getuid()), newRejectReporter(os.Stderr, time.Now).report),
+		Listener: newPeerListener(ln, peerUID, uint32(os.Getuid()), newRejectReporter(os.Stderr, time.Now).report), //nolint:gosec // Linux uids are uint32 and getuid never returns a negative value
 		sock:     socketPath, info: info, lock: lock,
 	}, nil
 }
@@ -217,13 +218,13 @@ func prepareDir(dir string) error {
 	if len(missing) == 0 {
 		return checkDir(dir)
 	}
-	for i := len(missing) - 1; i >= 0; i-- {
-		if err := os.Mkdir(missing[i], 0o700); err != nil {
-			return fmt.Errorf("mkdir %q: %w", missing[i], err)
+	for _, m := range slices.Backward(missing) {
+		if err := os.Mkdir(m, 0o700); err != nil {
+			return fmt.Errorf("mkdir %q: %w", m, err)
 		}
 		// Explicit chmod makes the result independent of the umask.
-		if err := os.Chmod(missing[i], 0o700); err != nil {
-			return fmt.Errorf("chmod %q: %w", missing[i], err)
+		if err := os.Chmod(m, 0o700); err != nil { //nolint:gosec // directory: owner-only rwx, the search bit is required to reach the socket
+			return fmt.Errorf("chmod %q: %w", m, err)
 		}
 	}
 	return nil

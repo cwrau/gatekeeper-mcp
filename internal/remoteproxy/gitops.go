@@ -9,7 +9,7 @@ import (
 )
 
 type GitOps interface {
-	Haves(ctx context.Context, repo gitexec.Repo, max int) ([]string, error)
+	Haves(ctx context.Context, repo gitexec.Repo, limit int) ([]string, error)
 	BundleTip(ctx context.Context, repo gitexec.Repo, tip string, have []string, out string) error
 	ReadTip(ctx context.Context, repo gitexec.Repo, branch string) (string, error)
 	AdoptResigned(ctx context.Context, repo gitexec.Repo, branch, oldTip string, res []hostproto.ResignedCommit, newTip string) error
@@ -30,8 +30,8 @@ func (c *Committer) ops() GitOps {
 	return realOps{git: c.Git, verify: c.Verify, requireLimit: c.RequireMemLimit}
 }
 
-func (o realOps) Haves(ctx context.Context, repo gitexec.Repo, max int) ([]string, error) {
-	return remotegit.Haves(ctx, o.git, repo, max)
+func (o realOps) Haves(ctx context.Context, repo gitexec.Repo, limit int) ([]string, error) {
+	return remotegit.Haves(ctx, o.git, repo, limit)
 }
 
 func (o realOps) BundleTip(ctx context.Context, repo gitexec.Repo, tip string, have []string, out string) error {
