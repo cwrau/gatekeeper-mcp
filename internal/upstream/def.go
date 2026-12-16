@@ -17,6 +17,8 @@ import (
 	"io"
 	"net/url"
 	"strings"
+
+	"github.com/cwrau/gatekeeper-mcp/internal/browserrelay"
 )
 
 type Kind string
@@ -147,6 +149,9 @@ func (d Def) validate() error {
 		for k, v := range d.Env {
 			if !validEnvKey(k) {
 				return errors.New("an env name is invalid")
+			}
+			if browserrelay.ReservedEnv(k) {
+				return errors.New("env must not set " + k + ": gatekeeper sets the browser login relay variables itself")
 			}
 			if len(v) > maxValueBytes || hasNUL(v) {
 				return errors.New("an env value is too long or invalid")

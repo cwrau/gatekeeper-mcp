@@ -106,3 +106,14 @@ func TestParseDefRejectsControlCharsInHeaderValues(t *testing.T) {
 		t.Errorf("HTAB rejected: %v", err)
 	}
 }
+
+func TestParseDefRejectsBrowserRelayEnv(t *testing.T) {
+	for _, k := range []string{"BROWSER", "XDG_CURRENT_DESKTOP", "XDG_UTILS_OVERRIDE_DE", "GATEKEEPER_BROWSER_SOCKET", "GATEKEEPER_BROWSER_DISPLAY"} {
+		if _, err := ParseDef([]byte(`{"command":"c","env":{"` + k + `":"x"}}`)); err == nil {
+			t.Errorf("%s accepted in a definition's env", k)
+		}
+	}
+	if _, err := ParseDef([]byte(`{"command":"c","env":{"DISPLAY":":0"}}`)); err != nil {
+		t.Errorf("DISPLAY refused: %v", err)
+	}
+}

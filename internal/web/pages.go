@@ -46,6 +46,8 @@ func init() {
 	template.Must(pages.New("action").Parse(head + `<h1>{{.Summary}}</h1>
 <p>Action {{.ID}} ({{.Kind}})</p>
 <p>Raised <time datetime="{{.Created}}">{{.Created}}</time>, expires <time datetime="{{.Expires}}">{{.Expires}}</time></p>
+{{if .Note}}<p>{{.Note}}</p>{{end}}
+{{if .Link}}<p><a href="{{.Link}}" rel="noreferrer noopener">Open the login page</a></p>{{end}}
 <p><a href="/">Back to the inbox</a></p>
 </body></html>
 `))
@@ -100,9 +102,17 @@ func (s *Server) serveAction(w http.ResponseWriter, r *http.Request, id string) 
 		notFound(w)
 		return
 	}
+	var link, note string
+	if s.cfg.ActionDetail != nil {
+		link, note = s.cfg.ActionDetail(id)
+		if u, err := url.Parse(link); err != nil || u.Scheme != "https" || u.Host == "" {
+			link = ""
+		}
+	}
 	render(w, "action", map[string]any{
 		"Title": "Action needed", "ID": a.ID, "Kind": approval.InlineHTML(a.Kind), "Summary": approval.InlineHTML(a.Summary),
 		"Created": a.CreatedAt.UTC().Format(time.RFC3339), "Expires": a.ExpiresAt.UTC().Format(time.RFC3339),
+		"Link": link, "Note": note,
 	}, false)
 }
 

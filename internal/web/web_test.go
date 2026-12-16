@@ -958,3 +958,36 @@ func TestActionPageEscapesText(t *testing.T) {
 		}
 	}
 }
+
+func TestActionPageShowsDetail(t *testing.T) {
+	details := map[string][2]string{
+		"0123456789ab": {"https://login.example.com/device?user_code=WXYZ", "Confirm the login on that page."},
+		"ba9876543210": {"", "Finish it in the laptop's browser."},
+		"aaaaaaaaaaaa": {"javascript:alert(1)", ""},
+	}
+	e := newEnv(t, func(c *Config) {
+		c.ActionDetail = func(id string) (string, string) { d := details[id]; return d[0], d[1] }
+	})
+	a := newSoftAuth(t, testHost, testOrigin)
+	e.enroll(t, "phone", a)
+	putAction(e, "0123456789ab", "device_code", "kubectl-oidc_login needs a device login at login.example.com")
+	putAction(e, "ba9876543210", "browser_login", "kubectl-oidc_login needs a browser login at login.example.com")
+	putAction(e, "aaaaaaaaaaaa", "browser_login", "x needs a browser login at login.example.com")
+	b := e.browser()
+	b.login(t, a, "/")
+	dc := b.get("/act/0123456789ab")
+	if dc.code != 200 || !strings.Contains(dc.body, `href="https://login.example.com/device?user_code=WXYZ"`) || !strings.Contains(dc.body, `rel="noreferrer noopener"`) || !strings.Contains(dc.body, "Confirm the login on that page.") {
+		t.Fatalf("device code page: %q", dc.body)
+	}
+	bl := b.get("/act/ba9876543210")
+	if bl.code != 200 || strings.Contains(bl.body, "Open the login page") || !strings.Contains(bl.body, "Finish it in the laptop&#39;s browser.") {
+		t.Fatalf("browser login page: %q", bl.body)
+	}
+	js := b.get("/act/aaaaaaaaaaaa")
+	if strings.Contains(js.body, "javascript:") {
+		t.Fatalf("unsafe link rendered: %q", js.body)
+	}
+	if inbox := b.get("/"); strings.Contains(inbox.body, "user_code") {
+		t.Fatalf("inbox leaks the link: %q", inbox.body)
+	}
+}
