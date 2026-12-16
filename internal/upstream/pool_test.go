@@ -1052,3 +1052,20 @@ func TestReplacementRacingACallNeverStartsTheOldDefinition(t *testing.T) {
 		}
 	}
 }
+
+func TestRealStdioChildGetsExtraEnv(t *testing.T) {
+	p := newTestPool(t, Options{Path: "/usr/bin:/bin:" + filepath.Dir(os.Args[0]), ExtraEnv: []string{"BROWSER=/x/gatekeeper-browser-open", "GATEKEEPER_BROWSER_SOCKET=/run/gk/browser.sock"}})
+	res, err := p.Call(context.Background(), "a1", "up", helperDef("sek"), "env", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	has := map[string]bool{}
+	for l := range strings.SplitSeq(textOf(res), "\n") {
+		has[l] = true
+	}
+	for _, want := range []string{"BROWSER=/x/gatekeeper-browser-open", "GATEKEEPER_BROWSER_SOCKET=/run/gk/browser.sock", "UPSTREAM_SECRET=sek"} {
+		if !has[want] {
+			t.Errorf("child environment lacks %q", want)
+		}
+	}
+}

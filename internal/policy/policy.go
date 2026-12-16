@@ -112,14 +112,15 @@ type Config struct {
 	GitHooks string `yaml:"git_hooks"`
 	// GitHTTPS moves pushes and fetches of every host gh or glab is logged in to (forge
 	// detection) from ssh to https with that CLI's login; see gitexec.Repo.HTTPS.
-	GitHTTPS          bool             `yaml:"git_https"`
-	Upstreams         UpstreamSettings `yaml:"upstreams"`
-	Version           Int              `yaml:"version"`
-	Default           *Tier            `yaml:"default"`
-	MCPDefault        *Tier            `yaml:"mcp_default"`
-	FourEyes          *bool            `yaml:"four_eyes"`
-	ProtectedFallback []string         `yaml:"protected_fallback"`
-	Rules             []Rule           `yaml:"rules"`
+	GitHTTPS          bool                 `yaml:"git_https"`
+	Upstreams         UpstreamSettings     `yaml:"upstreams"`
+	BrowserRelay      BrowserRelaySettings `yaml:"browser_relay"`
+	Version           Int                  `yaml:"version"`
+	Default           *Tier                `yaml:"default"`
+	MCPDefault        *Tier                `yaml:"mcp_default"`
+	FourEyes          *bool                `yaml:"four_eyes"`
+	ProtectedFallback []string             `yaml:"protected_fallback"`
+	Rules             []Rule               `yaml:"rules"`
 
 	webKey string
 }
@@ -573,6 +574,9 @@ func (c *Config) validate() error {
 		}
 	}
 	if err := c.validateWeb(); err != nil {
+		return err
+	}
+	if err := c.normalizeBrowserRelay(); err != nil {
 		return err
 	}
 	if err := approval.ValidateNotifyURLTemplate(c.Approval.NotifyURLTemplate, c.NotifyBase()); err != nil {

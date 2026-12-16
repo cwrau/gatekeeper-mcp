@@ -5,14 +5,19 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 
 	"github.com/cwrau/gatekeeper-mcp/internal/admin"
 	"github.com/cwrau/gatekeeper-mcp/internal/app"
+	"github.com/cwrau/gatekeeper-mcp/internal/browserrelay"
 	"github.com/cwrau/gatekeeper-mcp/internal/cli"
 )
 
 func main() {
+	if filepath.Base(os.Args[0]) == browserrelay.HelperName {
+		os.Exit(browserrelay.RunHelper(browserrelay.HelperEnv{Args: os.Args[1:], Environ: os.Environ(), Stderr: os.Stderr}))
+	}
 	os.Exit(cli.Run(os.Args[1:], cli.Env{
 		Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr, Getenv: os.Getenv,
 		Interactive: interactive,

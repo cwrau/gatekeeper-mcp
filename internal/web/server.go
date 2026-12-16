@@ -62,6 +62,7 @@ type Config struct {
 	SessionMax     time.Duration
 	ClientIPHeader string
 	RateLimit      int
+	ActionDetail   func(id string) (link, note string)
 }
 
 type webSession struct {

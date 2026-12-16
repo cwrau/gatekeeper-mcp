@@ -64,6 +64,7 @@ type Options struct {
 	Group      func(sessionID string) (group string, ok bool)
 	GroupLimit func(group string) int
 	Now        func() time.Time
+	ExtraEnv   []string
 	// Dial builds the transport for d. nil means the production dial. dir is the
 	// session's working directory for a stdio upstream, empty otherwise. The
 	// returned *exec.Cmd (may be nil) lets the pool kill the process group.
@@ -256,6 +257,7 @@ func (p *Pool) baseEnv(d Def) []string {
 		"LANG=" + cmp.Or(os.Getenv("LANG"), "C.UTF-8"),
 		"PATH=" + cmp.Or(p.o.Path, os.Getenv("PATH")),
 	}
+	env = append(env, p.o.ExtraEnv...)
 	keys := make([]string, 0, len(d.Env))
 	for k := range d.Env {
 		keys = append(keys, k)

@@ -148,6 +148,76 @@ A human action is something only the user can do that is not a policy decision, 
 - One open action per deduplication key (for example one per issuer and client), so an agent that retries in a loop causes one notification, not one per call. An action closes when it is done, canceled, replaced by a newer one for the same key, or expired: after 10 minutes, `phone_sign` after 5 minutes, at most 1 hour. At most 64 are open at once and at most 8 action notifications run at once (beyond that a notification is dropped and logged; the action stays open and listed). Actions live in memory: a restart forgets them.
 - `<web.origin>/act/<id>` (passkey login) shows an open action; `<web.origin>/` lists them under "Actions needed". Unknown, closed and expired ids return 404.
 
+### Browser login relay
+
+Off unless `browser_relay.origins` is set. It is for local tools that open a browser for a login and then wait on a loopback callback (`http://localhost:<port>/?code=...&state=...`), for example `kubectl oidc-login` (kubelogin) under an MCP server. Instead of a browser, such a tool runs the capture helper `gatekeeper-browser-open`. The helper hands the URL to gatekeeper, which:
+
+- always opens the URL in the machine's own browser too, through `browser_relay.local_opener` (default `xdg-open`) run in gatekeeper's environment (which therefore needs the desktop's `DISPLAY` or `WAYLAND_DISPLAY`, for a systemd user unit for example through `systemctl --user import-environment`), so at the machine everything works as before and whoever finishes first wins;
+- checks the URL and, if it passes, raises a `browser_login` (or `device_code`) [human action](#human-actions) and keeps a queue item for the phone app.
+
+The helper is the gatekeeper binary under another name: `ln -s gatekeeper ~/.local/bin/gatekeeper-browser-open`. It connects to `$GATEKEEPER_BROWSER_SOCKET`, else `$XDG_RUNTIME_DIR/gatekeeper/browser.sock` (gatekeeper's `browser_relay.socket`, default `browser.sock` next to `listen.admin_socket`; a 0600 socket in a 0700 directory that only accepts the same uid). If gatekeeper is not reachable or does not take the URL, the helper falls back to `xdg-open` with the saved display (`GATEKEEPER_BROWSER_DISPLAY`, `GATEKEEPER_BROWSER_WAYLAND_DISPLAY`, `GATEKEEPER_BROWSER_DESKTOP`), or exits 1 when none was saved; the tool then reports that it could not open a browser (kubelogin prints the URL).
+
+What gatekeeper checks (anything that fails is opened locally only and audited, without a notification):
+
+- Only `http` and `https` URLs are taken at all.
+- The owner is the first ancestor of the helper whose name is not `xdg-open`, `sh`, `bash` or `dash`; the chain must not reach the user manager (`systemd`), pid 1 or gatekeeper itself, and the owner must share gatekeeper's network namespace. Its name (the basename of its executable) goes into the summary, for example `kubectl-oidc_login needs a browser login at login.example.com`.
+- A loopback start URL (`http://localhost|127.0.0.1|[::1]:<port>/...`, what kubelogin opens) is only fetched when that port is a listening socket of the owner process (matched through `/proc/<pid>/net/tcp{,6}` and `/proc/<pid>/fd`). Gatekeeper sends one GET to the address the owner listens on, never through a proxy and without following redirects (5 s), and takes the `Location` of the redirect as the login URL.
+- The login URL must be absolute https, at most 4 KiB, ASCII without spaces or control characters, without user info, and its origin must be listed in `browser_relay.origins`.
+- With a `redirect_uri` (relay mode) it needs `response_type=code`, `client_id`, `state`, `code_challenge` and `code_challenge_method=S256`, each exactly once, and the `redirect_uri` must be `http` on `localhost`, `127.0.0.1` or `[::1]` with an explicit port that is a listening socket of the owner. A login without PKCE S256 is refused; there is no switch to allow it.
+- Without a `redirect_uri` (a device-code verification URL) the URL is "open only": a `device_code` action whose page shows the URL as a link, because the tool polls the issuer itself.
+- A URL with a `redirect_uri` but no owner process (a detached opener) is "open only" too, a `browser_login` action named `unknown-tool` with nothing to relay.
+
+The captured URL carries `state`, the PKCE challenge or a device `user_code`, so it never goes into a notification, the audit log or the inbox; only the login-protected `/act/<id>` page of a `device_code` action shows it. Deduplication: one action per issuer origin and client id (`device:<origin>` for device codes), and a newer capture replaces the older one. The action closes as `done` when the owner process exits (pidfd), which happens when the login succeeded, failed or timed out, and expires after 10 minutes (600 s). Give the tool at least that long: kubelogin `--authentication-timeout-sec=600`.
+
+Until the phone app exists (next phase) there is no network route for the relay: away from the machine the notification tells the user that a login waits, and the login can only be finished at the machine (device codes from any device). The relayed callback is delivered like this, already built and tested:
+
+- The callback must be `http` on a loopback host with the stored port and path, carry the stored `state` exactly once and a `code` or `error`, and be at most 4 KiB. A mismatch is refused and does not use up the item.
+- An item is used once: the first matching callback claims it under a lock, a second one gets "already relayed". An expired item is refused, and expiry and delivery cannot both win.
+- At delivery the port must still be a listening socket of the same owner process (pid and start time). Then gatekeeper sends exactly one GET to it (no proxy, no redirects, 10 s, body discarded) and returns the tool's status. So a callback can only ever reach the tool that asked, never another loopback service.
+
+#### Device API contract for the phone app
+
+Planned routes on the web listener, device-signed like the other device requests (request signature with the device key, response signed by main, nonce and time window); not served yet.
+
+- `GET /device/v1/queue?wait=45` returns `{"browser_logins": [<item>...]}`, each item:
+
+  ```json
+  {
+    "id": "0123456789ab",
+    "kind": "browser_login",
+    "tool": "kubectl-oidc_login",
+    "origin_host": "login.example.com",
+    "login_url": "https://login.example.com/auth?...",
+    "relay": true,
+    "callback_port": 18000,
+    "callback_path": "/",
+    "state": "...",
+    "expires_at": "2026-12-16T10:00:00Z"
+  }
+  ```
+
+  `kind` is `browser_login` or `device_code`. With `relay: false` (device codes and logins without an owner) the app only opens `login_url`; `callback_port`, `callback_path` and `state` are absent.
+- For `relay: true` the app binds `127.0.0.1:<callback_port>` and `[::1]:<callback_port>` (both, `SO_REUSEADDR`; at least one must succeed, else it shows "port busy" and does not open the login), opens `login_url` in a Custom Tab, accepts exactly one GET on `callback_path` whose `state` equals the item's (anything else gets 404 and the app keeps waiting), and stops at `expires_at`.
+- `POST /device/v1/relay/<id>` with `{"callback_url": "http://localhost:18000/?code=...&state=..."}` returns `{"status": <tool's HTTP status>}` with 200, or an error: 404 unknown id, 409 not relayable or already relayed, 410 expired or the tool no longer waits ("the login is no longer waiting, start it again"), 422 callback does not match.
+
+#### The environment override for MCP servers
+
+A tool reaches the helper only through its environment. These settings make `xdg-open` (also Node `open`'s bundled copy), Python's and Rust's `webbrowser`, and `gh` call the helper, whether or not the machine has a desktop:
+
+| Variable | Value |
+|---|---|
+| `BROWSER` | path of `gatekeeper-browser-open` |
+| `XDG_CURRENT_DESKTOP` | `X-Generic` (generic mode in xdg-utils 1.2.1, so no `gio open`/`kde-open`) |
+| `XDG_UTILS_OVERRIDE_DE` | `generic` (the same for newer xdg-utils) |
+| `DISPLAY`, `WAYLAND_DISPLAY` | removed (without a display generic `xdg-open` goes straight to `BROWSER`) |
+| `GATEKEEPER_BROWSER_DISPLAY`, `GATEKEEPER_BROWSER_WAYLAND_DISPLAY`, `GATEKEEPER_BROWSER_DESKTOP` | optional: the original values, for the helper's fallback when gatekeeper is down |
+| `GATEKEEPER_BROWSER_SOCKET` | optional: the socket, when it is not `$XDG_RUNTIME_DIR/gatekeeper/browser.sock` |
+
+- stdio upstreams gatekeeper runs: nothing to do. With the relay on, gatekeeper adds `BROWSER` (`browser_relay.helper`, default `gatekeeper-browser-open` next to the gatekeeper binary), `XDG_CURRENT_DESKTOP`, `XDG_UTILS_OVERRIDE_DE` and `GATEKEEPER_BROWSER_SOCKET` to their environment, which has no display anyway. A definition's `env` may not set `BROWSER`, `XDG_CURRENT_DESKTOP`, `XDG_UTILS_OVERRIDE_DE` or any `GATEKEEPER_BROWSER_*` variable; such a definition is refused at registration.
+- MCP servers that run on their own (a daemon gatekeeper reaches over http, or one an agent client starts itself): set the variables in that server's environment. For a systemd user unit, link `contrib/systemd/gatekeeper-browser.conf` into the unit's drop-in directory (`~/.config/systemd/user/<unit>.service.d/`); drop-in directories match unit-name prefixes, so each unit needs its own link. For a server an agent client starts, put them in that server's `env` in the client's MCP config. Other process managers: the same variables in their syntax.
+- Leave out servers that drive a browser as their job (browser automation) and servers in containers (they reach neither the socket nor the host's loopback). A bridge in front of a server (for example `mcp-proxy`) must pass its environment to the child.
+- A server without the override behaves as before. A tool that opens a browser some other way (an absolute browser path, `gio open` directly, the desktop portal over D-Bus) is not captured, and without a display it may no longer open a browser at all: check each server's login path before adding the override.
+
 ### Web login with passkeys
 
 The web listener serves the login and the approval pages only on the host of `web.origin`. Any other `Host` header, the loopback address included, gets the same 404 as an unknown path; only `GET /healthz` and the secret links `/a/<uuid>` answer on every host. No route trusts the source address, so a local process that talks to the loopback port directly gets what an anonymous internet client gets.
@@ -495,7 +565,16 @@ upstreams:                                                  # all optional
   idle_timeout: 30m
   max_processes: 32
   path: /home/me/.local/bin:/usr/bin
+browser_relay:                                              # optional, off without origins
+  origins:
+    - https://login.example.com
+  local_opener:                                             # default: xdg-open
+    - xdg-open
+  socket: /run/user/1000/gatekeeper/browser.sock            # default: browser.sock next to listen.admin_socket
+  helper: /home/me/.local/bin/gatekeeper-browser-open       # default: next to the gatekeeper binary
 ```
+
+- `browser_relay` turns on the [browser login relay](#browser-login-relay). `origins` are the issuers whose login pages may become notifications, written `https://host[:port]` (no path); a default port is dropped. `local_opener` is the command (argv, the URL is appended) that opens a captured URL in the machine's own browser, run with gatekeeper's environment minus `BROWSER`. `helper` is the `BROWSER` value given to stdio upstreams; by default it is `gatekeeper-browser-open` in the directory gatekeeper was started from (its unresolved `argv[0]`, else the first one on `PATH`, else next to the resolved binary), and with the relay on gatekeeper refuses to start when that file is missing or not executable. Without `origins` the other keys are refused. `origins` and `local_opener` apply to the next capture; turning the relay on or off, `socket` and `helper` need a restart.
 
 - `state_db` holds the sessions and the upstream definitions in one SQLite database. It defaults to `gatekeeper.db` next to `sessions_path`. Tokens are stored as their SHA-256 only. The upstream definitions, including their secrets, are stored in plain form. This is gatekeeper's first at-rest store of secrets: the database, its directory, the `-wal` and `-shm` files and `<state dir>/upstream` must never be visible to a sandbox. The database file is created with mode 0600, in a 0700 directory if gatekeeper creates it; an existing directory keeps its mode. Revoking a session deletes its upstreams in the same transaction. An expired session is refused at once by the token lookup, but its row and its upstreams are deleted by the sweep that runs once a minute.
 - `sessions_path` is only the one-time import source. At startup, if the import was not done before and the file exists, its sessions are imported in one transaction and the file is renamed to `<sessions_path>.imported`. It is never deleted. The transaction also records the import in the database (the `legacy_imported` row in `meta`), and a recorded import is never repeated: a leftover file, for example after a failed rename, is ignored and cannot bring back a revoked session. A failed rename of a leftover file only logs a warning. A malformed file, or an entry without `id`, `token_hash` or `path_map`, aborts startup with an error and changes nothing.
@@ -525,7 +604,7 @@ The unit deliberately has no `[Install]` section. Wiring it into boot (a `Wanted
 - `approval.client_ip_header` is required with `web.origin`. Behind a Cloudflare tunnel use `CF-Connecting-IP`: Cloudflare's edge refuses a request that brings its own value of it. `X-Forwarded-For` (the client's value is kept and the real address appended), `True-Client-IP`, `Forwarded` and `X-Forwarded-Host` pass through from the client and are refused by the config validation. Another proxy must overwrite whatever header is configured, otherwise a client can pick its own rate-limit key. A request without it falls back to the proxy's address, which all such requests then share. The rate limits only key on it; no route trusts it for access.
 - `audit_path`, `sessions_path`, `state_db` and `listen.admin_socket` must be absolute and clean. Missing directories are created with mode 0700. An existing audit or socket directory must not be accessible to group or others, and the socket directory must be owned by the server's user. The audit log and the state database are mode 0600. Sessions and upstream definitions live in the state database (see [Configuration](#configuration)); `sessions_path` is only read once, to import an old session file.
 - The server sets its own HTTP timeouts. The MCP listener has no write timeout, because a call can wait for approval. Header read timeout is 10 s and idle timeout 60 s. The web listener has 10 s header, 15 s read, 30 s write and 60 s idle timeouts. Nothing logs requests or headers.
-- `SIGHUP` reloads the config file. The rules, `default`, `mcp_default`, `four_eyes`, `protected_fallback`, `repo_config_allow`, `git_hooks` and `git_https` (the proxy reads the policy on every call) apply to the next call, and the reload clears the gathered-facts cache. Listener addresses, the state paths (including `state_db`), `notify_command`, the `approval` and `web` settings, the `limits` and the `upstreams` settings need a restart; the server logs which of them changed. An invalid file keeps the running config.
+- `SIGHUP` reloads the config file. The rules, `default`, `mcp_default`, `four_eyes`, `protected_fallback`, `repo_config_allow`, `git_hooks` and `git_https` (the proxy reads the policy on every call) apply to the next call, and the reload clears the gathered-facts cache. Listener addresses, the state paths (including `state_db`), `notify_command`, the `approval` and `web` settings, the `limits` and the `upstreams` settings, and turning `browser_relay` on or off or changing its `socket` or `helper`, need a restart; the server logs which of them changed. An invalid file keeps the running config.
 - `SIGINT`/`SIGTERM` shut down: the listeners stop accepting, waiting approvals are canceled, running actions get a 10 s grace period and are then canceled, in-flight handlers and notifiers are awaited (bounded), then the upstream pool closes, then the audit log, and the session database last. The admin socket is removed. A shutdown takes up to about 17 s (10 s grace period, 2 s margin, 5 s wait for handlers), plus up to 30 s more if the upstream pool has to wait for an upstream that is still connecting (the connect limit).
 - At startup and then hourly, stale per-call shadow git directories older than one hour are removed.
 
@@ -629,6 +708,7 @@ With `git_https: false`, or for a host no CLI is logged in to, nothing changes. 
 - The MCP listener has no rate limit for failed authentication. Tokens are 256-bit random values. Limit connections with a firewall or connection cap if the listener is exposed beyond the sandbox bridge.
 - After approval, an action runs to completion even if the agent disconnects, bounded by 10 minutes. The result is then only in the audit log. Shutting down during a remote merge can record `failed` for a merge that did land. Killing the process mid-action leaves a `decision` record without a `result`. The audit log is not fsynced.
 - For a tier 2 force push, the remote tip is looked up with the host's credentials (`git ls-remote`, read only) before the human decides, and a tier 2 merge reads the PR's reviews from the forge. Both happen only when the tier 2 rate limit and the pending cap would let the request through.
+- Browser login relay: any process of the same uid can feed the capture socket. It can only make gatekeeper notify for an allow-listed issuer (which would log the user in to the real issuer) and open URLs in the machine's browser, which it could do itself. Process names are chosen by the process, so the tool name in a summary is a hint, not proof. Gatekeeper takes the helper's ancestry and the port owner from `/proc` while the helper waits for the answer; a process that exits and whose pid is reused in between is caught by the start-time check. Linux only.
 - `notify_command` gets the server's full environment. On timeout or shutdown only its direct child process is killed; processes it started can outlive the server.
 - Every revoked session id stays in the approval manager's revoked set for the lifetime of the process (one short string per revoked session).
 - Replacing a session's upstream set records the valid definitions in the pool before the old process is stopped in the background. A call that looked up the new definition in the few milliseconds between the store write and that record is refused once with `upstream changed` and succeeds on retry. Stored remote call results are bounded per host (32 MiB) but a running call's result is only counted once it finishes, so a host can briefly hold up to 8 running results (4 MiB each) on top. On `mcp:` calls from remote hosts, main turns the JSON escapes `<`, `>` and `&` inside strings into `<`, `>` and `&`, so a client that deliberately sends those escapes sees the unescaped text in the approval page.

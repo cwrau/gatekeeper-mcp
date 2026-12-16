@@ -28,6 +28,7 @@ import (
 	"github.com/cwrau/gatekeeper-mcp/internal/admin"
 	"github.com/cwrau/gatekeeper-mcp/internal/approval"
 	"github.com/cwrau/gatekeeper-mcp/internal/audit"
+	"github.com/cwrau/gatekeeper-mcp/internal/browserrelay"
 	"github.com/cwrau/gatekeeper-mcp/internal/forge"
 	"github.com/cwrau/gatekeeper-mcp/internal/gate"
 	"github.com/cwrau/gatekeeper-mcp/internal/gitexec"
@@ -90,6 +91,7 @@ type Options struct {
 	// ShutdownTimeout is the grace period running actions get at shutdown
 	// before they are canceled (zero: 10 s).
 	ShutdownTimeout time.Duration
+	BrowserOpen     func(ctx context.Context, argv []string, url string) error
 }
 
 // Run serves with the production defaults until ctx is canceled. SIGHUP
@@ -110,6 +112,7 @@ type app struct {
 	hostlink *hostlink.Server
 	scratch  *scratch.Manager
 	web      *web.Server
+	relay    *browserrelay.Relay
 
 	alertSem chan struct{}
 	bgMu     sync.Mutex
@@ -249,6 +252,17 @@ func RunWith(ctx context.Context, o Options) (err error) {
 		return errors.Join(fmt.Errorf("listen admin: %w", err), closeListeners())
 	}
 	lns = append(lns, adminLn)
+	relay, err := a.startBrowserRelay(cfg, al)
+	if err != nil {
+		return errors.Join(err, closeListeners())
+	}
+	if relay != nil {
+		defer func() {
+			if cerr := relay.close(); cerr != nil {
+				err = errors.Join(err, fmt.Errorf("close browser relay: %w", cerr))
+			}
+		}()
+	}
 
 	// Before any git runs: leftovers of an earlier process are removed.
 	a.sweep()
@@ -260,7 +274,7 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	mcpSrv := mcpServer(track.wrap(mcpserver.Handler(deps, a.sessions, mcpserver.WithUpstreams(a.pool))), base)
 	a.web, err = web.New(web.Config{
 		Origin: cfg.Web.Origin, SessionIdle: cfg.Web.SessionIdle, SessionMax: cfg.Web.SessionMax,
-		ClientIPHeader: cfg.Approval.ClientIPHeader, RateLimit: int(cfg.Approval.RateLimit),
+		ClientIPHeader: cfg.Approval.ClientIPHeader, RateLimit: int(cfg.Approval.RateLimit), ActionDetail: a.actionDetail,
 	}, a.mgr, a.sessions)
 	if err != nil {
 		return errors.Join(fmt.Errorf("web listener: %w", err), closeListeners())
@@ -384,6 +398,7 @@ func (a *app) poolOptions(cfg *policy.Config) upstream.Options {
 		Active:       a.sessions.Active,
 		Group:        a.sessionHost,
 		GroupLimit:   func(host string) int { return hostProcessLimit(a.policy(), host) },
+		ExtraEnv:     browserEnv(cfg),
 	}
 }
 
@@ -618,6 +633,9 @@ func restartOnly(prev, next *policy.Config) []string {
 		{"approval.rate_limit", prev.Approval.RateLimit != next.Approval.RateLimit},
 		{"limits.tool_calls_per_minute", prev.Limits.ToolCallsPerMinute != next.Limits.ToolCallsPerMinute},
 		{"limits.tier2_requests_per_minute", prev.Limits.Tier2RequestsPerMinute != next.Limits.Tier2RequestsPerMinute},
+		{"browser_relay.origins (on/off)", prev.BrowserRelay.Enabled() != next.BrowserRelay.Enabled()},
+		{"browser_relay.socket", prev.BrowserRelay.Socket != next.BrowserRelay.Socket},
+		{"browser_relay.helper", prev.BrowserRelay.Helper != next.BrowserRelay.Helper},
 	} {
 		if f.changed {
 			out = append(out, f.name)
