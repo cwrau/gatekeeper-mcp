@@ -874,3 +874,24 @@ func TestWebListAndRevoke(t *testing.T) {
 		}
 	}
 }
+
+func TestRegisterSandboxedFlag(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		want *bool
+	}{
+		{nil, nil},
+		{[]string{"-sandboxed=false"}, new(false)},
+		{[]string{"-sandboxed=true"}, new(true)},
+		{[]string{"-sandboxed"}, new(true)},
+	} {
+		h := newHarness()
+		args := append([]string{"session", "register", "-label", "l", "-map", "/w=/h"}, c.args...)
+		if got := h.run(args...); got != ExitOK {
+			t.Fatalf("%v: exit %d, stderr %q", c.args, got, h.stderr.String())
+		}
+		if !reflect.DeepEqual(h.client.register.Sandboxed, c.want) {
+			t.Fatalf("%v: sandboxed = %v", c.args, h.client.register.Sandboxed)
+		}
+	}
+}

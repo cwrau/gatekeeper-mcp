@@ -180,7 +180,7 @@ func (u *Upstreams) invoke(ctx context.Context, sess session.Session, ref upstre
 		Policy:  cfg,
 		Session: sess,
 		Tool:    full,
-		Action:  policy.Action{Tool: full, Args: scalars, Profile: sess.Profile, SessionHost: sess.Host},
+		Action:  policy.Action{Tool: full, Args: scalars, Profile: sess.Profile, SessionHost: sess.Host, Unsandboxed: sess.Unsandboxed},
 		Desc: approval.Desc{Tool: full, Facts: map[string]string{
 			"server": ref.name, "tool": tool, "arguments": pretty.String(),
 		}},

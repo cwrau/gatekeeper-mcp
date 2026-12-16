@@ -164,9 +164,11 @@ func (r Request) auditFacts() map[string]string {
 	return r.Desc.Facts
 }
 
+func sandboxed(s session.Session) *bool { return new(s.Sandboxed()) }
+
 func record(r Request, id, tier, phase string) audit.Record {
 	return audit.Record{
-		RequestID: id, Phase: phase, SessionID: r.Session.ID, SessionLabel: r.Session.Label,
+		RequestID: id, Phase: phase, SessionID: r.Session.ID, SessionLabel: r.Session.Label, Sandboxed: sandboxed(r.Session),
 		Tool: r.Tool, Facts: r.auditFacts(), Tier: tier,
 	}
 }
@@ -249,7 +251,7 @@ func (g *Gate) Reject(sess session.Session, tool string, facts map[string]string
 		return errors.Join(err, idErr)
 	}
 	werr := g.write(audit.Record{
-		RequestID: id, Phase: "decision", SessionID: sess.ID, SessionLabel: sess.Label,
+		RequestID: id, Phase: "decision", SessionID: sess.ID, SessionLabel: sess.Label, Sandboxed: sandboxed(sess),
 		Tool: tool, Facts: facts, Tier: policy.Deny.String(), Decision: "denied", Error: reason,
 	})
 	return errors.Join(err, werr)
@@ -274,7 +276,7 @@ func (g *Gate) tamper(sess session.Session, tool string, facts map[string]string
 		return err
 	}
 	werr := g.write(audit.Record{
-		RequestID: id, Phase: "alert", SessionID: sess.ID, SessionLabel: sess.Label,
+		RequestID: id, Phase: "alert", SessionID: sess.ID, SessionLabel: sess.Label, Sandboxed: sandboxed(sess),
 		Tool: tool, Facts: facts, Decision: "tamper-detected", Error: reason,
 	})
 	if alert && g.Notifier != nil {

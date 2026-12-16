@@ -421,6 +421,27 @@ func TestSessionProfileFromTheRequestIsIgnored(t *testing.T) {
 	}
 }
 
+func TestHostSessionsAreAlwaysSandboxed(t *testing.T) {
+	e := newEnv(t, nil)
+	for _, body := range []string{`{"label":"x","sandboxed":false}`, `{"label":"y","sandboxed":true}`} {
+		if rec := e.req("POST", hostproto.PathSessions, []byte(body)); rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s: %d %s", body, rec.Code, rec.Body)
+		}
+	}
+	if rec := e.req("POST", hostproto.PathSessions, mustJSON(t, hostproto.SessionRequest{Label: "z"})); rec.Code != http.StatusCreated {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	list := e.store.List()
+	if len(list) != 1 {
+		t.Fatalf("%+v", list)
+	}
+	for _, s := range list {
+		if !s.Sandboxed() {
+			t.Fatalf("remote host session not sandboxed: %+v", s)
+		}
+	}
+}
+
 func TestSessionLabelValidation(t *testing.T) {
 	e := newEnv(t, nil)
 	for name, label := range map[string]string{

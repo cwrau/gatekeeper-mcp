@@ -197,6 +197,19 @@ func TestUpstreamsCallCarriesTheSessionHostIntoThePolicy(t *testing.T) {
 	}
 }
 
+func TestUpstreamsCallCarriesSandboxedIntoThePolicy(t *testing.T) {
+	p := setupProxy(t, "version: 2\nmcp_default: deny\nrules:\n  - tier: 0\n    match:\n      tools:\n        'mcp:fake/echo':\n          facts:\n            sandboxed: false\n            session_host: '()'\n")
+	u := p.upstreams()
+	unsandboxed := p.sessA
+	unsandboxed.Unsandboxed = true
+	if res, err := u.Call(context.Background(), unsandboxed, "fake", "echo", json.RawMessage(`{"text":"hi"}`)); err != nil || res.IsError {
+		t.Fatalf("the unsandboxed session was refused: %v %+v", err, res)
+	}
+	if _, err := u.Call(context.Background(), p.sessA, "fake", "echo", json.RawMessage(`{"text":"hi"}`)); err == nil {
+		t.Fatal("a sandboxed session matched the sandboxed: false rule")
+	}
+}
+
 func TestUpstreamsCallRefusesToolsTheLocalHandlerDoesNotKnow(t *testing.T) {
 	p := setupProxy(t, "version: 2\nrules:\n  - tier: 0\n    match:\n      tools:\n        'mcp:fake/.*': {}\n")
 	cs := p.connectPath(t, "/mcp/fake", p.tokA)

@@ -35,6 +35,8 @@ type Session struct {
 	Host      string     `json:"host,omitempty"`
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`
 
+	Unsandboxed bool `json:"-"`
+
 	UpstreamNames []string `json:"upstream_names,omitempty"`
 }
 
@@ -148,6 +150,10 @@ func randHex(n int) string {
 }
 
 func (s *Store) Register(label, profile string, pm []PathPair, expiresIn time.Duration) (Session, string, error) {
+	return s.register(label, profile, pm, expiresIn, false)
+}
+
+func (s *Store) register(label, profile string, pm []PathPair, expiresIn time.Duration, unsandboxed bool) (Session, string, error) {
 	if label == "" {
 		return Session{}, "", errors.New("label is required")
 	}
@@ -163,7 +169,7 @@ func (s *Store) Register(label, profile string, pm []PathPair, expiresIn time.Du
 		return Session{}, "", errors.New("expiresIn must not be negative")
 	}
 	token := randHex(32)
-	sess := Session{ID: randHex(8), Label: label, TokenHash: HashToken(token), PathMap: pm, Profile: profile}
+	sess := Session{ID: randHex(8), Label: label, TokenHash: HashToken(token), PathMap: pm, Profile: profile, Unsandboxed: unsandboxed}
 	var expires any
 	if expiresIn > 0 {
 		t := s.now().Add(expiresIn)
@@ -190,8 +196,8 @@ func (s *Store) insert(sess Session, expires any) error {
 
 func (s *Store) insertTx(tx *sql.Tx, sess Session, expires any) error {
 	if _, err := tx.Exec(
-		`INSERT INTO sessions (id, label, token_hash, profile, host, upstream_names, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		sess.ID, sess.Label, sess.TokenHash, sess.Profile, sess.Host, encodeNames(sess.UpstreamNames), expires, s.now().UnixNano(),
+		`INSERT INTO sessions (id, label, token_hash, profile, host, upstream_names, sandboxed, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		sess.ID, sess.Label, sess.TokenHash, sess.Profile, sess.Host, encodeNames(sess.UpstreamNames), sandboxedColumn(sess), expires, s.now().UnixNano(),
 	); err != nil {
 		return err
 	}
@@ -228,15 +234,17 @@ func (s *Store) load(where string, arg any) (Session, bool) {
 	var sess Session
 	var expires sql.NullInt64
 	var names string
+	var sandboxed int64
 	err := s.db.QueryRow(
-		`SELECT id, label, token_hash, profile, host, upstream_names, expires_at FROM sessions WHERE `+where+` = ?`, arg,
-	).Scan(&sess.ID, &sess.Label, &sess.TokenHash, &sess.Profile, &sess.Host, &names, &expires)
+		`SELECT id, label, token_hash, profile, host, upstream_names, sandboxed, expires_at FROM sessions WHERE `+where+` = ?`, arg,
+	).Scan(&sess.ID, &sess.Label, &sess.TokenHash, &sess.Profile, &sess.Host, &names, &sandboxed, &expires)
 	if err != nil {
 		if !errors.Is(err, sql.ErrNoRows) {
 			s.warnLoad(err)
 		}
 		return Session{}, false
 	}
+	sess.Unsandboxed = sandboxed == 0
 	if expires.Valid {
 		t := time.Unix(0, expires.Int64)
 		sess.ExpiresAt = &t

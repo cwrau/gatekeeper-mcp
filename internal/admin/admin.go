@@ -40,9 +40,10 @@ const (
 )
 
 type RegisterRequest struct {
-	Label   string             `json:"label"`
-	Profile string             `json:"profile,omitempty"`
-	PathMap []session.PathPair `json:"path_map"`
+	Label     string             `json:"label"`
+	Profile   string             `json:"profile,omitempty"`
+	Sandboxed *bool              `json:"sandboxed,omitempty"`
+	PathMap   []session.PathPair `json:"path_map"`
 	// ExpiresIn is a Go duration; empty means the session never expires.
 	ExpiresIn string `json:"expires_in,omitempty"`
 }
@@ -58,6 +59,7 @@ type SessionView struct {
 	Label     string             `json:"label"`
 	Profile   string             `json:"profile,omitempty"`
 	Host      string             `json:"host,omitempty"`
+	Sandboxed bool               `json:"sandboxed"`
 	PathMap   []session.PathPair `json:"path_map"`
 	ExpiresAt *time.Time         `json:"expires_at,omitempty"`
 }
@@ -315,7 +317,11 @@ func (a *API) register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// validateRegister is a superset of the store's checks, so an error here is a persistence failure.
-	sess, token, err := a.Sessions.Register(req.Label, req.Profile, pathMap, d)
+	register := a.Sessions.Register
+	if req.Sandboxed != nil && !*req.Sandboxed {
+		register = a.Sessions.RegisterUnsandboxed
+	}
+	sess, token, err := register(req.Label, req.Profile, pathMap, d)
 	if err != nil {
 		fail(w, http.StatusInternalServerError, "internal error")
 		return
@@ -326,7 +332,7 @@ func (a *API) register(w http.ResponseWriter, r *http.Request) {
 func (a *API) list(w http.ResponseWriter, _ *http.Request) {
 	out := []SessionView{}
 	for _, s := range a.Sessions.List() {
-		out = append(out, SessionView{ID: s.ID, Label: s.Label, Profile: s.Profile, Host: s.Host, PathMap: s.PathMap, ExpiresAt: s.ExpiresAt})
+		out = append(out, SessionView{ID: s.ID, Label: s.Label, Profile: s.Profile, Host: s.Host, Sandboxed: s.Sandboxed(), PathMap: s.PathMap, ExpiresAt: s.ExpiresAt})
 	}
 	writeJSON(w, http.StatusOK, out)
 }

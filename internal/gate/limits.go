@@ -223,7 +223,7 @@ func (g *Gate) refuseRate(sess session.Session, tool string, facts map[string]st
 		f["suppressed"] = strconv.Itoa(n)
 	}
 	return errors.Join(ErrRateLimited, g.write(audit.Record{
-		RequestID: id, Phase: "decision", SessionID: sess.ID, SessionLabel: sess.Label,
+		RequestID: id, Phase: "decision", SessionID: sess.ID, SessionLabel: sess.Label, Sandboxed: sandboxed(sess),
 		Tool: tool, Facts: f, Tier: tier, Decision: "rate-limited", Error: ErrRateLimited.Error(),
 	}))
 }
