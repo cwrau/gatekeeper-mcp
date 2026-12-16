@@ -22,6 +22,7 @@ type Record struct {
 	Phase        string            `json:"phase,omitempty"`
 	SessionID    string            `json:"session_id,omitempty"`
 	SessionLabel string            `json:"session_label,omitempty"`
+	Sandboxed    *bool             `json:"sandboxed,omitempty"`
 	Tool         string            `json:"tool,omitempty"`
 	Facts        map[string]string `json:"facts,omitempty"`
 	Tier         string            `json:"tier,omitempty"`

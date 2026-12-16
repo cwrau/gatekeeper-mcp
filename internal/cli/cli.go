@@ -74,7 +74,7 @@ type Env struct {
 
 const usageText = `usage:
   gatekeeper serve [-config FILE]
-  gatekeeper session register [-socket S] -label L [-profile P] [-expires 24h] -map CONTAINER=HOST [-map ...]
+  gatekeeper session register [-socket S] -label L [-profile P] [-sandboxed=false] [-expires 24h] -map CONTAINER=HOST [-map ...]
   gatekeeper session list [-socket S]
   gatekeeper session revoke [-socket S] ID
   gatekeeper host add [-socket S] NAME                       (prints the one-shot enrollment token and the server key fingerprint as JSON, once)
@@ -95,7 +95,7 @@ const usageText = `usage:
   gatekeeper web enroll [-socket S] NAME                    (terminal only: prints a one-time link, valid 10 minutes, that registers a passkey)
   gatekeeper web list [-socket S]
   gatekeeper web revoke [-socket S] NAME                    (terminal only: deletes the passkey and ends its web sessions)
-  gatekeeper policy test [-config FILE] -tool T [-profile P] [-session-host H] [-arg k=v ...] [-fact k=v ...] [-live URL [-branch B]]
+  gatekeeper policy test [-config FILE] -tool T [-profile P] [-session-host H] [-sandboxed=false] [-arg k=v ...] [-fact k=v ...] [-live URL [-branch B]]
   gatekeeper policy list [-config FILE]
 
 The admin socket is -socket, else $GATEKEEPER_SOCKET, else
@@ -308,6 +308,7 @@ func register(args []string, env Env) error {
 	dial := adminFlags(fs, env)
 	label := fs.String("label", "", "session label")
 	profile := fs.String("profile", "", "policy profile")
+	sandboxed := fs.Bool("sandboxed", true, "policy fact sandboxed; -sandboxed=false only for a session that runs outside a sandbox")
 	expires := fs.String("expires", "", "token lifetime, e.g. 24h (default: never)")
 	var maps mapFlags
 	fs.Var(&maps, "map", "CONTAINER=HOST path pair (repeatable)")
@@ -318,11 +319,17 @@ func register(args []string, env Env) error {
 	if len(pos) != 0 || *label == "" || len(maps) == 0 {
 		return usageErr("session register: -label and at least one -map are required, no positional arguments")
 	}
+	req := admin.RegisterRequest{Label: *label, Profile: *profile, PathMap: maps, ExpiresIn: *expires}
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "sandboxed" {
+			req.Sandboxed = sandboxed
+		}
+	})
 	c, err := dial()
 	if err != nil {
 		return err
 	}
-	resp, err := c.Register(admin.RegisterRequest{Label: *label, Profile: *profile, PathMap: maps, ExpiresIn: *expires})
+	resp, err := c.Register(req)
 	if err != nil {
 		return err
 	}

@@ -54,6 +54,7 @@ func policyTest(args []string, env Env) error {
 	tool := fs.String("tool", "", "tool name, e.g. git_push or mcp:server/tool")
 	profile := fs.String("profile", "", "session profile")
 	sessionHost := fs.String("session-host", "", "remote host of the session (empty: a local session)")
+	sandboxed := fs.Bool("sandboxed", true, "policy fact sandboxed of the session")
 	live := fs.String("live", "", "remote URL: gather its facts from the forge")
 	branch := fs.String("branch", "", "branch for the protected fact (with -live)")
 	argFlags, factFlags := kvFlag{}, kvFlag{}
@@ -106,7 +107,7 @@ func policyTest(args []string, env Env) error {
 		}
 	}
 	d := cfg.Evaluate(policy.Action{
-		Tool: *tool, Profile: *profile, SessionHost: *sessionHost, Args: argFlags,
+		Tool: *tool, Profile: *profile, SessionHost: *sessionHost, Unsandboxed: !*sandboxed, Args: argFlags,
 		Facts: func(n string) (string, bool) { v, ok := facts[n]; return v, ok },
 	})
 	fmt.Fprintf(env.Stdout, "tier %s  rule %q\n%s\n", d.Tier, d.Rule, d.Reason)

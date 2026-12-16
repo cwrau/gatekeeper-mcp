@@ -192,6 +192,64 @@ rules:
 	}
 }
 
+func TestSandboxedFact(t *testing.T) {
+	cfg := loadV2(t, `
+version: 2
+default: deny
+mcp_default: 2
+rules:
+  - name: host sessions
+    tier: 0
+    four_eyes: false
+    match:
+      tools:
+        '.*':
+          facts:
+            sandboxed: false
+            session_host: '()'
+`)
+	cases := []struct {
+		name string
+		a    Action
+		tier Tier
+		rule string
+	}{
+		{"host session git", Action{Tool: "git_push", Unsandboxed: true}, Tier0, "host sessions"},
+		{"host session mcp", Action{Tool: "mcp:srv/tool", Unsandboxed: true}, Tier0, "host sessions"},
+		{"host session pr_merge", Action{Tool: "pr_merge", Unsandboxed: true}, Tier0, "host sessions"},
+		{"zero value is sandboxed", Action{Tool: "git_push"}, Deny, "default"},
+		{"zero value mcp is sandboxed", Action{Tool: "mcp:srv/tool"}, Tier2, "mcp_default"},
+		{"remote host never matches", Action{Tool: "git_push", Unsandboxed: true, SessionHost: "example-host"}, Deny, "default"},
+	}
+	for _, c := range cases {
+		d := cfg.Evaluate(c.a)
+		if d.Tier != c.tier || d.Rule != c.rule {
+			t.Errorf("%s: %+v", c.name, d)
+		}
+		if c.tier == Tier0 && (d.FourEyes || d.Facts["sandboxed"] != "false") {
+			t.Errorf("%s: %+v", c.name, d)
+		}
+		if len(d.Unknown) != 0 {
+			t.Errorf("%s: sandboxed must always be known: %v", c.name, d.Unknown)
+		}
+	}
+	strict := loadV2(t, `
+version: 2
+rules:
+  - tier: 1
+    match:
+      tools:
+        'git_commit':
+          facts: {sandboxed: true}
+`)
+	if d := strict.Evaluate(Action{Tool: "git_commit"}); d.Tier != Tier1 || d.Facts["sandboxed"] != "true" {
+		t.Errorf("sandboxed true: %+v", d)
+	}
+	if d := strict.Evaluate(Action{Tool: "git_commit", Unsandboxed: true}); d.Tier != Deny {
+		t.Errorf("unsandboxed against sandboxed: true: %+v", d)
+	}
+}
+
 func TestMCPToolsHaveNoGitFacts(t *testing.T) {
 	// A catch-all tool regex with a repo fact must not match an MCP call.
 	cfg := loadV2(t, `

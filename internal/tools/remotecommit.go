@@ -463,7 +463,7 @@ func (d *Deps) RemoteCommit(ctx context.Context, sess session.Session, in hostpr
 		return CommitResult{}, c.reject(err)
 	}
 	a := policy.Action{
-		Tool: tool, Profile: sess.Profile, SessionHost: sess.Host,
+		Tool: tool, Profile: sess.Profile, SessionHost: sess.Host, Unsandboxed: sess.Unsandboxed,
 		Args: map[string]string{"message": in.Message, "branch": in.Branch, "repo_url": in.RepoURL},
 	}
 	facts := map[string]string{

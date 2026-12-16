@@ -4,15 +4,16 @@ import (
 	"fmt"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 )
 
-// factNames is the catalogue of facts a rule may reference. profile and session_host come from
-// the session, the others are gathered from the forge by the tools package.
+// factNames is the catalogue of facts a rule may reference. profile, session_host and sandboxed
+// come from the session, the others are gathered from the forge by the tools package.
 var factNames = map[string]bool{
 	"host": true, "repo": true, "owner": true, "forge": true, "is_fork": true, "parent": true,
 	"own_fork": true, "has_own_fork": true, "protected": true, "default_branch": true,
-	"archived": true, "profile": true, "session_host": true,
+	"archived": true, "profile": true, "session_host": true, "sandboxed": true,
 }
 
 // FactFunc returns a gathered fact. ok=false means unknown: a rule that needs
@@ -25,6 +26,7 @@ type Action struct {
 	Tool        string
 	Profile     string
 	SessionHost string
+	Unsandboxed bool
 	Args        map[string]string
 	Facts       FactFunc
 }
@@ -178,14 +180,16 @@ func (r Rule) label(i int) string {
 	return fmt.Sprintf("rule %d", i)
 }
 
-// fact returns a fact of a. profile and session_host are always known; a proxied MCP call has no
-// repository, so every gathered fact is unknown for it.
+// fact returns a fact of a. profile, session_host and sandboxed are always known; a proxied MCP
+// call has no repository, so every gathered fact is unknown for it.
 func (a Action) fact(name string) (string, bool) {
-	if name == "profile" {
+	switch name {
+	case "profile":
 		return a.Profile, true
-	}
-	if name == "session_host" {
+	case "session_host":
 		return a.SessionHost, true
+	case "sandboxed":
+		return strconv.FormatBool(!a.Unsandboxed), true
 	}
 	if a.Facts == nil || IsMCPTool(a.Tool) {
 		return "", false

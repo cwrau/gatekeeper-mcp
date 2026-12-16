@@ -154,6 +154,8 @@ func TestAdminRegisterRefusesBadInput(t *testing.T) {
 	for name, body := range map[string]string{
 		"profile is not accepted": `{"label":"x","profile":"admin",` + pm + `}`,
 		"unknown field":           `{"label":"x","token":"abc",` + pm + `}`,
+		"sandboxed false":         `{"label":"x","sandboxed":false,` + pm + `}`,
+		"sandboxed true":          `{"label":"x","sandboxed":true,` + pm + `}`,
 		"no label":                `{"label":"",` + pm + `}`,
 		"long label":              `{"label":"` + strings.Repeat("a", 129) + `",` + pm + `}`,
 		"control in label":        `{"label":"a\u0007b",` + pm + `}`,

@@ -254,3 +254,40 @@ rules:
 		t.Errorf("fact not shown:\n%s", out)
 	}
 }
+
+func TestPolicyTestSandboxed(t *testing.T) {
+	cfg := writeConfig(t, `
+version: 2
+rules:
+  - name: host sessions
+    tier: 0
+    four_eyes: false
+    match:
+      tools:
+        '.*':
+          facts:
+            sandboxed: false
+            session_host: '()'
+`)
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"host session", []string{"-sandboxed=false"}, "host sessions"},
+		{"default is sandboxed", nil, "default"},
+		{"explicit sandboxed", []string{"-sandboxed=true"}, "default"},
+		{"remote host session", []string{"-sandboxed=false", "-session-host", "example-host"}, "default"},
+	}
+	for _, c := range cases {
+		args := append([]string{"policy", "test", "-config", cfg, "-tool", "pr_merge"}, c.args...)
+		out, code := runCLI(t, args...)
+		if code != ExitOK || !strings.Contains(out, c.want) {
+			t.Errorf("%s: exit %d, output:\n%s", c.name, code, out)
+		}
+	}
+	out, _ := runCLI(t, "policy", "test", "-config", cfg, "-tool", "pr_merge", "-sandboxed=false")
+	if !strings.Contains(out, "fact sandboxed = false") || !strings.Contains(out, "four_eyes = false") {
+		t.Errorf("output:\n%s", out)
+	}
+}

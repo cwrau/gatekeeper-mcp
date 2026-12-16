@@ -723,6 +723,23 @@ func TestPolicyDenialsAreAudited(t *testing.T) {
 	f.assertDeniedAudit(t, "git_fetch", "no policy loaded")
 }
 
+func TestSandboxedFactReachesThePolicy(t *testing.T) {
+	f := newFixture(t)
+	f.prependRules(t, "  - name: unsandboxed may not commit\n    tier: deny\n    match:\n      tools:\n        git_commit:\n          facts: {sandboxed: false}\n")
+	f.stageFile(t, "a")
+	f.sess.Unsandboxed = true
+	_, err := f.deps.GitCommit(bg(), f.sess, CommitInput{RepoPath: "/workspace", Message: "feat: a"})
+	if !errors.Is(err, gate.ErrDenied) {
+		t.Fatalf("err = %v", err)
+	}
+	if r := f.assertDeniedAudit(t, "git_commit", "unsandboxed may not commit"); r.Facts["policy.fact.sandboxed"] != "false" || r.Sandboxed == nil || *r.Sandboxed {
+		t.Fatalf("audit = %+v", r)
+	}
+	if f.runner.n.Load() != 0 {
+		t.Fatal("git ran")
+	}
+}
+
 // ---------------------------------------------------------------- forge tools
 
 func TestPRCreateAndComment(t *testing.T) {
