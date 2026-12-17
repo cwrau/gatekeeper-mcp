@@ -115,6 +115,7 @@ type Config struct {
 	GitHTTPS          bool                 `yaml:"git_https"`
 	Upstreams         UpstreamSettings     `yaml:"upstreams"`
 	BrowserRelay      BrowserRelaySettings `yaml:"browser_relay"`
+	Signing           SigningSettings      `yaml:"signing"`
 	Version           Int                  `yaml:"version"`
 	Default           *Tier                `yaml:"default"`
 	MCPDefault        *Tier                `yaml:"mcp_default"`
@@ -577,6 +578,9 @@ func (c *Config) validate() error {
 		return err
 	}
 	if err := c.normalizeBrowserRelay(); err != nil {
+		return err
+	}
+	if err := c.normalizeSigning(); err != nil {
 		return err
 	}
 	if err := approval.ValidateNotifyURLTemplate(c.Approval.NotifyURLTemplate, c.NotifyBase()); err != nil {

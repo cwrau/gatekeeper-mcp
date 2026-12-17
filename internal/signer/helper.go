@@ -1,6 +1,7 @@
 package signer
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -20,6 +21,7 @@ const (
 	HelperName  = "gatekeeper-sign-helper"
 	ProgramEnv  = "GATEKEEPER_SIGN_PROGRAM"
 	GPGBound    = 60 * time.Second
+	PhoneWait   = 10 * time.Minute
 	killTimeout = 2 * time.Second
 )
 
@@ -64,29 +66,80 @@ func RunHelper(e HelperEnv) int {
 		fmt.Fprintln(e.Stderr, HelperName+":", err)
 		return 2
 	}
+	key, signs := phoneEligible(e.Args)
+	if _, ours := pinunlock.OurHandle(e.Environ); !signs || !ours {
+		code, _ := runGPG(e, prog, bound, e.Stdin, e.Stdout, e.Stderr)
+		return code
+	}
+	payload, err := io.ReadAll(io.LimitReader(e.Stdin, pinunlock.MaxSignPayload+1))
+	if err != nil {
+		fmt.Fprintln(e.Stderr, HelperName+": reading the payload:", err)
+		return 2
+	}
+	if len(payload) > pinunlock.MaxSignPayload {
+		code, _ := runGPG(e, prog, bound, io.MultiReader(bytes.NewReader(payload), e.Stdin), e.Stdout, e.Stderr)
+		return code
+	}
+	var out, errb bytes.Buffer
+	code, timeout := runGPG(e, prog, bound, bytes.NewReader(payload), &out, &errb)
+	flush := func() {
+		_, _ = e.Stdout.Write(out.Bytes())
+		_, _ = e.Stderr.Write(errb.Bytes())
+	}
+	if code == 0 || timeout {
+		flush()
+		return code
+	}
+	ans, ok := pinunlock.RequestSign(e.Dial, e.Environ, key, payload, PhoneWait)
+	switch {
+	case ok && ans.Error == "" && !ans.Fallback && ans.Armor != "":
+		if _, err := io.WriteString(e.Stdout, ans.Armor); err != nil {
+			return 2
+		}
+		if _, err := io.WriteString(e.Stderr, ans.Status); err != nil {
+			return 2
+		}
+		return 0
+	case ok && ans.Error != "":
+		flush()
+		fmt.Fprintf(e.Stderr, "%s: signing on the phone failed: %s\n", HelperName, ans.Error)
+		return code
+	}
+	flush()
+	return code
+}
+
+func phoneEligible(args []string) (string, bool) {
+	if len(args) == 3 && args[0] == "--status-fd=2" && args[1] == "-bsau" && args[2] != "" {
+		return args[2], true
+	}
+	return "", false
+}
+
+func runGPG(e HelperEnv, prog string, bound time.Duration, stdin io.Reader, stdout, stderr io.Writer) (int, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), bound)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, prog, e.Args...)
+	cmd := exec.CommandContext(ctx, prog, e.Args...) //nolint:gosec // prog is the operator's resolved gpg program, args are git's own gpg argv, no shell
 	cmd.Env = without(e.Environ, ProgramEnv)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = e.Stdin, e.Stdout, e.Stderr
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = killTimeout
-	err = cmd.Run()
+	err := cmd.Run()
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		pinunlock.Notify(e.Dial, e.Environ, pinunlock.EventTimeout)
-		fmt.Fprintf(e.Stderr, "%s: gpg did not finish within %s (most likely it waits for a PIN or the card)\n", HelperName, bound)
-		return 2
+		fmt.Fprintf(stderr, "%s: gpg did not finish within %s (most likely it waits for a PIN or the card)\n", HelperName, bound)
+		return 2, true
 	}
 	var ee *exec.ExitError
 	switch {
 	case err == nil:
-		return 0
+		return 0, false
 	case errors.As(err, &ee) && ee.ExitCode() >= 0:
-		return ee.ExitCode()
+		return ee.ExitCode(), false
 	}
-	fmt.Fprintln(e.Stderr, HelperName+":", err)
-	return 2
+	fmt.Fprintln(stderr, HelperName+":", err)
+	return 2, false
 }
 
 func resolveProgram(name, path, self string) (string, error) {

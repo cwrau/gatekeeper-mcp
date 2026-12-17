@@ -84,3 +84,83 @@ func TestHelperRefusesToRunWithoutAProgramOrItself(t *testing.T) {
 		}
 	}
 }
+
+func signDial(t *testing.T, answer string, got *[]string) func(string) (net.Conn, error) {
+	t.Helper()
+	return func(string) (net.Conn, error) {
+		c1, c2 := net.Pipe()
+		go func() {
+			buf := make([]byte, 0, 1<<16)
+			b := make([]byte, 4096)
+			for {
+				n, err := c2.Read(b)
+				buf = append(buf, b[:n]...)
+				if err != nil || bytes.IndexByte(buf, '\n') >= 0 {
+					break
+				}
+			}
+			*got = append(*got, string(buf))
+			_, _ = c2.Write([]byte(answer + "\n"))
+			_ = c2.Close()
+		}()
+		return c1, nil
+	}
+}
+
+func phoneEnv(dir, gpg string) []string {
+	return []string{"PATH=" + dir + ":/usr/bin:/bin", ProgramEnv + "=" + gpg, "PINENTRY_USER_DATA=gatekeeper:" + strings.Repeat("ab", 16), "XDG_RUNTIME_DIR=/run/x"}
+}
+
+func TestHelperSignsOnThePhoneWhenGPGFails(t *testing.T) {
+	dir := t.TempDir()
+	gpg := script(t, dir, "failgpg", `cat >/dev/null; echo "[GNUPG:] FAILURE sign 1" >&2; exit 2`)
+	var got []string
+	var out, errb bytes.Buffer
+	code := RunHelper(HelperEnv{
+		Args: []string{"--status-fd=2", "-bsau", "KEY"}, Environ: phoneEnv(dir, gpg),
+		Stdin: strings.NewReader("tree x\n\nmsg\n"), Stdout: &out, Stderr: &errb, Self: "/nonexistent",
+		Dial: signDial(t, `{"armor":"ARMOR\n","status":"[GNUPG:] SIG_CREATED D\n"}`, &got),
+	})
+	if code != 0 || out.String() != "ARMOR\n" || errb.String() != "[GNUPG:] SIG_CREATED D\n" {
+		t.Fatalf("code %d out %q err %q", code, out.String(), errb.String())
+	}
+	if len(got) != 1 || !strings.Contains(got[0], `"event":"sign"`) || !strings.Contains(got[0], `"key":"KEY"`) {
+		t.Fatalf("asked %q", got)
+	}
+}
+
+func TestHelperKeepsGPGOutputOnFallbackAndPhoneErrors(t *testing.T) {
+	dir := t.TempDir()
+	gpg := script(t, dir, "failgpg", `cat >/dev/null; echo out; echo "[GNUPG:] FAILURE sign 1" >&2; exit 2`)
+	for name, tc := range map[string]struct{ answer, wantErr string }{
+		"fallback":    {`{"fallback":true}`, "[GNUPG:] FAILURE sign 1\n"},
+		"phone error": {`{"error":"the phone did not sign in time"}`, "[GNUPG:] FAILURE sign 1\n" + HelperName + ": signing on the phone failed: the phone did not sign in time\n"},
+		"no answer":   {`not json`, "[GNUPG:] FAILURE sign 1\n"},
+	} {
+		var got []string
+		var out, errb bytes.Buffer
+		code := RunHelper(HelperEnv{
+			Args: []string{"--status-fd=2", "-bsau", "KEY"}, Environ: phoneEnv(dir, gpg),
+			Stdin: strings.NewReader("tree x\n\nmsg\n"), Stdout: &out, Stderr: &errb, Self: "/nonexistent",
+			Dial: signDial(t, tc.answer, &got),
+		})
+		if code != 2 || out.String() != "out\n" || errb.String() != tc.wantErr {
+			t.Errorf("%s: code %d out %q err %q", name, code, out.String(), errb.String())
+		}
+	}
+}
+
+func TestHelperSuccessDoesNotAskThePhone(t *testing.T) {
+	dir := t.TempDir()
+	gpg := script(t, dir, "okgpg", `cat; echo "[GNUPG:] SIG_CREATED" >&2`)
+	var got []string
+	var out, errb bytes.Buffer
+	code := RunHelper(HelperEnv{
+		Args: []string{"--status-fd=2", "-bsau", "KEY"}, Environ: phoneEnv(dir, gpg),
+		Stdin: strings.NewReader("payload"), Stdout: &out, Stderr: &errb, Self: "/nonexistent",
+		Dial: signDial(t, `{}`, &got),
+	})
+	if code != 0 || out.String() != "payload" || errb.String() != "[GNUPG:] SIG_CREATED\n" || len(got) != 0 {
+		t.Fatalf("code %d out %q err %q asked %q", code, out.String(), errb.String(), got)
+	}
+}

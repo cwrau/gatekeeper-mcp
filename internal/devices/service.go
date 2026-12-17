@@ -8,6 +8,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/url"
 	"slices"
@@ -18,6 +19,7 @@ import (
 	"github.com/cwrau/gatekeeper-mcp/internal/audit"
 	"github.com/cwrau/gatekeeper-mcp/internal/browserrelay"
 	"github.com/cwrau/gatekeeper-mcp/internal/hostauth"
+	"github.com/cwrau/gatekeeper-mcp/internal/phonesign"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
 )
 
@@ -75,6 +77,7 @@ type Options struct {
 	ClientIPHeader string
 	RateLimit      int
 	Now            func() time.Time
+	Phone          PhoneRequests
 }
 
 type Enrollment struct {
@@ -312,6 +315,9 @@ func (s *Service) Revoke(name string) (bool, error) {
 	st.cancel()
 	st.wg.Wait()
 	s.v.nonces.forget(name)
+	if s.o.Phone != nil {
+		s.o.Phone.DeviceRevoked(name)
+	}
 	if err != nil {
 		return false, err
 	}
@@ -444,13 +450,25 @@ func (s *Service) Stop() {
 	s.bg.Wait()
 }
 
-func Version(items []browserrelay.Item) string {
+func Version(items []browserrelay.Item, signing []phonesign.Item) string {
 	var b bytes.Buffer
 	for _, it := range items {
 		b.WriteString(it.ID)
 		b.WriteByte('\n')
 	}
+	for _, it := range signing {
+		fmt.Fprintf(&b, "sign %s %t %d\n", it.ID, it.Waiting, it.ExpiresAt.Unix())
+	}
 	return hostauth.BodyHash(b.Bytes())[:32]
+}
+
+func sortSigning(items []phonesign.Item) {
+	sort.Slice(items, func(i, j int) bool {
+		if !items[i].CreatedAt.Equal(items[j].CreatedAt) {
+			return items[i].CreatedAt.Before(items[j].CreatedAt)
+		}
+		return items[i].ID < items[j].ID
+	})
 }
 
 func sortItems(items []browserrelay.Item) {

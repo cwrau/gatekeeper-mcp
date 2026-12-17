@@ -11,6 +11,7 @@ import (
 
 	"github.com/cwrau/gatekeeper-mcp/internal/actions"
 	"github.com/cwrau/gatekeeper-mcp/internal/gitexec"
+	"github.com/cwrau/gatekeeper-mcp/internal/phonesign"
 	"github.com/cwrau/gatekeeper-mcp/internal/pinunlock"
 )
 
@@ -21,21 +22,44 @@ type Raiser interface {
 	Lookup(id string) (actions.Action, bool)
 }
 
+type Phone interface {
+	Sign(ctx context.Context, c phonesign.Call) (phonesign.Result, error)
+}
+
 type Guard struct {
 	Handles *pinunlock.Handles
 	Actions Raiser
 	Helper  func() string
+	Phone   Phone
 
 	mu   sync.Mutex
 	last string
+
+	rmu  sync.Mutex
+	runs map[string]*Run
+}
+
+type RunOptions struct {
+	Ctx   phonesign.Context
+	Batch *phonesign.Batch
+	Index int
 }
 
 type Run struct {
-	g   *Guard
-	run *pinunlock.Run
+	g      *Guard
+	run    *pinunlock.Run
+	opts   RunOptions
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	mu        sync.Mutex
+	phoneErr  error
+	phoneDone bool
 }
 
-func (g *Guard) Begin() (*Run, error) {
+func (g *Guard) Begin() (*Run, error) { return g.BeginWith(RunOptions{}) }
+
+func (g *Guard) BeginWith(o RunOptions) (*Run, error) {
 	if g == nil || g.Handles == nil {
 		return &Run{}, nil
 	}
@@ -43,13 +67,57 @@ func (g *Guard) Begin() (*Run, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Run{g: g, run: r}, nil
+	ctx, cancel := context.WithCancel(context.Background())
+	run := &Run{g: g, run: r, opts: o, ctx: ctx, cancel: cancel}
+	g.rmu.Lock()
+	if g.runs == nil {
+		g.runs = map[string]*Run{}
+	}
+	g.runs[r.Handle()] = run
+	g.rmu.Unlock()
+	return run, nil
 }
 
 func (r *Run) End() {
-	if r.run != nil {
-		r.run.End()
+	if r.run == nil {
+		return
 	}
+	r.g.rmu.Lock()
+	delete(r.g.runs, r.run.Handle())
+	r.g.rmu.Unlock()
+	r.cancel()
+	r.run.End()
+}
+
+func (g *Guard) Sign(ctx context.Context, handle, key string, payload []byte) pinunlock.SignAnswer {
+	fallback := pinunlock.SignAnswer{Fallback: true}
+	g.rmu.Lock()
+	r := g.runs[handle]
+	g.rmu.Unlock()
+	if r == nil || g.Phone == nil {
+		return fallback
+	}
+	if seen := r.run.Seen(); !seen.Confirm || seen.GetPIN {
+		return fallback
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(r.ctx, cancel)
+	defer stop()
+	res, err := g.Phone.Sign(ctx, phonesign.Call{KeyArg: key, Payload: payload, Ctx: r.opts.Ctx, Batch: r.opts.Batch, Index: r.opts.Index})
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	switch {
+	case errors.Is(err, phonesign.ErrNotApplicable):
+		return fallback
+	case err != nil:
+		r.phoneErr = err
+		slog.Warn("phone signing failed", "error", err)
+		return pinunlock.SignAnswer{Error: err.Error()}
+	}
+	r.phoneDone = true
+	slog.Info("commit signed on the phone", "device", res.Device, "request", res.RequestID)
+	return pinunlock.SignAnswer{Armor: res.Armor, Status: res.Status}
 }
 
 func (r *Run) Runner(base gitexec.Runner) gitexec.Runner {
@@ -65,6 +133,15 @@ func (r *Run) Runner(base gitexec.Runner) gitexec.Runner {
 
 func (r *Run) Failed() error {
 	if r.run == nil {
+		return nil
+	}
+	r.mu.Lock()
+	phoneErr, phoneDone := r.phoneErr, r.phoneDone
+	r.mu.Unlock()
+	switch {
+	case phoneErr != nil:
+		return fmt.Errorf("signing on the phone was not completed: %w", phoneErr)
+	case phoneDone:
 		return nil
 	}
 	seen := r.run.Seen()

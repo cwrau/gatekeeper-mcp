@@ -24,10 +24,12 @@ import (
 	"github.com/cwrau/gatekeeper-mcp/internal/gitexec"
 	"github.com/cwrau/gatekeeper-mcp/internal/gitsafe"
 	"github.com/cwrau/gatekeeper-mcp/internal/hostproto"
+	"github.com/cwrau/gatekeeper-mcp/internal/phonesign"
 	"github.com/cwrau/gatekeeper-mcp/internal/policy"
 	"github.com/cwrau/gatekeeper-mcp/internal/remote"
 	"github.com/cwrau/gatekeeper-mcp/internal/scratch"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
+	"github.com/cwrau/gatekeeper-mcp/internal/signer"
 )
 
 const (
@@ -601,6 +603,13 @@ func (j *pushJob) resign(ctx context.Context, plan scratch.Plan, audit map[strin
 	mapping := map[string]string{}
 	var out []hostproto.ResignedCommit
 	var total int
+	batch, index, err := j.phoneBatch(plan)
+	if err != nil {
+		return nil, nil, public(msgResignFailed, err)
+	}
+	if batch != nil {
+		defer batch.Close()
+	}
 	for _, c := range plan.Commits {
 		if !c.Recreate {
 			continue
@@ -620,7 +629,7 @@ func (j *pushJob) resign(ctx context.Context, plan scratch.Plan, audit map[strin
 		sha, err := j.d.commitTree(ctx, j.gr, gitexec.CommitTreeInput{
 			Tree: c.Tree, Parents: parents, Message: c.Message,
 			AuthorName: c.AuthorName, AuthorEmail: c.AuthorEmail, AuthorDate: c.AuthorDate,
-		})
+		}, signer.RunOptions{Ctx: j.phoneContext(), Batch: batch, Index: index[c.SHA]})
 		if err != nil {
 			return nil, nil, signFailure(msgResignFailed, err)
 		}
@@ -644,6 +653,9 @@ func (j *pushJob) resign(ctx context.Context, plan scratch.Plan, audit map[strin
 		release()
 		delete(audit, "unrecorded_signature")
 		mapping[c.SHA] = sha
+		if batch != nil {
+			batch.Done(index[c.SHA], sha)
+		}
 		out = append(out, hostproto.ResignedCommit{Old: c.SHA, New: sha, Object: raw})
 		audit["resigned"] = resignedFact(out)
 		if err := repo.MarkKnown(ctx, sha); err != nil {
@@ -651,6 +663,38 @@ func (j *pushJob) resign(ctx context.Context, plan scratch.Plan, audit map[strin
 		}
 	}
 	return out, mapping, nil
+}
+
+func (j *pushJob) phoneContext() phonesign.Context {
+	return phonesign.Context{Repo: remote.Display(j.in.RepoURL), Session: j.sess.Label, Host: j.sess.Host}
+}
+
+func (j *pushJob) phoneBatch(plan scratch.Plan) (*phonesign.Batch, map[string]int, error) {
+	if j.d.Phone == nil || plan.Recreated == 0 {
+		return nil, nil, nil
+	}
+	index := map[string]int{}
+	var entries []phonesign.Entry
+	for _, c := range plan.Commits {
+		if !c.Recreate {
+			continue
+		}
+		parents := make([]phonesign.Parent, len(c.Parents))
+		for i, p := range c.Parents {
+			if k, ok := index[p]; ok {
+				parents[i] = phonesign.Parent{Entry: &k}
+			} else {
+				parents[i] = phonesign.Parent{SHA: p}
+			}
+		}
+		index[c.SHA] = len(entries)
+		entries = append(entries, phonesign.Entry{Tree: c.Tree, Parents: parents, Author: authorLine(c), Message: string(c.Message)})
+	}
+	b, err := j.d.Phone.NewBatch(j.phoneContext(), entries)
+	if err != nil {
+		return nil, nil, err
+	}
+	return b, index, nil
 }
 
 func resignedFact(res []hostproto.ResignedCommit) string {

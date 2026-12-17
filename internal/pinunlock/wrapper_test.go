@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -117,7 +118,7 @@ func TestWrapperCancelsWhenMainHasNoPIN(t *testing.T) {
 	if out != want {
 		t.Fatalf("out %q", out)
 	}
-	if len(f.got) != 1 || f.got[0] != (request{Handle: h, Event: EventGetPIN, Serial: "33261821"}) {
+	if len(f.got) != 1 || !reflect.DeepEqual(f.got[0], request{Handle: h, Event: EventGetPIN, Serial: "33261821"}) {
 		t.Fatalf("main got %+v", f.got)
 	}
 }

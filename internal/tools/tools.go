@@ -37,6 +37,7 @@ import (
 	"github.com/cwrau/gatekeeper-mcp/internal/gitexec"
 	"github.com/cwrau/gatekeeper-mcp/internal/gitsafe"
 	"github.com/cwrau/gatekeeper-mcp/internal/pathmap"
+	"github.com/cwrau/gatekeeper-mcp/internal/phonesign"
 	"github.com/cwrau/gatekeeper-mcp/internal/policy"
 	"github.com/cwrau/gatekeeper-mcp/internal/remote"
 	"github.com/cwrau/gatekeeper-mcp/internal/scratch"
@@ -76,6 +77,7 @@ type Deps struct {
 	Facts    forge.FactSource // nil: gathered facts are unknown (rules naming them never match)
 	Sign     bool
 	Signing  *signer.Guard
+	Phone    *phonesign.Service
 	AllRoots func() []string
 	OnTamper func(sess session.Session, reason string)
 	Scratch  *scratch.Manager
@@ -656,7 +658,7 @@ func (d *Deps) GitCommit(ctx context.Context, sess session.Session, in CommitInp
 		Action: a,
 		Desc:   approval.Desc{Tool: tool, Facts: withPolicy(map[string]string{"repo": rc.repo.WorkTree, "message": in.Message}, cfg.Evaluate(a))},
 		Run: func(ctx context.Context) (gate.Output, error) {
-			res, err := d.commit(ctx, rc.repo, in.Message)
+			res, err := d.commit(ctx, rc.repo, in.Message, signer.RunOptions{Ctx: phonesign.Context{Repo: rc.repo.WorkTree, Session: sess.Label, Host: sess.Host}})
 			return toOutput(res), err
 		},
 	})

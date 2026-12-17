@@ -6,6 +6,7 @@ import (
 
 	"github.com/cwrau/gatekeeper-mcp/internal/actions"
 	"github.com/cwrau/gatekeeper-mcp/internal/gitexec"
+	"github.com/cwrau/gatekeeper-mcp/internal/signer"
 )
 
 func signFailure(text string, err error) error {
@@ -15,11 +16,11 @@ func signFailure(text string, err error) error {
 	return public(text, err)
 }
 
-func (d *Deps) commit(ctx context.Context, repo gitexec.Repo, message string) (gitexec.Result, error) {
+func (d *Deps) commit(ctx context.Context, repo gitexec.Repo, message string, o signer.RunOptions) (gitexec.Result, error) {
 	if !d.Sign {
 		return gitexec.Commit(ctx, d.Git, repo, message, false)
 	}
-	run, err := d.Signing.Begin()
+	run, err := d.Signing.BeginWith(o)
 	if err != nil {
 		return gitexec.Result{}, err
 	}
@@ -33,11 +34,11 @@ func (d *Deps) commit(ctx context.Context, repo gitexec.Repo, message string) (g
 	return res, err
 }
 
-func (d *Deps) commitTree(ctx context.Context, repo gitexec.Repo, in gitexec.CommitTreeInput) (string, error) {
+func (d *Deps) commitTree(ctx context.Context, repo gitexec.Repo, in gitexec.CommitTreeInput, o signer.RunOptions) (string, error) {
 	if !d.Sign {
 		return gitexec.CommitTree(ctx, d.Git, repo, in, false)
 	}
-	run, err := d.Signing.Begin()
+	run, err := d.Signing.BeginWith(o)
 	if err != nil {
 		return "", err
 	}

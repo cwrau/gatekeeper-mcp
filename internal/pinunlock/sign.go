@@ -1,0 +1,102 @@
+package pinunlock
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"time"
+)
+
+const (
+	EventSign      Event = "sign"
+	MaxSignPayload       = 64 << 10
+	maxSignKey           = 256
+	maxSignAnswer        = 16 << 10
+	signMargin           = 30 * time.Second
+)
+
+type SignAnswer struct {
+	Armor    string `json:"armor,omitempty"`
+	Status   string `json:"status,omitempty"`
+	Error    string `json:"error,omitempty"`
+	Fallback bool   `json:"fallback,omitempty"`
+}
+
+type Signer interface {
+	Sign(ctx context.Context, handle, key string, payload []byte) SignAnswer
+}
+
+func (s *Server) SetSigner(sg Signer, timeout time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.signer, s.signTimeout = sg, timeout
+}
+
+func validSignKey(k string) bool {
+	if k == "" || len(k) > maxSignKey {
+		return false
+	}
+	for i := range len(k) {
+		if c := k[i]; c < ' ' || c > '~' {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) serveSign(conn net.Conn, req request) {
+	s.mu.Lock()
+	sg, timeout := s.signer, s.signTimeout
+	s.mu.Unlock()
+	ans := SignAnswer{Fallback: true}
+	if sg != nil {
+		_ = conn.SetDeadline(time.Now().Add(timeout + signMargin))
+		ctx, cancel := context.WithTimeout(s.ctx, timeout)
+		ans = sg.Sign(ctx, req.Handle, req.Key, req.Payload)
+		cancel()
+	}
+	b, err := json.Marshal(ans)
+	if err != nil {
+		return
+	}
+	_, _ = conn.Write(append(b, '\n'))
+}
+
+func RequestSign(dial func(string) (net.Conn, error), environ []string, key string, payload []byte, timeout time.Duration) (SignAnswer, bool) {
+	handle, ours := OurHandle(environ)
+	sock := DefaultSocket(environ)
+	if !ours || !ValidHandle(handle) || sock == "" || !validSignKey(key) || len(payload) == 0 || len(payload) > MaxSignPayload {
+		return SignAnswer{}, false
+	}
+	if dial == nil {
+		dial = DialSocket
+	}
+	conn, err := dial(sock)
+	if err != nil {
+		return SignAnswer{}, false
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(timeout + 2*signMargin))
+	b, err := json.Marshal(request{V: protoVersion, Handle: handle, Event: EventSign, Key: key, Payload: payload})
+	if err != nil {
+		return SignAnswer{}, false
+	}
+	if _, err := conn.Write(append(b, '\n')); err != nil {
+		return SignAnswer{}, false
+	}
+	buf, err := io.ReadAll(io.LimitReader(conn, maxSignAnswer))
+	if err != nil {
+		return SignAnswer{}, false
+	}
+	line, _, ok := bytes.Cut(buf, []byte{'\n'})
+	if !ok {
+		return SignAnswer{}, false
+	}
+	var ans SignAnswer
+	if err := json.Unmarshal(line, &ans); err != nil {
+		return SignAnswer{}, false
+	}
+	return ans, true
+}

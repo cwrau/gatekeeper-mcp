@@ -1,0 +1,89 @@
+package phonesign
+
+import (
+	"errors"
+	"slices"
+	"testing"
+)
+
+const (
+	treeA   = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+	parentA = "1111111111111111111111111111111111111111"
+	parentB = "2222222222222222222222222222222222222222"
+	author  = "A U Thor <a@example.com> 1797465600 +0100"
+	commitr = "C O Mitter <c@example.com> 1797465700 +0100"
+)
+
+func payload(tree string, parents []string, extra, msg string) []byte {
+	s := "tree " + tree + "\n"
+	for _, p := range parents {
+		s += "parent " + p + "\n"
+	}
+	return []byte(s + "author " + author + "\ncommitter " + commitr + "\n" + extra + "\n" + msg)
+}
+
+func TestParseCommit(t *testing.T) {
+	c, err := ParseCommit(payload(treeA, []string{parentA, parentB}, "encoding ISO-8859-1\n", "subject\n\nbody\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Tree != treeA || !slices.Equal(c.Parents, []string{parentA, parentB}) || c.Author != author || c.Committer != commitr ||
+		!slices.Equal(c.Extra, []string{"encoding ISO-8859-1"}) || c.Message != "subject\n\nbody\n" {
+		t.Fatalf("commit %+v", c)
+	}
+	root, err := ParseCommit(payload(treeA, nil, "", "m\n"))
+	if err != nil || len(root.Parents) != 0 {
+		t.Fatalf("root commit %+v, %v", root, err)
+	}
+}
+
+func TestParseCommitRefusals(t *testing.T) {
+	for name, p := range map[string]string{
+		"no separator":      "tree " + treeA + "\nauthor " + author + "\ncommitter " + commitr + "\n",
+		"short tree":        "tree abc\nauthor " + author + "\ncommitter " + commitr + "\n\nm",
+		"upper tree":        "tree 4B825DC642CB6EB9A060E54BF8D69288FBEE4904\nauthor " + author + "\ncommitter " + commitr + "\n\nm",
+		"tree not first":    "author " + author + "\ntree " + treeA + "\ncommitter " + commitr + "\n\nm",
+		"parent after":      "tree " + treeA + "\nauthor " + author + "\nparent " + parentA + "\ncommitter " + commitr + "\n\nm",
+		"no committer":      "tree " + treeA + "\nauthor " + author + "\n\nm",
+		"two authors":       "tree " + treeA + "\nauthor " + author + "\nauthor " + author + "\ncommitter " + commitr + "\n\nm",
+		"already signed":    "tree " + treeA + "\nauthor " + author + "\ncommitter " + commitr + "\ngpgsig x\n\nm",
+		"nul byte":          "tree " + treeA + "\nauthor " + author + "\ncommitter " + commitr + "\n\nm\x00",
+		"lone continuation": "tree " + treeA + "\n x\nauthor " + author + "\ncommitter " + commitr + "\n\nm",
+	} {
+		if _, err := ParseCommit([]byte(p)); !errors.Is(err, ErrBadCommit) {
+			t.Errorf("%s: err = %v", name, err)
+		}
+	}
+}
+
+func TestEntryMatches(t *testing.T) {
+	zero := 0
+	e := Entry{Tree: treeA, Parents: []Parent{{SHA: parentA}, {Entry: &zero}}, Author: author, Message: "m\n"}
+	signed := map[int]string{0: parentB}
+	c, _ := ParseCommit(payload(treeA, []string{parentA, parentB}, "", "m\n"))
+	if err := e.Match(c, signed); err != nil {
+		t.Fatalf("match: %v", err)
+	}
+	for name, tc := range map[string]struct {
+		c      []byte
+		e      Entry
+		signed map[int]string
+	}{
+		"other tree":          {payload(parentA, []string{parentA, parentB}, "", "m\n"), e, signed},
+		"other message":       {payload(treeA, []string{parentA, parentB}, "", "n\n"), e, signed},
+		"parents swapped":     {payload(treeA, []string{parentB, parentA}, "", "m\n"), e, signed},
+		"missing parent":      {payload(treeA, []string{parentA}, "", "m\n"), e, signed},
+		"entry not signed":    {payload(treeA, []string{parentA, parentB}, "", "m\n"), e, map[int]string{}},
+		"extra header":        {payload(treeA, []string{parentA, parentB}, "encoding x\n", "m\n"), e, signed},
+		"other author":        {[]byte("tree " + treeA + "\nparent " + parentA + "\nparent " + parentB + "\nauthor B <b@example.com> 1 +0000\ncommitter " + commitr + "\n\nm\n"), e, signed},
+		"invalid parent spec": {payload(treeA, []string{parentA, parentB}, "", "m\n"), Entry{Tree: treeA, Parents: []Parent{{SHA: parentA, Entry: &zero}, {Entry: &zero}}, Author: author, Message: "m\n"}, signed},
+	} {
+		c, err := ParseCommit(tc.c)
+		if err != nil {
+			t.Fatalf("%s: parse: %v", name, err)
+		}
+		if err := tc.e.Match(c, tc.signed); err == nil {
+			t.Errorf("%s matched", name)
+		}
+	}
+}

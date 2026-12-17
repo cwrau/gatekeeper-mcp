@@ -6,12 +6,17 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"time"
 
 	"github.com/cwrau/gatekeeper-mcp/internal/actions"
 	"github.com/cwrau/gatekeeper-mcp/internal/admin"
+	"github.com/cwrau/gatekeeper-mcp/internal/audit"
+	"github.com/cwrau/gatekeeper-mcp/internal/phonesign"
 	"github.com/cwrau/gatekeeper-mcp/internal/pinunlock"
 	"github.com/cwrau/gatekeeper-mcp/internal/signer"
 )
+
+const phoneWaitBound = 9*time.Minute + 30*time.Second
 
 func siblingExecutable(name string) string {
 	var candidates []string
@@ -55,7 +60,28 @@ type pinentryRunner struct {
 	close  func() error
 }
 
-func (a *app) startSigning(adminSocket string) (*signer.Guard, func() error) {
+func (a *app) newPhoneSigner(al *audit.Log) *phonesign.Service {
+	g := &phonesign.GPG{CardKeys: func() []string { return a.policy().Signing.CardKeys }}
+	return phonesign.New(phonesign.Options{
+		Keys: g.Keys, Verify: g.Verify,
+		Reachable: func() bool { return a.devices != nil && a.devices.PushReachable() },
+		Wake: func() {
+			if a.devices != nil {
+				a.devices.Wake(true)
+			}
+		},
+		Actions: a.actions,
+		Audit: func(r audit.Record) {
+			r.Time, r.Phase = time.Now(), "device"
+			if err := al.Write(r); err != nil {
+				slog.Warn("phone signing audit write failed", "error", err)
+			}
+		},
+		Timeout: func() time.Duration { return a.policy().Signing.PhoneTimeout },
+	})
+}
+
+func (a *app) startSigning(adminSocket string, phone *phonesign.Service) (*signer.Guard, func() error) {
 	handles := pinunlock.NewHandles()
 	helper := siblingExecutable(signer.HelperName)
 	if helper == "" {
@@ -63,7 +89,7 @@ func (a *app) startSigning(adminSocket string) (*signer.Guard, func() error) {
 	}
 	guard := &signer.Guard{
 		Handles: handles, Actions: signRaiser{Registry: a.actions, wake: a.devices.Wake},
-		Helper: func() string { return helper },
+		Helper: func() string { return helper }, Phone: phone,
 	}
 	sock := pinentrySocket(adminSocket)
 	ln, err := admin.Listen(sock)
@@ -72,6 +98,7 @@ func (a *app) startSigning(adminSocket string) (*signer.Guard, func() error) {
 		return guard, func() error { return nil }
 	}
 	r := &pinentryRunner{server: pinunlock.NewServer(handles), done: make(chan error, 1)}
+	r.server.SetSigner(guard, phoneWaitBound)
 	go func() { r.done <- r.server.Serve(ln) }()
 	r.close = func() error {
 		err := ln.Close()

@@ -24,10 +24,12 @@ import (
 	"github.com/cwrau/gatekeeper-mcp/internal/gitexec"
 	"github.com/cwrau/gatekeeper-mcp/internal/gitsafe"
 	"github.com/cwrau/gatekeeper-mcp/internal/hostproto"
+	"github.com/cwrau/gatekeeper-mcp/internal/phonesign"
 	"github.com/cwrau/gatekeeper-mcp/internal/policy"
 	"github.com/cwrau/gatekeeper-mcp/internal/remote"
 	"github.com/cwrau/gatekeeper-mcp/internal/scratch"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
+	"github.com/cwrau/gatekeeper-mcp/internal/signer"
 )
 
 const (
@@ -600,7 +602,7 @@ func (d *Deps) runRemoteCommit(ctx context.Context, cfg *policy.Config, sess ses
 		HostHooks: hooks, RepoConfigAllow: cfg.RepoConfigAllow, MappedRoots: mapped,
 		AttrSource: emptyTreeID(len(in.Tree)),
 	}
-	res, err := d.commit(ctx, gr, in.Message)
+	res, err := d.commit(ctx, gr, in.Message, signer.RunOptions{Ctx: phonesign.Context{Repo: remote.Display(in.RepoURL), Session: sess.Label, Host: sess.Host}})
 	if err != nil {
 		return CommitResult{}, signFailure(msgCommitFailed, err)
 	}

@@ -259,14 +259,17 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	if push == nil {
 		push = devices.NewWebPush()
 	}
+	phone := a.newPhoneSigner(al)
 	a.devices = devices.New(devices.Options{
 		Store: a.sessions, Relay: a.deviceRelay, Origin: cfg.Web.Origin, Audit: al, Push: push,
-		ClientIPHeader: cfg.Approval.ClientIPHeader,
+		ClientIPHeader: cfg.Approval.ClientIPHeader, Phone: phone,
 	})
 	defer a.devices.Stop()
+	defer phone.Stop()
+	deps.Phone = phone
 	devs := a.devices
 	a.actions.RouteToDevices(func(k actions.Kind) bool {
-		return (k == actions.BrowserLogin || k == actions.DeviceCode) && devs.PushReachable()
+		return (k == actions.BrowserLogin || k == actions.DeviceCode || k == actions.PhoneSign) && devs.PushReachable()
 	})
 	relay, err := a.startBrowserRelay(cfg, al)
 	if err != nil {
@@ -280,7 +283,7 @@ func RunWith(ctx context.Context, o Options) (err error) {
 		}()
 	}
 
-	guard, closePinentry := a.startSigning(listen.AdminSocket)
+	guard, closePinentry := a.startSigning(listen.AdminSocket, phone)
 	defer func() {
 		if cerr := closePinentry(); cerr != nil {
 			err = errors.Join(err, fmt.Errorf("close pinentry socket: %w", cerr))

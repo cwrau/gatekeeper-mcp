@@ -2,6 +2,7 @@ package pinunlock
 
 import (
 	"bufio"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -16,7 +17,7 @@ const (
 	SocketEnv    = "GATEKEEPER_PINENTRY_SOCKET"
 	protoVersion = 1
 	connTimeout  = 10 * time.Second
-	maxRequest   = 4 << 10
+	maxRequest   = 4*MaxSignPayload/3 + 4<<10
 	maxConns     = 8
 	maxSerial    = 64
 
@@ -25,10 +26,12 @@ const (
 )
 
 type request struct {
-	V      int    `json:"v"`
-	Handle string `json:"handle"`
-	Event  Event  `json:"event"`
-	Serial string `json:"serial,omitempty"`
+	V       int    `json:"v"`
+	Handle  string `json:"handle"`
+	Event   Event  `json:"event"`
+	Serial  string `json:"serial,omitempty"`
+	Key     string `json:"key,omitempty"`
+	Payload []byte `json:"payload,omitempty"`
 }
 
 type response struct {
@@ -47,10 +50,16 @@ type Server struct {
 	mu    sync.Mutex
 	conns map[net.Conn]struct{}
 	done  bool
+
+	ctx         context.Context
+	cancel      context.CancelFunc
+	signer      Signer
+	signTimeout time.Duration
 }
 
 func NewServer(a Answerer) *Server {
-	return &Server{a: a, peer: peerCred, sem: make(chan struct{}, maxConns), conns: map[net.Conn]struct{}{}}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Server{a: a, peer: peerCred, sem: make(chan struct{}, maxConns), conns: map[net.Conn]struct{}{}, ctx: ctx, cancel: cancel}
 }
 
 func (s *Server) Serve(ln net.Listener) error {
@@ -97,7 +106,9 @@ func validRequest(req request) bool {
 	}
 	switch req.Event {
 	case EventGetPIN, EventConfirm, EventTimeout:
-		return true
+		return req.Key == "" && req.Payload == nil
+	case EventSign:
+		return req.Serial == "" && validSignKey(req.Key) && len(req.Payload) > 0 && len(req.Payload) <= MaxSignPayload
 	}
 	return false
 }
@@ -130,6 +141,10 @@ func (s *Server) handle(conn net.Conn) {
 		_, _ = conn.Write([]byte("{}\n"))
 		return
 	}
+	if req.Event == EventSign {
+		s.serveSign(conn, req)
+		return
+	}
 	pin := s.a.Answer(req.Handle, req.Event, req.Serial)
 	slog.Info("pinentry wrapper asked", "event", req.Event, "serial", req.Serial, "answered", pin != nil)
 	_ = writeAnswer(conn, pin)
@@ -154,6 +169,7 @@ func writeAnswer(conn net.Conn, pin []byte) error {
 func (s *Server) Close() {
 	s.mu.Lock()
 	s.done = true
+	s.cancel()
 	for c := range s.conns {
 		_ = c.Close()
 	}

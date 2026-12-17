@@ -111,14 +111,20 @@ type harness struct {
 
 const testOrigin = "https://gate.example.com"
 
-func newHarness(t *testing.T) *harness {
+func newHarness(t *testing.T) *harness { return newHarnessWith(t, nil) }
+
+func newHarnessWith(t *testing.T, opt func(*Options)) *harness {
 	t.Helper()
 	st, err := session.Open(filepath.Join(t.TempDir(), "state.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	h := &harness{t: t, store: st, relay: &fakeRelay{}, push: &fakePush{ch: make(chan struct{}, 16)}, audit: &memAudit{}}
-	h.svc = New(Options{Store: st, Relay: func() Relay { return h.relay }, Origin: testOrigin, Audit: h.audit, Push: h.push})
+	o := Options{Store: st, Relay: func() Relay { return h.relay }, Origin: testOrigin, Audit: h.audit, Push: h.push}
+	if opt != nil {
+		opt(&o)
+	}
+	h.svc = New(o)
 	h.srv = httptest.NewServer(h.svc)
 	t.Cleanup(func() {
 		h.srv.Close()

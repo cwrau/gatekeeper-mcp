@@ -25,10 +25,15 @@ import (
 	"github.com/cwrau/gatekeeper-mcp/internal/policy"
 	"github.com/cwrau/gatekeeper-mcp/internal/remote"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
+	"github.com/cwrau/gatekeeper-mcp/internal/signer"
 )
 
 // TestMain lets real-git tests push to and fetch from local bare repos.
 func TestMain(m *testing.M) {
+	if os.Getenv(helperModeEnv) == "1" {
+		exe, _ := os.Executable()
+		os.Exit(signer.RunHelper(signer.HelperEnv{Args: os.Args[1:], Environ: os.Environ(), Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr, Self: exe}))
+	}
 	restore := gitexec.AllowLocalTransportsForTesting()
 	code := m.Run()
 	restore()

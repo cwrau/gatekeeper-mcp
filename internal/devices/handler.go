@@ -19,6 +19,7 @@ import (
 	"github.com/cwrau/gatekeeper-mcp/internal/audit"
 	"github.com/cwrau/gatekeeper-mcp/internal/browserrelay"
 	"github.com/cwrau/gatekeeper-mcp/internal/hostauth"
+	"github.com/cwrau/gatekeeper-mcp/internal/phonesign"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
 )
 
@@ -51,6 +52,7 @@ func newLimiters(perDevice int) limiters {
 type QueueResponse struct {
 	Version       string              `json:"version"`
 	BrowserLogins []browserrelay.Item `json:"browser_logins"`
+	Signing       []phonesign.Item    `json:"signing"`
 }
 
 type RelayRequest struct {
@@ -114,7 +116,7 @@ func (s *Service) writeSigned(w http.ResponseWriter, r *http.Request, status int
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.Header().Set(HeaderRespSig, SignResponse(key, r, status, BodyHash(body)))
 	w.WriteHeader(status)
-	_, _ = w.Write(body)
+	_, _ = w.Write(body) //nolint:gosec // json.Marshal output served as application/json with nosniff
 }
 
 func (s *Service) fail(w http.ResponseWriter, r *http.Request, status int, msg string) {
@@ -185,6 +187,18 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(rest, "relay/") && post && validItemID(rest[len("relay/"):]):
 		s.authed(w, r, http.MethodPost, func(w http.ResponseWriter, r *http.Request, d session.Device, st *devState, body []byte) {
 			s.serveRelay(w, r, d, st, body, rest[len("relay/"):])
+		})
+	case strings.HasPrefix(rest, "sign/") && strings.HasSuffix(rest, "/refuse") && post && validItemID(strings.TrimSuffix(rest[len("sign/"):], "/refuse")):
+		s.authed(w, r, http.MethodPost, func(w http.ResponseWriter, r *http.Request, d session.Device, _ *devState, body []byte) {
+			s.serveSignRefuse(w, r, d, body, strings.TrimSuffix(rest[len("sign/"):], "/refuse"))
+		})
+	case strings.HasPrefix(rest, "sign/") && get && validItemID(rest[len("sign/"):]):
+		s.authed(w, r, http.MethodGet, func(w http.ResponseWriter, r *http.Request, d session.Device, _ *devState, _ []byte) {
+			s.serveSignGet(w, r, d, rest[len("sign/"):])
+		})
+	case strings.HasPrefix(rest, "sign/") && post && validItemID(rest[len("sign/"):]):
+		s.authenticated(w, r, http.MethodPost, true, func(w http.ResponseWriter, r *http.Request, c caller) {
+			s.serveSignAnswer(w, r, c.dev, c.st, c.body, rest[len("sign/"):], c.confirmed)
 		})
 	default:
 		writePlain(w, http.StatusNotFound, "not found")
@@ -318,7 +332,38 @@ func (s *Service) serveEnroll(w http.ResponseWriter, r *http.Request) {
 
 type authedHandler func(w http.ResponseWriter, r *http.Request, d session.Device, st *devState, body []byte)
 
+type caller struct {
+	dev       session.Device
+	st        *devState
+	body      []byte
+	confirmed bool
+}
+
 func (s *Service) authed(w http.ResponseWriter, r *http.Request, method string, h authedHandler) {
+	s.authenticated(w, r, method, false, func(w http.ResponseWriter, r *http.Request, c caller) {
+		h(w, r, c.dev, c.st, c.body)
+	})
+}
+
+func (s *Service) checkKeys(r *http.Request, sh signedHeaders, d session.Device, body []byte, allowConfirm bool) (bool, error) {
+	if allowConfirm && len(d.ConfirmKey) > 0 {
+		if ck, err := ParsePublicKey(d.ConfirmKey); err == nil {
+			switch err := s.v.check(r, sh, ck, body); {
+			case err == nil:
+				return true, nil
+			case !errors.Is(err, ErrBadSignature):
+				return false, err
+			}
+		}
+	}
+	pub, err := ParsePublicKey(d.PubKey)
+	if err != nil {
+		return false, err
+	}
+	return false, s.v.check(r, sh, pub, body)
+}
+
+func (s *Service) authenticated(w http.ResponseWriter, r *http.Request, method string, allowConfirm bool, h func(http.ResponseWriter, *http.Request, caller)) {
 	body, ok := readBody(w, r, method)
 	if !ok {
 		return
@@ -344,12 +389,8 @@ func (s *Service) authed(w http.ResponseWriter, r *http.Request, method string, 
 		writePlain(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	pub, err := ParsePublicKey(d.PubKey)
+	confirmed, err := s.checkKeys(r, sh, d, body, allowConfirm)
 	if err != nil {
-		writePlain(w, http.StatusUnauthorized, "unauthorized")
-		return
-	}
-	if err := s.v.check(r, sh, pub, body); err != nil {
 		slog.Debug("device request refused", "device", sh.device, "cause", err)
 		writePlain(w, http.StatusUnauthorized, "unauthorized")
 		return
@@ -359,7 +400,7 @@ func (s *Service) authed(w http.ResponseWriter, r *http.Request, method string, 
 		return
 	}
 	s.o.Store.TouchDevice(d.Name, s.o.Now())
-	h(w, r, d, st, body)
+	h(w, r, caller{dev: d, st: st, body: body, confirmed: confirmed})
 }
 
 func (s *Service) queue() []browserrelay.Item {
@@ -410,14 +451,15 @@ func (s *Service) serveQueue(w http.ResponseWriter, r *http.Request, _ session.D
 	deadline := time.NewTimer(wait)
 	defer deadline.Stop()
 	for {
-		ch := s.waitChan()
-		items := s.queue()
-		v := Version(items)
+		ch, pch := s.waitChan(), s.phoneChanged()
+		items, signing := s.queue(), s.signing()
+		v := Version(items, signing)
+		resp := QueueResponse{Version: v, BrowserLogins: items, Signing: signing}
 		if wait == 0 || seen == "" || v != seen {
-			s.writeSigned(w, r, http.StatusOK, QueueResponse{Version: v, BrowserLogins: items})
+			s.writeSigned(w, r, http.StatusOK, resp)
 			return
 		}
-		if !s.waitChange(r.Context(), st, ch, deadline.C, items) {
+		if !s.waitChange(r.Context(), st, ch, pch, deadline.C, nextExpiry(items, signing)) {
 			if st.ctx.Err() != nil && s.ctx.Err() == nil {
 				s.fail(w, r, http.StatusUnauthorized, "device revoked")
 				return
@@ -429,27 +471,39 @@ func (s *Service) serveQueue(w http.ResponseWriter, r *http.Request, _ session.D
 			if r.Context().Err() != nil {
 				return
 			}
-			s.writeSigned(w, r, http.StatusOK, QueueResponse{Version: v, BrowserLogins: items})
+			s.writeSigned(w, r, http.StatusOK, resp)
 			return
 		}
 	}
 }
 
-func (s *Service) waitChange(ctx context.Context, st *devState, ch <-chan struct{}, deadline <-chan time.Time, items []browserrelay.Item) bool {
-	var expiry <-chan time.Time
-	if len(items) > 0 {
-		next := items[0].ExpiresAt
-		for _, it := range items[1:] {
-			if it.ExpiresAt.Before(next) {
-				next = it.ExpiresAt
-			}
+func nextExpiry(items []browserrelay.Item, signing []phonesign.Item) time.Time {
+	var next time.Time
+	consider := func(t time.Time) {
+		if next.IsZero() || t.Before(next) {
+			next = t
 		}
+	}
+	for _, it := range items {
+		consider(it.ExpiresAt)
+	}
+	for _, it := range signing {
+		consider(it.ExpiresAt)
+	}
+	return next
+}
+
+func (s *Service) waitChange(ctx context.Context, st *devState, ch, pch <-chan struct{}, deadline <-chan time.Time, next time.Time) bool {
+	var expiry <-chan time.Time
+	if !next.IsZero() {
 		t := time.NewTimer(max(next.Sub(s.o.Now()), 0) + 10*time.Millisecond)
 		defer t.Stop()
 		expiry = t.C
 	}
 	select {
 	case <-ch:
+		return true
+	case <-pch:
 		return true
 	case <-expiry:
 		return true
