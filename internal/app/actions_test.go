@@ -47,4 +47,61 @@ func TestHumanActionsReachNotifierAdminAndWeb(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil || len(list) != 1 || list[0]["url"] != got.URL {
 		t.Fatalf("admin /actions: %d %s", rec.Code, rec.Body.String())
 	}
+
+	if _, _, ok := a.actionClosed(act.ID); ok {
+		t.Fatal("an open action reported as closed")
+	}
+	a.actions.Close(act.ID, actions.Exited)
+	next, _, err := a.actions.Raise(actions.Request{Kind: actions.CardMissing, DedupKey: "card"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outcome, nid, ok := a.actionClosed(act.ID); !ok || outcome != "exited" || nid != next.ID {
+		t.Fatalf("closed: %q %q %v", outcome, nid, ok)
+	}
+}
+
+type stubRaiser struct {
+	a       actions.Action
+	created bool
+}
+
+func (s stubRaiser) Raise(actions.Request) (actions.Action, bool, error) { return s.a, s.created, nil }
+
+func (stubRaiser) Close(string, actions.Outcome) bool { return true }
+
+func TestWakeRaiserPushesOnlyForNotifiedActions(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		a       actions.Action
+		created bool
+		want    []bool
+	}{
+		{"new", actions.Action{ID: "a"}, true, []bool{true}},
+		{"quiet follow-up", actions.Action{ID: "a", Quiet: true}, true, []bool{false}},
+		{"deduplicated", actions.Action{ID: "a"}, false, nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			woke := make(chan bool, 4)
+			w := wakeRaiser{Raiser: stubRaiser{a: c.a, created: c.created}, wake: func(push bool) { woke <- push }}
+			if _, _, err := w.Raise(actions.Request{}); err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range c.want {
+				select {
+				case got := <-woke:
+					if got != want {
+						t.Fatalf("push %v, want %v", got, want)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("no wake")
+				}
+			}
+			select {
+			case got := <-woke:
+				t.Fatalf("extra wake %v", got)
+			case <-time.After(20 * time.Millisecond):
+			}
+		})
+	}
 }

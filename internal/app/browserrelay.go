@@ -109,7 +109,7 @@ type wakeRaiser struct {
 func (w wakeRaiser) Raise(req actions.Request) (actions.Action, bool, error) {
 	a, created, err := w.Raiser.Raise(req)
 	if err == nil && created {
-		go w.wake(true)
+		go w.wake(!a.Quiet)
 	}
 	return a, created, err
 }

@@ -55,6 +55,11 @@ func init() {
 <p><a href="/">Back to the inbox</a></p>
 </body></html>
 `))
+	template.Must(pages.New("gone").Parse(head + `<h1>This action is no longer waiting</h1>
+<p>{{.Msg}}</p>
+<p><a href="/">Back to the inbox</a></p>
+</body></html>
+`))
 	template.Must(pages.New("ceremony").Parse(head + `<h1>{{.Title}}</h1>
 {{if .Name}}<p>Passkey name: {{.Name}}</p>{{end}}
 <div id="ceremony" data-mode="{{.Mode}}" data-begin="{{.Begin}}" data-finish="{{.Finish}}"><button id="go" type="button">{{.Button}}</button></div>
@@ -65,12 +70,46 @@ func init() {
 }
 
 func render(w http.ResponseWriter, name string, data map[string]any, scripts bool) {
+	renderStatus(w, http.StatusOK, name, data, scripts)
+}
+
+func renderStatus(w http.ResponseWriter, code int, name string, data map[string]any, scripts bool) {
 	var buf bytes.Buffer
 	if err := pages.ExecuteTemplate(&buf, name, data); err != nil {
 		plain(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	respond(w, http.StatusOK, "text/html; charset=utf-8", buf.Bytes(), scripts)
+	respond(w, code, "text/html; charset=utf-8", buf.Bytes(), scripts)
+}
+
+var goneReasons = map[string]string{
+	"done":     "It was finished.",
+	"exited":   "The tool that asked for it has stopped: it either finished the login in the laptop's browser or gave up. If it asks again, the new request shows up in the inbox.",
+	"replaced": "A newer request replaced it, and that one is no longer waiting either.",
+	"expired":  "It expired before it was finished.",
+	"canceled": "It was canceled.",
+}
+
+const goneUnknown = "It was finished, expired or never existed. Open actions are listed in the inbox."
+
+func (s *Server) serveActionGone(w http.ResponseWriter, id string) {
+	if s.cfg.ActionClosed != nil {
+		if outcome, next, ok := s.cfg.ActionClosed(id); ok {
+			if next != id && validApprovalID(next) {
+				if _, open := s.approvals.LookupAction(next); open {
+					redirect(w, "/act/"+next)
+					return
+				}
+			}
+			msg, known := goneReasons[outcome]
+			if !known {
+				msg = goneUnknown
+			}
+			renderStatus(w, http.StatusGone, "gone", map[string]any{"Title": "No longer waiting", "Msg": msg}, false)
+			return
+		}
+	}
+	renderStatus(w, http.StatusNotFound, "gone", map[string]any{"Title": "No longer waiting", "Msg": goneUnknown}, false)
 }
 
 func loginRedirect(w http.ResponseWriter, next string) {
@@ -99,7 +138,7 @@ func (s *Server) serveAction(w http.ResponseWriter, r *http.Request, id string) 
 	}
 	a, ok := s.approvals.LookupAction(id)
 	if !ok {
-		notFound(w)
+		s.serveActionGone(w, id)
 		return
 	}
 	var link, note string

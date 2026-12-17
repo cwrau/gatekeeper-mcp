@@ -32,10 +32,12 @@ const (
 	Canceled Outcome = "canceled"
 	Expired  Outcome = "expired"
 	Replaced Outcome = "replaced"
+	Exited   Outcome = "exited"
 )
 
 const (
 	maxOpen           = 64
+	maxClosed         = 256
 	maxNotifyInFlight = 8
 	maxDedupKey       = 256
 	maxName           = 64
@@ -93,6 +95,18 @@ type Action struct {
 	Summary   string
 	CreatedAt time.Time
 	ExpiresAt time.Time
+	Quiet     bool
+}
+
+type Closed struct {
+	Outcome Outcome
+	Next    string
+}
+
+type closedEntry struct {
+	key     string
+	outcome Outcome
+	at      time.Time
 }
 
 type NeededError struct {
@@ -122,14 +136,17 @@ type Registry struct {
 	now      func() time.Time
 	after    func(time.Duration, func()) func()
 
-	mu      sync.Mutex
-	byID    map[string]*entry
-	byKey   map[string]*entry
-	stopped bool
-	sem     chan struct{}
-	wg      sync.WaitGroup
-	ctx     context.Context
-	cancel  context.CancelFunc
+	mu          sync.Mutex
+	byID        map[string]*entry
+	byKey       map[string]*entry
+	notified    map[string]time.Time
+	closed      map[string]closedEntry
+	closedOrder []string
+	stopped     bool
+	sem         chan struct{}
+	wg          sync.WaitGroup
+	ctx         context.Context
+	cancel      context.CancelFunc
 }
 
 func New(log Log, n approval.Notifier, url func(id string) string) *Registry {
@@ -137,6 +154,7 @@ func New(log Log, n approval.Notifier, url func(id string) string) *Registry {
 	return &Registry{
 		log: log, notifier: n, url: url, now: time.Now, after: afterFunc,
 		byID: map[string]*entry{}, byKey: map[string]*entry{},
+		notified: map[string]time.Time{}, closed: map[string]closedEntry{},
 		sem: make(chan struct{}, maxNotifyInFlight), ctx: ctx, cancel: cancel,
 	}
 }
@@ -237,8 +255,10 @@ func (r *Registry) Raise(req Request) (Action, bool, error) {
 	if len(r.byID) >= maxOpen {
 		return Action{}, false, ErrTooMany
 	}
+	r.pruneNotifiedLocked(now)
 	e := &entry{key: req.DedupKey}
 	e.Action = Action{ID: newID(), Kind: req.Kind, Summary: spec.summary(req.Name, req.Host), CreatedAt: now, ExpiresAt: now.Add(ttl)}
+	e.Quiet = now.Before(r.notified[e.key])
 	id := e.ID
 	e.stop = r.after(ttl, func() { r.expire(id) })
 	r.byID[e.ID] = e
@@ -246,9 +266,33 @@ func (r *Registry) Raise(req Request) (Action, bool, error) {
 	r.log.PutAction(approval.ActionView{
 		ID: e.ID, Kind: string(e.Kind), Summary: e.Summary, CreatedAt: e.CreatedAt, ExpiresAt: e.ExpiresAt,
 	})
-	slog.Info("human action raised", "action_id", e.ID, "kind", e.Kind, "summary", e.Summary)
-	r.notifyLocked(e.Action)
+	slog.Info("human action raised", "action_id", e.ID, "kind", e.Kind, "summary", e.Summary, "quiet", e.Quiet)
+	if !e.Quiet {
+		r.notified[e.key] = e.ExpiresAt
+		r.notifyLocked(e.Action)
+	}
 	return e.Action, true, nil
+}
+
+func (r *Registry) pruneNotifiedLocked(now time.Time) {
+	for k, until := range r.notified {
+		if !now.Before(until) {
+			delete(r.notified, k)
+		}
+	}
+}
+
+func (r *Registry) pruneClosedLocked(now time.Time) {
+	n := 0
+	for n < len(r.closedOrder) {
+		c, ok := r.closed[r.closedOrder[n]]
+		if ok && len(r.closedOrder)-n <= maxClosed && now.Before(c.at.Add(maxTTL)) {
+			break
+		}
+		delete(r.closed, r.closedOrder[n])
+		n++
+	}
+	r.closedOrder = r.closedOrder[n:]
 }
 
 func (r *Registry) notifyLocked(a Action) {
@@ -298,6 +342,13 @@ func (r *Registry) closeLocked(e *entry, o Outcome) {
 	if r.byKey[e.key] == e {
 		delete(r.byKey, e.key)
 	}
+	if o == Done || o == Canceled {
+		delete(r.notified, e.key)
+	}
+	now := r.now()
+	r.closed[e.ID] = closedEntry{key: e.key, outcome: o, at: now}
+	r.closedOrder = append(r.closedOrder, e.ID)
+	r.pruneClosedLocked(now)
 	r.log.DoneAction(e.ID, string(o))
 	slog.Info("human action closed", "action_id", e.ID, "kind", e.Kind, "outcome", o)
 }
@@ -321,6 +372,22 @@ func (r *Registry) Lookup(id string) (Action, bool) {
 		return Action{}, false
 	}
 	return e.Action, true
+}
+
+func (r *Registry) Closed(id string) (Closed, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := r.now()
+	r.pruneClosedLocked(now)
+	c, ok := r.closed[id]
+	if !ok {
+		return Closed{}, false
+	}
+	out := Closed{Outcome: c.outcome}
+	if cur := r.byKey[c.key]; cur != nil && now.Before(cur.ExpiresAt) {
+		out.Next = cur.ID
+	}
+	return out, true
 }
 
 func (r *Registry) Open() []Action {

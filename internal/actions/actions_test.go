@@ -3,6 +3,7 @@ package actions
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -252,7 +253,7 @@ func TestReplaceClosesTheOlderAction(t *testing.T) {
 	}
 	stopOld := e.ts.last()
 	cur, isNew, err := e.r.Raise(req)
-	if err != nil || !isNew || cur.ID == old.ID {
+	if err != nil || !isNew || cur.ID == old.ID || !cur.Quiet {
 		t.Fatalf("replace: %+v %v %v", cur, isNew, err)
 	}
 	if !stopOld.stopped {
@@ -279,7 +280,10 @@ func TestReplaceClosesTheOlderAction(t *testing.T) {
 			t.Fatal("no event")
 		}
 	}
-	e.n.waitN(t, 2)
+	if n := e.n.waitN(t, 1); n[0].ID != old.ID {
+		t.Fatalf("notification %+v", n[0])
+	}
+	e.noMoreNotifications(t, 1)
 }
 
 func TestCloseAndExpiry(t *testing.T) {
@@ -407,5 +411,136 @@ func TestNeededErrorText(t *testing.T) {
 	var ne *NeededError
 	if !errors.As(err, &ne) || ne.Kind != OAuthLogin || err.Error() != "upstream docs needs a login; the user was notified" {
 		t.Fatalf("needed error %#v %q", err, err)
+	}
+}
+
+func (e *env) noMoreNotifications(t *testing.T, n int) {
+	t.Helper()
+	time.Sleep(20 * time.Millisecond)
+	if got := len(e.n.all()); got != n {
+		t.Fatalf("%d notifications, want %d", got, n)
+	}
+}
+
+func TestFollowUpWithinTheLifetimeIsQuiet(t *testing.T) {
+	e := newEnv(t, actURL)
+	req := Request{Kind: BrowserLogin, Name: "kubelogin", Host: "login.example.com", DedupKey: "browser:x", Replace: true}
+	first, _, err := e.r.Raise(req)
+	if err != nil || first.Quiet {
+		t.Fatalf("first: %+v %v", first, err)
+	}
+	e.n.waitN(t, 1)
+	if !e.r.Close(first.ID, Exited) {
+		t.Fatal("close failed")
+	}
+	e.clk.Add(time.Minute)
+	second, isNew, err := e.r.Raise(req)
+	if err != nil || !isNew || second.ID == first.ID || !second.Quiet {
+		t.Fatalf("after exit: %+v %v %v", second, isNew, err)
+	}
+	third, isNew, err := e.r.Raise(req)
+	if err != nil || !isNew || third.ID == second.ID || !third.Quiet {
+		t.Fatalf("replace: %+v %v %v", third, isNew, err)
+	}
+	e.noMoreNotifications(t, 1)
+	if _, ok := e.m.LookupAction(third.ID); !ok {
+		t.Fatal("a quiet action must still be listed")
+	}
+
+	e.clk.Add(first.ExpiresAt.Sub(e.clk.Now()))
+	fourth, isNew, err := e.r.Raise(req)
+	if err != nil || !isNew || fourth.Quiet {
+		t.Fatalf("after the notified lifetime: %+v %v %v", fourth, isNew, err)
+	}
+	if n := e.n.waitN(t, 2); n[1].ID != fourth.ID {
+		t.Fatalf("notification %+v", n[1])
+	}
+}
+
+func TestFinishedOrCanceledActionNotifiesAgain(t *testing.T) {
+	for _, o := range []Outcome{Done, Canceled} {
+		t.Run(string(o), func(t *testing.T) {
+			e := newEnv(t, actURL)
+			req := Request{Kind: BrowserLogin, Name: "kubelogin", Host: "login.example.com", DedupKey: "browser:x", Replace: true}
+			a, _, _ := e.r.Raise(req)
+			e.r.Close(a.ID, o)
+			b, _, err := e.r.Raise(req)
+			if err != nil || b.Quiet {
+				t.Fatalf("%+v %v", b, err)
+			}
+			e.n.waitN(t, 2)
+		})
+	}
+}
+
+func TestQuietnessIsPerKey(t *testing.T) {
+	e := newEnv(t, actURL)
+	a, _, _ := e.r.Raise(Request{Kind: BrowserLogin, Name: "kubelogin", Host: "login.example.com", DedupKey: "browser:a", Replace: true})
+	e.r.Close(a.ID, Exited)
+	b, _, err := e.r.Raise(Request{Kind: BrowserLogin, Name: "kubelogin", Host: "login.example.com", DedupKey: "browser:b", Replace: true})
+	if err != nil || b.Quiet {
+		t.Fatalf("%+v %v", b, err)
+	}
+	e.n.waitN(t, 2)
+}
+
+func TestClosedPointsToTheNewestActionOfTheSameKey(t *testing.T) {
+	e := newEnv(t, actURL)
+	req := Request{Kind: BrowserLogin, Name: "kubelogin", Host: "login.example.com", DedupKey: "browser:x", Replace: true}
+	a, _, _ := e.r.Raise(req)
+	if _, ok := e.r.Closed(a.ID); ok {
+		t.Fatal("an open action is not closed")
+	}
+	if _, ok := e.r.Closed("000000000000"); ok {
+		t.Fatal("an unknown id is not closed")
+	}
+	e.r.Close(a.ID, Exited)
+	if c, ok := e.r.Closed(a.ID); !ok || c.Outcome != Exited || c.Next != "" {
+		t.Fatalf("closed without a successor: %+v %v", c, ok)
+	}
+	b, _, _ := e.r.Raise(req)
+	cur, _, _ := e.r.Raise(req)
+	for _, id := range []string{a.ID, b.ID} {
+		if c, ok := e.r.Closed(id); !ok || c.Next != cur.ID {
+			t.Fatalf("closed %s: %+v %v, want next %s", id, c, ok, cur.ID)
+		}
+	}
+	if c, _ := e.r.Closed(b.ID); c.Outcome != Replaced {
+		t.Fatalf("outcome %q", c.Outcome)
+	}
+	if _, _, err := e.r.Raise(Request{Kind: BrowserLogin, Name: "kubelogin", Host: "login.example.com", DedupKey: "browser:other", Replace: true}); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ := e.r.Closed(a.ID); c.Next != cur.ID {
+		t.Fatalf("another key must not become the successor: %+v", c)
+	}
+	e.clk.Add(cur.ExpiresAt.Sub(e.clk.Now()))
+	if c, ok := e.r.Closed(a.ID); !ok || c.Next != "" {
+		t.Fatalf("an expired successor is no successor: %+v %v", c, ok)
+	}
+}
+
+func TestClosedHistoryIsBounded(t *testing.T) {
+	e := newEnv(t, nil)
+	var ids []string
+	for i := range maxClosed + 5 {
+		a, _, err := e.r.Raise(Request{Kind: CardMissing, DedupKey: "card" + strconv.Itoa(i)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.r.Close(a.ID, Canceled)
+		ids = append(ids, a.ID)
+	}
+	for _, id := range ids[:5] {
+		if _, ok := e.r.Closed(id); ok {
+			t.Fatalf("oldest closed id %s kept beyond the bound", id)
+		}
+	}
+	if _, ok := e.r.Closed(ids[len(ids)-1]); !ok {
+		t.Fatal("newest closed id forgotten")
+	}
+	e.clk.Add(maxTTL)
+	if _, ok := e.r.Closed(ids[len(ids)-1]); ok {
+		t.Fatal("closed ids are kept at most maxTTL")
 	}
 }

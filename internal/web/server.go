@@ -64,6 +64,7 @@ type Config struct {
 	ClientIPHeader string
 	RateLimit      int
 	ActionDetail   func(id string) (link, note string)
+	ActionClosed   func(id string) (outcome, next string, ok bool)
 	Devices        http.Handler
 }
 

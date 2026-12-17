@@ -29,6 +29,7 @@ const (
 	modeEnv   = "GK_BROWSERRELAY_TEST_MODE"
 	issuerEnv = "GK_BROWSERRELAY_TEST_ISSUER"
 	directEnv = "GK_BROWSERRELAY_TEST_DIRECT"
+	wrapEnv   = "GK_BROWSERRELAY_TEST_WRAP"
 	waitLimit = 20 * time.Second
 )
 
@@ -83,7 +84,11 @@ func fakeTool() int {
 	})}
 	go func() { _ = srv.Serve(ln) }()
 	target := "http://localhost:" + strconv.Itoa(port) + "/"
-	opener := exec.Command("xdg-open", target)
+	argv := append(strings.Split(os.Getenv(wrapEnv), "\x1f"), "xdg-open", target)
+	if argv[0] == "" {
+		argv = argv[1:]
+	}
+	opener := exec.Command(argv[0], argv[1:]...)
 	if os.Getenv(directEnv) == "1" {
 		opener = exec.Command(os.Getenv("BROWSER"), auth)
 		opener.Env = append(os.Environ(), modeEnv+"=helper")
@@ -231,13 +236,16 @@ func newE2E(t *testing.T) *e2e {
 	return e
 }
 
-func (e *e2e) startTool(t *testing.T, direct bool) (*exec.Cmd, *bufio.Scanner) {
+func (e *e2e) startTool(t *testing.T, direct bool, wrap []string) (*exec.Cmd, *bufio.Scanner) {
 	t.Helper()
 	cmd := exec.Command(e.bin)
 	env := []string{modeEnv + "=tool", issuerEnv + "=" + e.issuer.URL, "BROWSER=" + e.bin, SocketEnv + "=" + e.sock,
 		"XDG_CURRENT_DESKTOP=" + genericDesktop, "XDG_UTILS_OVERRIDE_DE=" + genericOverride, "PATH=" + os.Getenv("PATH")}
 	if direct {
 		env = append(env, directEnv+"=1")
+	}
+	if len(wrap) > 0 {
+		env = append(env, wrapEnv+"="+strings.Join(wrap, "\x1f"))
 	}
 	cmd.Env = env
 	cmd.Stderr = os.Stderr
@@ -289,9 +297,9 @@ func assertNoSecrets(t *testing.T, n approval.Notification, it Item) {
 	}
 }
 
-func runRelayE2E(t *testing.T, direct bool) {
+func runRelayE2E(t *testing.T, direct bool, wrap ...string) {
 	e := newE2E(t)
-	cmd, out := e.startTool(t, direct)
+	cmd, out := e.startTool(t, direct, wrap)
 	n := e.note(t)
 	q := e.relay.Queue()
 	if len(q) != 1 {
@@ -353,6 +361,28 @@ func runRelayE2E(t *testing.T, direct bool) {
 func TestE2EKubeloginStyle(t *testing.T) { runRelayE2E(t, false) }
 
 func TestE2EDirectBrowserStyle(t *testing.T) { runRelayE2E(t, true) }
+
+func TestE2EWrappersAreNotTheTool(t *testing.T) {
+	lock := filepath.Join(t.TempDir(), "lock")
+	for _, c := range []struct {
+		name string
+		bins []string
+		wrap []string
+	}{
+		{"timeout", []string{"timeout"}, []string{"timeout", "60"}},
+		{"flock", []string{"flock"}, []string{"flock", "-w", "10", lock}},
+		{"nested", []string{"timeout", "flock", "nice", "setsid", "env", "stdbuf"}, []string{"timeout", "60", "flock", lock, "nice", "-n", "1", "setsid", "env", "stdbuf", "-o0"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			for _, bin := range c.bins {
+				if _, err := exec.LookPath(bin); err != nil {
+					t.Skipf("%s not installed", bin)
+				}
+			}
+			runRelayE2E(t, false, c.wrap...)
+		})
+	}
+}
 
 func TestE2EHelperFallsBackWhenGatekeeperIsDown(t *testing.T) {
 	dir := t.TempDir()

@@ -41,9 +41,16 @@ func (p *fakeProcs) Listening(_ Owner, port int) (netip.AddrPort, error) {
 
 func (p *fakeProcs) Watch(Owner) (<-chan struct{}, func(), error) {
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	p.watching++
-	p.mu.Unlock()
 	return p.exited, func() {}, nil
+}
+
+func (p *fakeProcs) exit() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	close(p.exited)
+	p.exited = make(chan struct{})
 }
 
 func (p *fakeProcs) release(port int) {
@@ -260,16 +267,76 @@ func TestCaptureReplacesOlder(t *testing.T) {
 	}
 }
 
-func TestOwnerExitClosesAction(t *testing.T) {
+func TestOwnerExitWithoutRelayClosesAsExited(t *testing.T) {
 	u := newUnit(t)
 	u.relay.Capture(1, authURLFor(u.tool.port))
 	id := u.relay.Queue()[0].ID
-	close(u.procs.exited)
-	if d := <-u.log.done; d != [2]string{id, "done"} {
+	u.procs.exit()
+	if d := <-u.log.done; d != [2]string{id, "exited"} {
 		t.Fatalf("done: %v", d)
 	}
 	if len(u.relay.Queue()) != 0 {
 		t.Fatal("queue not empty")
+	}
+}
+
+func TestOwnerExitAfterRelayClosesAsDone(t *testing.T) {
+	u := newUnit(t)
+	u.relay.Capture(1, authURLFor(u.tool.port))
+	id := u.relay.Queue()[0].ID
+	if _, err := u.relay.Deliver(context.Background(), id, "http://localhost:"+strconv.Itoa(u.tool.port)+"/?code=c&state=st4te"); err != nil {
+		t.Fatal(err)
+	}
+	u.procs.exit()
+	if d := <-u.log.done; d != [2]string{id, "done"} {
+		t.Fatalf("done: %v", d)
+	}
+}
+
+func TestOwnerExitAfterFailedRelayClosesAsExited(t *testing.T) {
+	u := newUnit(t)
+	u.relay.Capture(1, authURLFor(u.tool.port))
+	id := u.relay.Queue()[0].ID
+	u.procs.release(u.tool.port)
+	if _, err := u.relay.Deliver(context.Background(), id, "http://localhost:"+strconv.Itoa(u.tool.port)+"/?code=c&state=st4te"); !errors.Is(err, ErrNotWaiting) {
+		t.Fatalf("deliver: %v", err)
+	}
+	u.procs.exit()
+	if d := <-u.log.done; d != [2]string{id, "exited"} {
+		t.Fatalf("done: %v", d)
+	}
+}
+
+func TestRestartedToolGetsAQuietActionThatFollowsTheNewCapture(t *testing.T) {
+	u := newUnit(t)
+	u.relay.Capture(1, authURLFor(u.tool.port))
+	first := u.relay.Queue()[0].ID
+	if n := <-u.notes; n.ID != first {
+		t.Fatalf("notification %+v", n)
+	}
+	u.procs.exit()
+	if d := <-u.log.done; d != [2]string{first, "exited"} {
+		t.Fatalf("done: %v", d)
+	}
+	second := newToolServer(t)
+	u.procs.mu.Lock()
+	u.procs.ports[second.port] = second.addr
+	u.procs.mu.Unlock()
+	u.relay.Capture(1, authURLFor(second.port))
+	q := u.relay.Queue()
+	if len(q) != 1 || q[0].ID == first || q[0].CallbackPort != second.port || q[0].State != "st4te" {
+		t.Fatalf("queue: %+v", q)
+	}
+	select {
+	case n := <-u.notes:
+		t.Fatalf("restarted tool notified again: %+v", n)
+	case <-time.After(50 * time.Millisecond):
+	}
+	if st, err := u.relay.Deliver(context.Background(), q[0].ID, "http://localhost:"+strconv.Itoa(second.port)+"/?code=c&state=st4te"); err != nil || st != http.StatusOK {
+		t.Fatalf("deliver to the new capture: %d %v", st, err)
+	}
+	if hit := <-second.hits; hit != "/?code=c&state=st4te" {
+		t.Fatalf("new tool got %q", hit)
 	}
 }
 
