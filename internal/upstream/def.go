@@ -47,6 +47,44 @@ type Def struct {
 	Env     map[string]string `json:"env,omitempty"`
 	URL     string            `json:"url,omitempty"`
 	Headers map[string]string `json:"headers,omitempty"`
+	Auth    AuthMode          `json:"auth,omitempty"`
+	OAuth   *OAuthDef         `json:"oauth,omitempty"`
+}
+
+type OAuthDef struct {
+	ClientID     string `json:"client_id,omitempty"`
+	ClientSecret string `json:"client_secret,omitempty"`
+	Scope        string `json:"scope,omitempty"`
+}
+
+type AuthMode string
+
+const (
+	AuthAuto  AuthMode = "auto"
+	AuthOAuth AuthMode = "oauth"
+	AuthNone  AuthMode = "none"
+)
+
+func (d Def) hasStaticAuth() bool {
+	for k := range d.Headers {
+		if strings.EqualFold(k, "Authorization") {
+			return true
+		}
+	}
+	return false
+}
+
+func (d Def) AuthMode() AuthMode {
+	if d.Kind() == KindStdio || d.Auth == AuthNone || !strings.HasPrefix(strings.ToLower(d.URL), "https://") {
+		return AuthNone
+	}
+	if d.Auth == AuthOAuth {
+		return AuthOAuth
+	}
+	if d.hasStaticAuth() {
+		return AuthNone
+	}
+	return AuthAuto
 }
 
 // Kind returns the transport; an absent type means stdio.
@@ -129,6 +167,9 @@ func (d Def) validate() error {
 		if d.Command == "" {
 			return errors.New("stdio server needs a command")
 		}
+		if d.Auth != "" || d.OAuth != nil {
+			return errors.New("stdio server must not set auth or oauth")
+		}
 		if d.URL != "" || len(d.Headers) > 0 {
 			return errors.New("stdio server must not set url or headers")
 		}
@@ -182,8 +223,42 @@ func (d Def) validate() error {
 				return errors.New("a header value is too long or invalid")
 			}
 		}
+		if err := d.validateAuth(u); err != nil {
+			return err
+		}
 	default:
 		return errors.New("unknown server type")
+	}
+	return nil
+}
+
+func (d Def) validateAuth(u *url.URL) error {
+	switch d.Auth {
+	case "", AuthAuto:
+	case AuthOAuth:
+		if u.Scheme != "https" {
+			return errors.New("auth oauth needs an https url")
+		}
+		if d.hasStaticAuth() {
+			return errors.New("auth oauth and a static Authorization header exclude each other")
+		}
+	case AuthNone:
+		if d.OAuth != nil {
+			return errors.New("auth none must not set oauth")
+		}
+	default:
+		return errors.New("auth must be auto, oauth or none")
+	}
+	if d.OAuth == nil {
+		return nil
+	}
+	o := d.OAuth
+	if o.ClientSecret != "" && o.ClientID == "" {
+		return errors.New("oauth.client_secret needs oauth.client_id")
+	}
+	if len(o.ClientID) > 1024 || hasControl(o.ClientID) || len(o.Scope) > 1024 || hasControl(o.Scope) ||
+		len(o.ClientSecret) > maxValueBytes || hasControl(o.ClientSecret) {
+		return errors.New("an oauth value is too long or invalid")
 	}
 	return nil
 }

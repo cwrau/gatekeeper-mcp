@@ -323,7 +323,8 @@ func TestHTTPClientDoesNotFollowRedirects(t *testing.T) {
 		http.Redirect(w, r, other.URL, http.StatusFound)
 	}))
 	defer src.Close()
-	resp, err := httpClient(Def{Type: "http", URL: src.URL, Headers: map[string]string{"Authorization": "Bearer t"}}, &sizeGuard{}).Get(src.URL)
+	e := &entry{def: Def{Type: "http", URL: src.URL, Headers: map[string]string{"Authorization": "Bearer t"}}}
+	resp, err := (&Pool{}).httpClient(e, &sizeGuard{}).Get(src.URL)
 	if err != nil {
 		t.Fatal(err)
 	}

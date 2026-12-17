@@ -126,6 +126,7 @@ type API struct {
 	ActionURL        func(id string) string
 	Web              WebAdmin
 	Devices          DeviceAdmin
+	OAuth            OAuthAdmin
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -289,22 +290,25 @@ func isJSON(r *http.Request) bool {
 	return err == nil && mt == "application/json"
 }
 
+func decodeStrict(body io.Reader, v any) error {
+	dec := json.NewDecoder(body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return errors.New("trailing data")
+	}
+	return nil
+}
+
 func (a *API) register(w http.ResponseWriter, r *http.Request) {
 	if !isJSON(r) {
 		fail(w, http.StatusUnsupportedMediaType, "content type must be application/json")
 		return
 	}
 	var req RegisterRequest
-	dec := json.NewDecoder(r.Body)
-	dec.DisallowUnknownFields()
-	err := dec.Decode(&req)
-	if err == nil {
-		// Anything after the first value, even a second valid one, is rejected.
-		if _, err2 := dec.Token(); err2 != io.EOF {
-			err = errors.New("trailing data")
-		}
-	}
-	if err != nil {
+	if err := decodeStrict(r.Body, &req); err != nil {
 		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			fail(w, http.StatusRequestEntityTooLarge, "request body too large")
 			return
@@ -548,6 +552,8 @@ func (a *API) Handler() http.Handler {
 		{"POST", "/web/enrollments", a.webEnroll},
 		{"GET", "/web/credentials", a.webCredentials},
 		{"DELETE", "/web/credentials/{name}", a.webRevoke},
+		{"GET", "/oauth/grants", a.oauthGrants},
+		{"POST", "/oauth/revoke", a.oauthRevoke},
 		{"POST", "/device-enrollments", a.deviceAdd},
 		{"GET", "/devices", a.deviceList},
 		{"DELETE", "/devices/{name}", a.deviceRevoke},

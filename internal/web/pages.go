@@ -48,6 +48,7 @@ func init() {
 <p>Raised <time datetime="{{.Created}}">{{.Created}}</time>, expires <time datetime="{{.Expires}}">{{.Expires}}</time></p>
 {{if .Note}}<p>{{.Note}}</p>{{end}}
 {{if .Link}}<p><a href="{{.Link}}" rel="noreferrer noopener">Open the login page</a></p>{{end}}
+{{if .OAuthLogin}}<form method="post" action="/act/{{.ID}}/login"><input type="hidden" name="csrf" value="{{.CSRF}}"><button>Log in</button></form>{{end}}
 <p><a href="/">Back to the inbox</a></p>
 </body></html>
 `))
@@ -132,7 +133,8 @@ type actionItem struct {
 }
 
 func (s *Server) serveAction(w http.ResponseWriter, r *http.Request, id string) {
-	if _, ok := s.authenticate(r); !ok {
+	ws, ok := s.authenticate(r)
+	if !ok {
 		loginOrBounce(w, r, "/act/"+id)
 		return
 	}
@@ -151,7 +153,7 @@ func (s *Server) serveAction(w http.ResponseWriter, r *http.Request, id string) 
 	render(w, "action", map[string]any{
 		"Title": "Action needed", "ID": a.ID, "Kind": approval.InlineHTML(a.Kind), "Summary": approval.InlineHTML(a.Summary),
 		"Created": a.CreatedAt.UTC().Format(time.RFC3339), "Expires": a.ExpiresAt.UTC().Format(time.RFC3339),
-		"Link": link, "Note": note,
+		"Link": link, "Note": note, "OAuthLogin": s.cfg.OAuth != nil && s.cfg.OAuth.IsLogin(id), "CSRF": ws.csrf,
 	}, false)
 }
 

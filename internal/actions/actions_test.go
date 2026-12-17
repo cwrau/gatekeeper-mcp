@@ -149,6 +149,7 @@ func TestSummariesPerKind(t *testing.T) {
 		want string
 	}{
 		{Request{Kind: OAuthLogin, Name: "docs"}, "upstream docs needs a login"},
+		{Request{Kind: OAuthClientDoc, Name: "docs", Host: "gk.example.com"}, "the login server of upstream docs could not fetch gatekeeper's client document: is gk.example.com reachable from the internet?"},
 		{Request{Kind: BrowserLogin, Name: "gh", Host: "github.com"}, "gh needs a browser login at github.com"},
 		{Request{Kind: DeviceCode, Name: "docs", Host: "auth.example.com"}, "docs needs a device login at auth.example.com"},
 		{Request{Kind: CardMissing}, "the OpenPGP card is not connected"},

@@ -1,0 +1,181 @@
+package upstream
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"strings"
+	"sync"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+type OAuthTarget struct {
+	Name         string
+	URL          string
+	ClientID     string
+	ClientSecret string
+	Scope        string
+	Required     bool
+}
+
+type OAuth interface {
+	Token(ctx context.Context, t OAuthTarget) (string, error)
+	Unauthorized(ctx context.Context, t OAuthTarget, used, wwwAuthenticate string) (string, error)
+	Rejected(ctx context.Context, t OAuthTarget, used string) error
+}
+
+type ToolCache interface {
+	UpstreamTools(url string) ([]byte, bool, error)
+	PutUpstreamTools(url string, tools []byte) error
+}
+
+var errNoReplay = errors.New("request cannot be retried")
+
+func (d Def) oauthTarget(name string) OAuthTarget {
+	t := OAuthTarget{Name: name, URL: d.URL, Required: d.AuthMode() == AuthOAuth}
+	if d.OAuth != nil {
+		t.ClientID, t.ClientSecret, t.Scope = d.OAuth.ClientID, d.OAuth.ClientSecret, d.OAuth.Scope
+	}
+	return t
+}
+
+type authState struct {
+	mu  sync.Mutex
+	err error
+}
+
+func (a *authState) set(err error) {
+	a.mu.Lock()
+	a.err = err
+	a.mu.Unlock()
+}
+
+func (a *authState) take() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	err := a.err
+	a.err = nil
+	return err
+}
+
+type callAuthKey struct{}
+
+func withCallAuth(ctx context.Context) (context.Context, *authState) {
+	st := &authState{}
+	return context.WithValue(ctx, callAuthKey{}, st), st
+}
+
+type oauthRT struct {
+	base   http.RoundTripper
+	o      OAuth
+	target OAuthTarget
+	state  *authState
+}
+
+func (t oauthRT) stateFor(ctx context.Context) *authState {
+	if st, ok := ctx.Value(callAuthKey{}).(*authState); ok {
+		return st
+	}
+	return t.state
+}
+
+func (t oauthRT) send(r *http.Request, token string) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	if token != "" {
+		r.Header.Set("Authorization", "Bearer "+token)
+	}
+	return t.base.RoundTrip(r)
+}
+
+func discard(resp *http.Response) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+}
+
+func (t oauthRT) RoundTrip(r *http.Request) (*http.Response, error) {
+	ctx := r.Context()
+	token, err := t.o.Token(ctx, t.target)
+	if err != nil {
+		t.stateFor(ctx).set(err)
+		return nil, err
+	}
+	resp, err := t.send(r, token)
+	if err != nil || resp.StatusCode != http.StatusUnauthorized {
+		return resp, err
+	}
+	challenge := strings.Join(resp.Header.Values("WWW-Authenticate"), ", ")
+	next, uerr := t.o.Unauthorized(ctx, t.target, token, challenge)
+	if uerr != nil {
+		if !isNotOAuth(uerr) {
+			discard(resp)
+			t.stateFor(ctx).set(uerr)
+			return nil, uerr
+		}
+		return resp, nil
+	}
+	discard(resp)
+	if r.Body != nil && r.Body != http.NoBody {
+		if r.GetBody == nil {
+			return nil, errNoReplay
+		}
+		body, gerr := r.GetBody()
+		if gerr != nil {
+			return nil, errNoReplay
+		}
+		r = r.Clone(ctx)
+		r.Body = body
+	}
+	resp, err = t.send(r, next)
+	if err != nil || resp.StatusCode != http.StatusUnauthorized {
+		return resp, err
+	}
+	discard(resp)
+	rerr := t.o.Rejected(ctx, t.target, next)
+	if rerr == nil {
+		rerr = errors.New("the upstream refused a fresh login")
+	}
+	t.stateFor(ctx).set(rerr)
+	return nil, rerr
+}
+
+type notOAuth interface {
+	error
+	NotOAuth() bool
+}
+
+func isNotOAuth(err error) bool {
+	n, ok := errors.AsType[notOAuth](err)
+	return ok && n.NotOAuth()
+}
+
+func (p *Pool) cacheTools(d Def, list []*mcp.Tool) {
+	if p.o.ToolCache == nil || d.AuthMode() == AuthNone {
+		return
+	}
+	b, err := json.Marshal(list)
+	if err != nil {
+		return
+	}
+	if err := p.o.ToolCache.PutUpstreamTools(d.URL, b); err != nil {
+		slog.Warn("caching the upstream tool list failed", "error", err)
+	}
+}
+
+func (p *Pool) cachedTools(d Def) ([]*mcp.Tool, bool) {
+	if p.o.ToolCache == nil || d.AuthMode() == AuthNone {
+		return nil, false
+	}
+	b, ok, err := p.o.ToolCache.UpstreamTools(d.URL)
+	if err != nil || !ok {
+		return nil, false
+	}
+	var list []*mcp.Tool
+	if err := json.Unmarshal(b, &list); err != nil {
+		return nil, false
+	}
+	return list, true
+}

@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -21,6 +22,7 @@ import (
 	"github.com/go-webauthn/webauthn/webauthn"
 
 	"github.com/cwrau/gatekeeper-mcp/internal/approval"
+	"github.com/cwrau/gatekeeper-mcp/internal/oauth"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
 )
 
@@ -66,6 +68,14 @@ type Config struct {
 	ActionDetail   func(id string) (link, note string)
 	ActionClosed   func(id string) (outcome, next string, ok bool)
 	Devices        http.Handler
+	OAuth          OAuthFlow
+}
+
+type OAuthFlow interface {
+	ClientDocument() []byte
+	IsLogin(actionID string) bool
+	Start(ctx context.Context, actionID string) (authURL, cookie string, err error)
+	Callback(ctx context.Context, query url.Values, cookie string) (oauth.Result, error)
 }
 
 type webSession struct {
@@ -291,6 +301,13 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, p string) {
 		}
 	case strings.HasPrefix(p, "/act/") && validApprovalID(p[len("/act/"):]) && get:
 		s.serveAction(w, r, p[len("/act/"):])
+	case s.cfg.OAuth != nil && strings.HasPrefix(p, "/act/") && strings.HasSuffix(p, "/login") &&
+		validApprovalID(strings.TrimSuffix(p[len("/act/"):], "/login")) && post:
+		s.serveOAuthStart(w, r, strings.TrimSuffix(p[len("/act/"):], "/login"))
+	case s.cfg.OAuth != nil && p == oauth.ClientDocumentPath && get:
+		respond(w, http.StatusOK, "application/json", s.cfg.OAuth.ClientDocument(), false)
+	case s.cfg.OAuth != nil && p == oauth.CallbackPath && get:
+		s.serveOAuthCallback(w, r)
 	case strings.HasPrefix(p, devicePrefix) && s.cfg.Devices != nil:
 		s.cfg.Devices.ServeHTTP(w, r)
 	case strings.HasPrefix(p, "/enroll/"):

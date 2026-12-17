@@ -58,6 +58,8 @@ type Client interface {
 	SetHostUpstreams(name string, defs map[string]json.RawMessage) ([]admin.UpstreamView, error)
 	HostUpstreams(name string) ([]admin.UpstreamView, error)
 	PruneHost(name string) (admin.HostPruneResponse, error)
+	OAuthGrants() ([]admin.OAuthGrantView, error)
+	OAuthRevoke(resource string) (admin.OAuthRevokeResponse, error)
 }
 
 // Env is everything the CLI touches outside its arguments.
@@ -101,6 +103,8 @@ const usageText = `usage:
   gatekeeper web enroll [-socket S] NAME                    (terminal only: prints a one-time link, valid 10 minutes, that registers a passkey)
   gatekeeper web list [-socket S]
   gatekeeper web revoke [-socket S] NAME                    (terminal only: deletes the passkey and ends its web sessions)
+  gatekeeper oauth list [-socket S]                         (stored OAuth logins of remote upstreams, without tokens; scope is what the login server granted)
+  gatekeeper oauth revoke [-socket S] URL                   (terminal only: revokes the upstream's login at its login server and forgets it)
   gatekeeper device add [-socket S] NAME                    (terminal only: prints a QR code and JSON for the gatekeeper app, one-shot, valid 10 minutes)
   gatekeeper device list [-socket S]
   gatekeeper device revoke [-socket S] [-yes] NAME          (ends the device's open requests; it can no longer call the device API)
@@ -182,6 +186,8 @@ func run(args []string, env Env) error {
 		return webCmd(rest, env)
 	case "device":
 		return deviceCmd(rest, env)
+	case "oauth":
+		return oauthCmd(rest, env)
 	case "card":
 		return cardCmd(rest, env)
 	case "help", "-h", "-help", "--help":

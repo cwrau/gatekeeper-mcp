@@ -17,12 +17,13 @@ import (
 type Kind string
 
 const (
-	OAuthLogin   Kind = "oauth_login"
-	BrowserLogin Kind = "browser_login"
-	DeviceCode   Kind = "device_code"
-	CardMissing  Kind = "card_missing"
-	PINNeeded    Kind = "pin_needed"
-	PhoneSign    Kind = "phone_sign"
+	OAuthLogin     Kind = "oauth_login"
+	OAuthClientDoc Kind = "oauth_client_doc"
+	BrowserLogin   Kind = "browser_login"
+	DeviceCode     Kind = "device_code"
+	CardMissing    Kind = "card_missing"
+	PINNeeded      Kind = "pin_needed"
+	PhoneSign      Kind = "phone_sign"
 )
 
 const (
@@ -67,6 +68,9 @@ type kindSpec struct {
 var kinds = map[Kind]kindSpec{
 	OAuthLogin: {name: true, ttl: 10 * time.Minute, summary: func(n, _ string) string {
 		return "upstream " + n + " needs a login"
+	}},
+	OAuthClientDoc: {name: true, host: true, ttl: 10 * time.Minute, summary: func(n, h string) string {
+		return "the login server of upstream " + n + " could not fetch gatekeeper's client document: is " + h + " reachable from the internet?"
 	}},
 	BrowserLogin: {name: true, host: true, ttl: 10 * time.Minute, summary: func(n, h string) string {
 		return n + " needs a browser login at " + h

@@ -35,6 +35,7 @@ import (
 	"github.com/cwrau/gatekeeper-mcp/internal/gitexec"
 	"github.com/cwrau/gatekeeper-mcp/internal/hostlink"
 	"github.com/cwrau/gatekeeper-mcp/internal/mcpserver"
+	"github.com/cwrau/gatekeeper-mcp/internal/oauth"
 	"github.com/cwrau/gatekeeper-mcp/internal/policy"
 	"github.com/cwrau/gatekeeper-mcp/internal/scratch"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
@@ -56,6 +57,8 @@ const (
 	sweepInterval = time.Hour
 	alertTimeout  = 30 * time.Second
 	maxAlerts     = 8
+
+	oauthProbeTimeout = 30 * time.Second
 	// upstreamSweepInterval is how often expired sessions are purged and idle
 	// stdio upstreams stopped.
 	upstreamSweepInterval = time.Minute
@@ -107,6 +110,7 @@ type app struct {
 	cfg      atomic.Pointer[policy.Config]
 	sessions *session.Store
 	pool     *upstream.Pool
+	oauth    *oauth.Manager
 	mgr      *approval.Manager
 	actions  *actions.Registry
 	notifier approval.Notifier
@@ -191,6 +195,7 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	a.limitGate(g)
 	// Created after the audit log opened, so every return from here on closes
 	// it (an earlier return has no pool to leak).
+	a.oauth = newOAuth(cfg.Web.Origin, a.sessions, a.actions, al)
 	a.pool = upstream.NewPool(a.poolOptions(cfg))
 	// Runs on every return. The pool closes after the background closers it
 	// was handed to (stopBackground waits for them) and before the audit log
@@ -299,11 +304,15 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	base := func(net.Listener) context.Context { return reqCtx }
 	track := &inflight{}
 	mcpSrv := mcpServer(track.wrap(mcpserver.Handler(deps, a.sessions, mcpserver.WithUpstreams(a.pool))), base)
-	a.web, err = web.New(web.Config{
+	webCfg := web.Config{
 		Origin: cfg.Web.Origin, SessionIdle: cfg.Web.SessionIdle, SessionMax: cfg.Web.SessionMax,
 		ClientIPHeader: cfg.Approval.ClientIPHeader, RateLimit: int(cfg.Approval.RateLimit), ActionDetail: a.actionDetail,
 		ActionClosed: a.actionClosed, Devices: a.devices,
-	}, a.mgr, a.sessions)
+	}
+	if a.oauth != nil {
+		webCfg.OAuth = a.oauth
+	}
+	a.web, err = web.New(webCfg, a.mgr, a.sessions)
 	if err != nil {
 		return errors.Join(fmt.Errorf("web listener: %w", err), closeListeners())
 	}
@@ -418,7 +427,7 @@ func upstreamDir(cfg *policy.Config) string {
 // poolOptions builds the upstream pool's options. Active ties the pool to the
 // session store, so a call racing a revoke cannot recreate an entry.
 func (a *app) poolOptions(cfg *policy.Config) upstream.Options {
-	return upstream.Options{
+	o := upstream.Options{
 		IdleTimeout:  *cfg.Upstreams.IdleTimeout,
 		MaxProcesses: int(cfg.Upstreams.MaxProcesses),
 		Path:         cfg.Upstreams.Path,
@@ -428,17 +437,37 @@ func (a *app) poolOptions(cfg *policy.Config) upstream.Options {
 		GroupLimit:   func(host string) int { return hostProcessLimit(a.policy(), host) },
 		ExtraEnv:     browserEnv(cfg),
 	}
+	if a.oauth != nil {
+		o.OAuth, o.ToolCache = a.oauth, a.sessions
+	}
+	return o
+}
+
+func newOAuth(origin string, store *session.Store, acts *actions.Registry, al *audit.Log) *oauth.Manager {
+	if origin == "" {
+		return nil
+	}
+	m, err := oauth.New(oauth.Config{Origin: origin, Store: store, Actions: acts, Audit: al})
+	if err != nil {
+		slog.Warn("OAuth logins of upstreams are off", "error", err)
+		return nil
+	}
+	return m
 }
 
 // adminAPI is the admin API as served: revoking a session closes its upstreams,
 // and replacing its upstream set stops the ones the new set no longer has.
 func (a *app) adminAPI(roots, trees []string) *admin.API {
-	return &admin.API{
+	api := &admin.API{
 		Sessions: a.sessions, Approvals: a.mgr, ForbiddenRoots: roots, ForbiddenTrees: trees,
 		DynamicForbidden: a.dynamicForbidden, OnRevoke: a.onRevoke, OnUpstreamsSet: a.onUpstreamsSet,
 		PruneHostScratch: a.pruneHostScratch, ApprovalURL: a.approvalURL, ActionURL: a.actionURL, Web: a.web,
 		Devices: a.devices,
 	}
+	if a.oauth != nil {
+		api.OAuth = a.oauth
+	}
+	return api
 }
 
 // hookGuardTimeout bounds the host config read of one registration.
@@ -787,7 +816,29 @@ func (a *app) onHostSessionRevoked(id string) {
 // set that defined it. Background for the same reason as onRevoke.
 func (a *app) onUpstreamsSet(id string, kept map[string]string) {
 	a.pool.SetValid(id, kept)
-	a.goBackground(func() { a.pool.RetireExcept(id, kept) })
+	a.goBackground(func() {
+		a.pool.RetireExcept(id, kept)
+		a.probeOAuth(id)
+	})
+}
+
+func (a *app) probeOAuth(id string) {
+	if a.oauth == nil {
+		return
+	}
+	ups, err := a.sessions.Upstreams(id)
+	if err != nil {
+		return
+	}
+	for _, u := range ups {
+		d, err := upstream.ParseDef(u.Definition)
+		if err != nil || d.AuthMode() == upstream.AuthNone {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(a.bgCtx, oauthProbeTimeout)
+		_, _ = a.pool.Tools(ctx, id, u.Name, d)
+		cancel()
+	}
 }
 
 // goBackground runs f tracked by stopBackground and reports whether it was

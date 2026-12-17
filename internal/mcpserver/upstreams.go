@@ -171,6 +171,9 @@ func (u *Upstreams) Call(ctx context.Context, sess session.Session, name, tool s
 	if errors.Is(lerr, upstream.ErrCapacity) {
 		return nil, upstream.ErrCapacity
 	}
+	if upstream.IsAuthError(lerr) {
+		return nil, errors.New(gate.BoundReason(lerr.Error()))
+	}
 	if lerr != nil || !slices.ContainsFunc(l.tools, func(t *mcp.Tool) bool { return t.Name == tool }) {
 		return nil, fmt.Errorf("unknown tool %q", tool)
 	}

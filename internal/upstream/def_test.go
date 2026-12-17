@@ -117,3 +117,56 @@ func TestParseDefRejectsBrowserRelayEnv(t *testing.T) {
 		t.Errorf("DISPLAY refused: %v", err)
 	}
 }
+
+func TestParseDefOAuth(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		mode AuthMode
+	}{
+		{"http without headers is auto", `{"type":"http","url":"https://e.example/mcp"}`, AuthAuto},
+		{"explicit auto", `{"type":"http","url":"https://e.example/mcp","auth":"auto"}`, AuthAuto},
+		{"static Authorization header disables auto", `{"type":"http","url":"https://e.example/mcp","headers":{"authorization":"Bearer t"}}`, AuthNone},
+		{"other headers keep auto", `{"type":"http","url":"https://e.example/mcp","headers":{"X-Team":"a"}}`, AuthAuto},
+		{"explicit none", `{"type":"sse","url":"https://e.example/sse","auth":"none"}`, AuthNone},
+		{"explicit oauth with client", `{"type":"http","url":"https://e.example/mcp","auth":"oauth","oauth":{"client_id":"c","client_secret":"s","scope":"a b"}}`, AuthOAuth},
+		{"oauth block alone", `{"type":"http","url":"https://e.example/mcp","oauth":{"client_id":"c"}}`, AuthAuto},
+		{"stdio", `{"command":"c"}`, AuthNone},
+	}
+	for _, tc := range cases {
+		d, err := ParseDef([]byte(tc.raw))
+		if err != nil {
+			t.Errorf("%s: %v", tc.name, err)
+			continue
+		}
+		if d.AuthMode() != tc.mode {
+			t.Errorf("%s: mode %v, want %v", tc.name, d.AuthMode(), tc.mode)
+		}
+	}
+	bad := map[string]string{
+		"unknown auth":              `{"type":"http","url":"https://x","auth":"basic"}`,
+		"auth on stdio":             `{"command":"c","auth":"oauth"}`,
+		"oauth block on stdio":      `{"command":"c","oauth":{"client_id":"c"}}`,
+		"oauth block with none":     `{"type":"http","url":"https://x","auth":"none","oauth":{"client_id":"c"}}`,
+		"oauth with static auth":    `{"type":"http","url":"https://x","auth":"oauth","headers":{"Authorization":"Bearer t"}}`,
+		"secret without client":     `{"type":"http","url":"https://x","oauth":{"client_secret":"s"}}`,
+		"client id with newline":    `{"type":"http","url":"https://x","oauth":{"client_id":"a\nb"}}`,
+		"unknown oauth field":       `{"type":"http","url":"https://x","oauth":{"redirect_uri":"https://y"}}`,
+		"oauth over plain http url": `{"type":"http","url":"http://x","auth":"oauth"}`,
+	}
+	for name, raw := range bad {
+		if _, err := ParseDef([]byte(raw)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestOAuthFieldsKeepOldHashes(t *testing.T) {
+	d, err := ParseDef([]byte(`{"type":"http","url":"https://e.example/mcp"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(d.Canonical()); got != `{"type":"http","url":"https://e.example/mcp"}` {
+		t.Fatalf("canonical %s", got)
+	}
+}
