@@ -2,10 +2,12 @@ package de.cwrau.gatekeeper.api
 
 import com.google.crypto.tink.subtle.Ed25519Verify
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URI
+import java.net.URISyntaxException
 import java.net.URL
 import java.security.SecureRandom
 import java.util.Base64
@@ -43,12 +45,35 @@ data class Queue(val version: String, val items: List<QueueItem>)
 data class PushKeys(val endpoint: String, val p256dh: String, val auth: String)
 
 data class EnrollPayload(val v: Int, val origin: String, val name: String, val token: String, val serverKeySha256: String) {
+    val serverKeyShort: String get() = serverKeySha256.take(8) + "…" + serverKeySha256.takeLast(6)
+
     companion object {
-        fun parse(text: String): EnrollPayload {
-            val o = JSONObject(text)
-            val p = EnrollPayload(o.getInt("v"), o.getString("origin"), o.getString("name"), o.getString("token"), o.getString("server_key_sha256"))
+        const val TYPED_PREFIX = "gk1:"
+        const val MAX_INPUT = 2048
+
+        fun parse(input: String): EnrollPayload {
+            val trimmed = input.trim()
+            require(trimmed.length <= MAX_INPUT) { "code too long" }
+            val p: EnrollPayload
+            val u: URI
+            try {
+                val text = if (trimmed.startsWith(TYPED_PREFIX)) {
+                    val raw = Base64.getUrlDecoder().decode(trimmed.removePrefix(TYPED_PREFIX).trimEnd('='))
+                    String(raw, Charsets.UTF_8)
+                } else {
+                    trimmed
+                }
+                val o = JSONObject(text)
+                p = EnrollPayload(o.getInt("v"), o.getString("origin"), o.getString("name"), o.getString("token"), o.getString("server_key_sha256"))
+                u = URI(p.origin)
+            } catch (_: JSONException) {
+                throw IllegalArgumentException("malformed code")
+            } catch (_: URISyntaxException) {
+                throw IllegalArgumentException("malformed origin")
+            } catch (_: IllegalArgumentException) {
+                throw IllegalArgumentException("malformed code")
+            }
             require(p.v == 1) { "unknown enrollment format" }
-            val u = URI(p.origin)
             require(u.scheme == "https" && !u.host.isNullOrEmpty() && (u.path.isNullOrEmpty() || u.path == "/") && u.rawQuery == null) { "origin must be an https origin" }
             require(Protocol.validName(p.name)) { "invalid device name" }
             require(Regex("^[0-9a-f]{64}$").matches(p.token)) { "invalid token" }

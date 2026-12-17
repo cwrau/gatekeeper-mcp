@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"reflect"
 	"strings"
@@ -51,6 +52,16 @@ func TestDeviceAddNeedsATerminalAndPrintsAQRCode(t *testing.T) {
 	b, _ := json.Marshal(DeviceQR{V: 1, Origin: out.Origin, Name: "phone", Token: out.Token, ServerKeySHA256: out.ServerKeySHA256})
 	if len(b) > 300 {
 		t.Fatalf("QR payload too long: %d", len(b))
+	}
+	var code string
+	for line := range strings.SplitSeq(h.stderr.String(), "\n") {
+		if strings.HasPrefix(line, "gk1:") {
+			code = line
+		}
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(code, "gk1:"))
+	if code == "" || err != nil || string(raw) != string(b) {
+		t.Fatalf("typed code %q decodes to %q (%v), want the QR payload %s", code, raw, err, b)
 	}
 }
 
