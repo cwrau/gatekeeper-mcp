@@ -22,10 +22,7 @@ import (
 	"github.com/cwrau/gatekeeper-mcp/internal/upstream"
 )
 
-const (
-	maxProxyArgsBytes   = 16 << 10
-	maxProxyResultBytes = 4 << 20
-)
+const maxProxyArgsBytes = 16 << 10
 
 type upstreamKey struct{}
 
@@ -197,7 +194,11 @@ func (u *Upstreams) invoke(ctx context.Context, sess session.Session, ref upstre
 			if !ok || cur.Hash() != ref.def.Hash() {
 				return gate.Output{}, errors.New("upstream changed while waiting for approval")
 			}
+			tooLarge := fmt.Errorf("result of %s/%s is larger than 4 MiB", ref.name, tool)
 			res, err := u.pool.Call(ctx, sess.ID, ref.name, ref.def, tool, raw)
+			if errors.Is(err, upstream.ErrResultTooLarge) {
+				return gate.Output{}, tooLarge
+			}
 			if err != nil {
 				return gate.Output{}, err
 			}
@@ -205,8 +206,8 @@ func (u *Upstreams) invoke(ctx context.Context, sess session.Session, ref upstre
 			if merr != nil {
 				return gate.Output{}, errors.New("result could not be encoded")
 			}
-			if len(b) > maxProxyResultBytes {
-				return gate.Output{}, errors.New("result is larger than 4 MiB")
+			if len(b) > upstream.MaxResultBytes {
+				return gate.Output{}, tooLarge
 			}
 			result = res
 			return gate.Output{}, nil

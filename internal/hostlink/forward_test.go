@@ -418,7 +418,7 @@ func TestMCPCallOversizedResultFails(t *testing.T) {
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: strings.Repeat("x", 4<<20)}}}, nil
 	}
 	st := e.run(&e.signer, sid, "mcp:alpha/echo", map[string]any{})
-	if st.State != hostproto.StateFailed || st.Error != "result is larger than 4 MiB" {
+	if st.State != hostproto.StateFailed || st.Error != "result of alpha/echo is larger than 4 MiB" {
 		t.Fatalf("%+v", st)
 	}
 }

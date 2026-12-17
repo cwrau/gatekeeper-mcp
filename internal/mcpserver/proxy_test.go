@@ -119,6 +119,11 @@ type proxyEnv struct {
 // handler starts serving.
 func setupProxy(t *testing.T, mcpYAML string, tweak ...func(*gate.Gate)) *proxyEnv {
 	t.Helper()
+	return setupProxyWith(t, mcpYAML, false, tweak...)
+}
+
+func setupProxyWith(t *testing.T, mcpYAML string, overHTTP bool, tweak ...func(*gate.Gate)) *proxyEnv {
+	t.Helper()
 	e := setup(t)
 	for _, f := range tweak {
 		f(e.deps.Gate)
@@ -127,10 +132,14 @@ func setupProxy(t *testing.T, mcpYAML string, tweak ...func(*gate.Gate)) *proxyE
 	srv := fakeUpstreamServer(log)
 	var failDial atomic.Bool
 	var dials atomic.Int32
-	pool := upstream.NewPool(upstream.Options{
-		StateDir:     t.TempDir(),
-		MaxProcesses: 4,
-		Dial: func(d upstream.Def, env []string, dir string) (mcp.Transport, *exec.Cmd, error) {
+	opts := upstream.Options{StateDir: t.TempDir(), MaxProcesses: 4}
+	def := upstream.Def{Command: "unused", Env: map[string]string{"TOKEN": "UPSTREAM-SECRET"}}
+	if overHTTP {
+		up := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, nil))
+		t.Cleanup(up.Close)
+		def = upstream.Def{Type: "http", URL: up.URL}
+	} else {
+		opts.Dial = func(d upstream.Def, env []string, dir string) (mcp.Transport, *exec.Cmd, error) {
 			dials.Add(1)
 			if failDial.Load() {
 				return nil, nil, os.ErrNotExist
@@ -138,8 +147,9 @@ func setupProxy(t *testing.T, mcpYAML string, tweak ...func(*gate.Gate)) *proxyE
 			ct, st := mcp.NewInMemoryTransports()
 			go func() { _, _ = srv.Connect(context.Background(), st, nil) }()
 			return ct, nil, nil
-		},
-	})
+		}
+	}
+	pool := upstream.NewPool(opts)
 	t.Cleanup(pool.Close)
 
 	cfgPath := filepath.Join(e.root, "proxy.yaml")
@@ -150,7 +160,6 @@ func setupProxy(t *testing.T, mcpYAML string, tweak ...func(*gate.Gate)) *proxyE
 	}
 	deps := *e.deps
 	deps.Policy = func() *policy.Config { return cfg }
-	def := upstream.Def{Command: "unused", Env: map[string]string{"TOKEN": "UPSTREAM-SECRET"}}
 	if err := e.store.SetUpstreams(e.sessA.ID, map[string]session.StoredUpstream{
 		"fake": {Name: "fake", Definition: def.Canonical(), Hash: def.Hash()},
 	}); err != nil {
@@ -459,8 +468,38 @@ func TestProxyOversizedResultBecomesAnError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !res.IsError || !strings.Contains(textOf(res), "4 MiB") {
+	if !res.IsError || textOf(res) != "result of fake/big is larger than 4 MiB" {
 		t.Fatalf("result = %q (isError=%v)", textOf(res)[:min(len(textOf(res)), 80)], res.IsError)
+	}
+}
+
+func TestProxyOversizedHTTPResultIsNoUpstreamOutage(t *testing.T) {
+	p := setupProxyWith(t, tier0Echo, true)
+	cs := p.connectPath(t, "/mcp/fake", p.tokA)
+	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "big", Arguments: map[string]any{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "result of fake/big is larger than 4 MiB"
+	if !res.IsError || textOf(res) != want {
+		t.Fatalf("result = %q (isError=%v)", textOf(res)[:min(len(textOf(res)), 80)], res.IsError)
+	}
+	if got := p.callEcho(t, cs, "after"); got.IsError || textOf(got) != "echo:after" {
+		t.Fatalf("call after the oversized result = %q", textOf(got))
+	}
+	data, err := os.ReadFile(p.auditP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for line := range bytes.Lines(data) {
+		var rec struct{ Phase, Tool, Decision, Error string }
+		if json.Unmarshal(line, &rec) == nil && rec.Phase == "result" && rec.Tool == "mcp:fake/big" {
+			found = rec.Decision == "failed" && rec.Error == want
+		}
+	}
+	if !found {
+		t.Fatalf("no failed result record naming the limit for mcp:fake/big:\n%s", data)
 	}
 }
 

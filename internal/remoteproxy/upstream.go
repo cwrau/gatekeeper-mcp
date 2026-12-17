@@ -278,15 +278,15 @@ func (s *Server) relay(ctx context.Context, sess Session, name, tool string, raw
 	if st.State == hostproto.StateFailed {
 		return errResult(relayError(sess.PathMap, "", &remoteFailure{msg: st.Error, what: callFailLabel}, callTimeoutMsg).Error())
 	}
-	return decodeResult(st.Output)
+	return decodeResult(st.Output, name, tool)
 }
 
-func decodeResult(out *hostproto.CallOutput) *mcp.CallToolResult {
+func decodeResult(out *hostproto.CallOutput, name, tool string) *mcp.CallToolResult {
 	if out == nil || len(out.Result) == 0 {
 		return errResult(errInvalidText)
 	}
 	if len(out.Result) > maxUpstreamResultBytes {
-		return errResult("result is larger than 4 MiB")
+		return errResult(fmt.Sprintf("result of %s/%s is larger than 4 MiB", name, tool))
 	}
 	var res mcp.CallToolResult
 	if err := json.Unmarshal(out.Result, &res); err != nil {

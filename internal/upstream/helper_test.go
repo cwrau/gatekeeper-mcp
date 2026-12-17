@@ -92,6 +92,7 @@ func TestHelperStdioServer(t *testing.T) {
 		}
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: strconv.Itoa(c.Process.Pid)}}}, nil, nil
 	})
+	addBigTool(s)
 	err := s.Run(context.Background(), &mcp.StdioTransport{})
 	if os.Getenv("UPSTREAM_IGNORE_EOF") == "1" {
 		select {}

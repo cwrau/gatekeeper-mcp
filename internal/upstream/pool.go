@@ -30,15 +30,16 @@ var (
 	// ErrCapacity is returned when the stdio process cap is reached.
 	ErrCapacity = errors.New("upstream capacity reached")
 	// ErrChanged is returned for a definition the session's set no longer has.
-	ErrChanged = errors.New("upstream changed")
+	ErrChanged        = errors.New("upstream changed")
+	ErrResultTooLarge = errors.New("result is larger than 4 MiB")
 )
+
+const MaxResultBytes = 4 << 20
 
 const (
 	connectTimeout = 30 * time.Second
 	baseBackoff    = 500 * time.Millisecond
 	maxBackoff     = 30 * time.Second
-	// terminateGrace bounds how long the SDK waits for a stdio child after
-	// closing its stdin; the process group is killed before that anyway.
 	terminateGrace = 500 * time.Millisecond
 )
 
@@ -123,6 +124,7 @@ type entry struct {
 	def  Def
 	mu   sync.Mutex // guards the fields below; held across connect, not across calls
 	cs   *mcp.ClientSession
+	g    *sizeGuard
 	pid  int
 	live bool // counted against the process cap
 	grp  string
@@ -223,6 +225,7 @@ type headerRT struct {
 	scheme  string
 	host    string
 	headers map[string]string
+	guard   *sizeGuard
 }
 
 var errForeignOrigin = errors.New("request to another origin refused")
@@ -235,16 +238,20 @@ func (h headerRT) RoundTrip(r *http.Request) (*http.Response, error) {
 	for k, v := range h.headers {
 		r.Header.Set(k, v)
 	}
-	return h.base.RoundTrip(r)
+	resp, err := h.base.RoundTrip(r)
+	if err == nil {
+		limitResponse(resp, h.guard)
+	}
+	return resp, err
 }
 
-func httpClient(d Def) *http.Client {
+func httpClient(d Def, g *sizeGuard) *http.Client {
 	var scheme, host string
 	if u, err := url.Parse(d.URL); err == nil {
 		scheme, host = u.Scheme, u.Host
 	}
 	return &http.Client{
-		Transport: headerRT{base: http.DefaultTransport, scheme: scheme, host: host, headers: d.Headers},
+		Transport: headerRT{base: http.DefaultTransport, scheme: scheme, host: host, headers: d.Headers, guard: g},
 		// A redirect would carry the stored headers to another host.
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
@@ -318,7 +325,7 @@ func (p *Pool) removeSessionDir(session string) {
 	}
 }
 
-func (p *Pool) dial(session string, d Def) (mcp.Transport, *exec.Cmd, error) {
+func (p *Pool) dial(session string, d Def, g *sizeGuard) (mcp.Transport, *exec.Cmd, error) {
 	var dir string
 	if d.Kind() == KindStdio {
 		var err error
@@ -331,9 +338,9 @@ func (p *Pool) dial(session string, d Def) (mcp.Transport, *exec.Cmd, error) {
 	}
 	switch d.Kind() {
 	case KindHTTP:
-		return &mcp.StreamableClientTransport{Endpoint: d.URL, HTTPClient: httpClient(d)}, nil, nil
+		return &mcp.StreamableClientTransport{Endpoint: d.URL, HTTPClient: httpClient(d, g)}, nil, nil
 	case KindSSE:
-		return &mcp.SSEClientTransport{Endpoint: d.URL, HTTPClient: httpClient(d)}, nil, nil
+		return &mcp.SSEClientTransport{Endpoint: d.URL, HTTPClient: httpClient(d, g)}, nil, nil
 	}
 	path, err := p.lookPath(d.Command)
 	if err != nil {
@@ -343,7 +350,7 @@ func (p *Pool) dial(session string, d Def) (mcp.Transport, *exec.Cmd, error) {
 	// own PATH instead of the one the upstream gets.
 	cmd := &exec.Cmd{Path: path, Args: append([]string{d.Command}, d.Args...), Dir: dir, Env: p.baseEnv(d)}
 	setProcAttr(cmd)
-	return &mcp.CommandTransport{Command: cmd, TerminateDuration: terminateGrace}, cmd, nil
+	return &cmdTransport{cmd: cmd, g: g}, cmd, nil
 }
 
 // lookPath resolves a bare command name against Options.Path (or gatekeeper's
@@ -369,37 +376,38 @@ func (p *Pool) lookPath(command string) (string, error) {
 // ensure returns a connected session, dialing if needed. Callers hold no locks.
 // The inflight counter is incremented so Sweep leaves the entry alone until
 // done is called.
-func (e *entry) ensure(ctx context.Context) (cs *mcp.ClientSession, done func(), err error) {
+func (e *entry) ensure(ctx context.Context) (cs *mcp.ClientSession, g *sizeGuard, done func(), err error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.dead {
-		return nil, nil, ErrUnavailable
+		return nil, nil, nil, ErrUnavailable
 	}
 	now := e.p.o.Now()
 	if e.cs == nil {
 		if now.Before(e.nextTry) {
-			return nil, nil, ErrUnavailable
+			return nil, nil, nil, ErrUnavailable
 		}
 		// Re-checked right before dialing: a revoke may have run since get.
 		if !e.p.active(e.k.session) {
-			return nil, nil, ErrUnavailable
+			return nil, nil, nil, ErrUnavailable
 		}
 		stdio := e.def.Kind() == KindStdio
 		var grp string
 		if stdio {
 			var ok bool
 			if grp, ok = e.p.reserveProc(e.k.session); !ok {
-				return nil, nil, ErrCapacity
+				return nil, nil, nil, ErrCapacity
 			}
 		}
-		tr, cmd, derr := e.p.dial(e.k.session, e.def)
+		guard := &sizeGuard{}
+		tr, cmd, derr := e.p.dial(e.k.session, e.def, guard)
 		if derr != nil {
 			if stdio {
 				e.p.releaseProc(grp)
 			}
 			e.backoffLocked(now)
 			slog.Warn("upstream dial failed", "session_id", e.k.session, "upstream", e.k.name)
-			return nil, nil, ErrUnavailable
+			return nil, nil, nil, ErrUnavailable
 		}
 		client := mcp.NewClient(&mcp.Implementation{Name: "gatekeeper-mcp", Version: "0"}, &mcp.ClientOptions{
 			ToolListChangedHandler: func(context.Context, *mcp.ToolListChangedRequest) { e.stale.Store(true) },
@@ -423,9 +431,9 @@ func (e *entry) ensure(ctx context.Context) (cs *mcp.ClientSession, done func(),
 			}
 			e.backoffLocked(now)
 			slog.Warn("upstream connect failed", "session_id", e.k.session, "upstream", e.k.name)
-			return nil, nil, ErrUnavailable
+			return nil, nil, nil, ErrUnavailable
 		}
-		e.cs, e.live, e.fails, e.grp = sess, stdio, 0, grp
+		e.cs, e.g, e.live, e.fails, e.grp = sess, guard, stdio, 0, grp
 		e.toolsOK = false
 		if cmd != nil && cmd.Process != nil {
 			e.pid = cmd.Process.Pid
@@ -433,7 +441,7 @@ func (e *entry) ensure(ctx context.Context) (cs *mcp.ClientSession, done func(),
 	}
 	e.inflight++
 	e.last = now
-	return e.cs, func() {
+	return e.cs, e.g, func() {
 		e.mu.Lock()
 		e.inflight--
 		e.last = e.p.o.Now()
@@ -448,14 +456,24 @@ func (e *entry) backoffLocked(now time.Time) {
 }
 
 // fail drops the connection after a transport error so the next call redials.
-func (e *entry) fail(cs *mcp.ClientSession) {
+func (e *entry) fail(ctx context.Context, cs *mcp.ClientSession, g *sizeGuard) error {
+	oversized := g.tripped.Load()
+	if !oversized && ctx.Err() != nil {
+		return canceled(ctx)
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.cs != cs {
-		return
+	if e.cs == cs {
+		e.closeLocked()
+		if !oversized {
+			e.backoffLocked(e.p.o.Now())
+		}
 	}
-	e.closeLocked()
-	e.backoffLocked(e.p.o.Now())
+	if oversized && g.reported.CompareAndSwap(false, true) {
+		slog.Warn("upstream message larger than the limit", "session_id", e.k.session, "upstream", e.k.name, "limit_bytes", maxMessageBytes)
+		return ErrResultTooLarge
+	}
+	return ErrUnavailable
 }
 
 // retire closes the entry for good after it was removed from the pool map.
@@ -493,7 +511,7 @@ func (p *Pool) Tools(ctx context.Context, sessionID, name string, d Def) ([]*mcp
 	if err != nil {
 		return nil, err
 	}
-	cs, done, err := e.ensure(ctx)
+	cs, g, done, err := e.ensure(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -509,11 +527,7 @@ func (p *Pool) Tools(ctx context.Context, sessionID, name string, d Def) ([]*mcp
 	var list []*mcp.Tool
 	for t, lerr := range cs.Tools(ctx, nil) {
 		if lerr != nil {
-			if ctx.Err() != nil {
-				return nil, canceled(ctx)
-			}
-			e.fail(cs)
-			return nil, ErrUnavailable
+			return nil, e.fail(ctx, cs, g)
 		}
 		list = append(list, t)
 	}
@@ -533,7 +547,7 @@ func (p *Pool) Call(ctx context.Context, sessionID, name string, d Def, tool str
 	if err != nil {
 		return nil, err
 	}
-	cs, done, err := e.ensure(ctx)
+	cs, g, done, err := e.ensure(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -550,11 +564,7 @@ func (p *Pool) Call(ctx context.Context, sessionID, name string, d Def, tool str
 		if rpcErr, ok := errors.AsType[*jsonrpc.Error](err); ok {
 			return nil, fmt.Errorf("upstream rejected the call: code %d", rpcErr.Code)
 		}
-		if ctx.Err() != nil {
-			return nil, canceled(ctx)
-		}
-		e.fail(cs)
-		return nil, ErrUnavailable
+		return nil, e.fail(ctx, cs, g)
 	}
 	return res, nil
 }

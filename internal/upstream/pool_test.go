@@ -270,7 +270,7 @@ func TestCallAfterCloseSessionDoesNotLeakAConnection(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.CloseSession("a1")
-	if _, _, err := e.ensure(context.Background()); !errors.Is(err, ErrUnavailable) {
+	if _, _, _, err := e.ensure(context.Background()); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("err = %v, a retired entry must not redial", err)
 	}
 	if dials.Load() != 0 {
@@ -323,7 +323,7 @@ func TestHTTPClientDoesNotFollowRedirects(t *testing.T) {
 		http.Redirect(w, r, other.URL, http.StatusFound)
 	}))
 	defer src.Close()
-	resp, err := httpClient(Def{Type: "http", URL: src.URL, Headers: map[string]string{"Authorization": "Bearer t"}}).Get(src.URL)
+	resp, err := httpClient(Def{Type: "http", URL: src.URL, Headers: map[string]string{"Authorization": "Bearer t"}}, &sizeGuard{}).Get(src.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -636,7 +636,7 @@ func TestSessionRevokedBetweenGetAndEnsureDoesNotDial(t *testing.T) {
 		t.Fatal(err)
 	}
 	revoked.Store(true) // the revoke lands after the caller's own check and get
-	if _, _, err := e.ensure(context.Background()); !errors.Is(err, ErrUnavailable) {
+	if _, _, _, err := e.ensure(context.Background()); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("ensure err = %v", err)
 	}
 	if dials.Load() != 0 {

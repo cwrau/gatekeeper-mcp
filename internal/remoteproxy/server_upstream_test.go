@@ -359,6 +359,9 @@ func TestUpstreamResultIsCappedOnTheProxy(t *testing.T) {
 		if len(textOf(res)) > 600 {
 			t.Errorf("%s: error text of %d bytes", name, len(textOf(res)))
 		}
+		if name == "over the cap" && textOf(res) != "result of alpha/echo is larger than 4 MiB" {
+			t.Errorf("%s: error text %q", name, textOf(res))
+		}
 	}
 	s.host.handle = func(hostproto.CallRequest) hostproto.CallStatus {
 		return hostproto.CallStatus{State: hostproto.StateDone, Output: &hostproto.CallOutput{}}

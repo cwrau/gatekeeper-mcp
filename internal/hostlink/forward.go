@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -17,10 +18,10 @@ import (
 	"github.com/cwrau/gatekeeper-mcp/internal/mcpname"
 	"github.com/cwrau/gatekeeper-mcp/internal/mcpserver"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
+	"github.com/cwrau/gatekeeper-mcp/internal/upstream"
 )
 
 const (
-	maxResultBytes   = 4 << 20
 	unknownSession   = "unknown session"
 	unknownUpstream  = hostproto.UnknownUpstreamText
 	resultTooLarge   = "result is larger than 4 MiB"
@@ -189,8 +190,8 @@ func (s *Server) callMCP(w http.ResponseWriter, host string, sess session.Sessio
 		if merr != nil {
 			return nil, errors.New(resultNotEncoded)
 		}
-		if len(b) > maxResultBytes {
-			return nil, errors.New(resultTooLarge)
+		if len(b) > upstream.MaxResultBytes {
+			return nil, fmt.Errorf("result of %s/%s is larger than 4 MiB", server, tool)
 		}
 		return &hostproto.CallOutput{Result: b}, nil
 	})
