@@ -5,4 +5,7 @@ build/
 app/build/
 local.properties
 *.apk
+*.keystore
+*.jks
+*.password
 !gradle/wrapper/gradle-wrapper.jar
