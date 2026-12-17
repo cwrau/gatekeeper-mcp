@@ -37,6 +37,22 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".ReturnActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:host="done"
+                    android:scheme="${applicationId}" />
+            </intent-filter>
+        </activity>
+
         <service
             android:name=".CatcherService"
             android:exported="false"

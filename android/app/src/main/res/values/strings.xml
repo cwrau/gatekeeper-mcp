@@ -10,8 +10,11 @@
     <string name="expired">Expired</string>
     <string name="sending">Handing the login to gatekeeper…</string>
     <string name="not_enrolled">This app is not enrolled.</string>
-    <string name="tool_took_login">The tool took the login (HTTP %1$d).</string>
-    <string name="tool_refused">The tool refused the login (HTTP %1$d). Start the login again.</string>
+    <string name="login_failed_title">Login failed</string>
+    <string name="login_expired">The login expired before its redirect arrived. Start it again on the computer.</string>
+    <string name="tool_refused">The tool refused the login (HTTP %1$d). Start it again on the computer.</string>
+    <string name="gatekeeper_refused">Gatekeeper refused the login: %1$s</string>
+    <string name="gatekeeper_unreachable">Could not reach gatekeeper, the login was not handed over: %1$s</string>
     <string name="login_title">%1$s needs a browser login</string>
     <string name="device_login_title">%1$s needs a device login</string>
     <string name="login_text">at %1$s. Tap to open gatekeeper.</string>

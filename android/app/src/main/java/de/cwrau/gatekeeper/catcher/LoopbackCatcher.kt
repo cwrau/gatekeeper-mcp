@@ -16,7 +16,12 @@ class LoopbackCatcher(
     private val path: String,
     private val state: String,
     private val hosts: List<String> = listOf("127.0.0.1", "::1"),
+    private val returnTo: String? = null,
 ) {
+    init {
+        require(returnTo == null || RETURN_URI.matches(returnTo)) { "invalid return URI" }
+    }
+
     private val sockets = ArrayList<ServerSocket>()
     private val acceptors = ArrayList<Thread>()
     private val caught = AtomicReference<String?>(null)
@@ -104,7 +109,7 @@ class LoopbackCatcher(
             val parts = line.split(" ")
             val target = if (parts.size == 3 && parts[0] == "GET" && parts[2].startsWith("HTTP/1.")) parts[1] else null
             if (target != null && matches(target) && caught.compareAndSet(null, "http://localhost:$port$target")) {
-                respond(sock, 200, DONE_PAGE)
+                respond(sock, 200, donePage(returnTo))
                 close()
             } else if (!closed) {
                 respond(sock, 404, "not found\n")
@@ -167,6 +172,14 @@ class LoopbackCatcher(
         const val MAX_HEAD = 16 * 1024
         const val MAX_TARGET = 4 * 1024
         const val CLOSE_WAIT_MS = 2_000L
-        const val DONE_PAGE = "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Done</title></head><body><h1>Done</h1><p>The login was caught. Go back to the gatekeeper app.</p></body></html>"
+        private val RETURN_URI = Regex("^[a-z][a-z0-9.+-]*://[a-z]+$")
+
+        fun donePage(returnTo: String?): String {
+            val head = if (returnTo == null) "" else "<meta http-equiv=\"refresh\" content=\"0;url=$returnTo\">"
+            val link = if (returnTo == null) "" else " <a href=\"$returnTo\">Back to gatekeeper</a>"
+            val script = if (returnTo == null) "" else "<script>location.replace(\"$returnTo\")</script>"
+            return "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">$head<title>Done</title></head>" +
+                "<body><h1>Done</h1><p>The login was caught. If gatekeeper did not open by itself, close this tab.$link</p>$script</body></html>"
+        }
     }
 }

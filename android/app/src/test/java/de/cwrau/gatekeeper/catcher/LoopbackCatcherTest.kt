@@ -3,6 +3,7 @@ package de.cwrau.gatekeeper.catcher
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.InetAddress
@@ -42,11 +43,29 @@ class LoopbackCatcherTest {
         assertTrue(get(port, "/?state=st4te").startsWith("HTTP/1.1 404"))
         val ok = get(port, "/?code=the%2Bcode&state=st4te")
         assertTrue(ok, ok.startsWith("HTTP/1.1 200"))
-        assertTrue(ok.contains("Go back to the gatekeeper app"))
+        assertTrue(ok.contains("close this tab"))
+        assertFalse(ok.contains("location.replace"))
         assertEquals("http://localhost:$port/?code=the%2Bcode&state=st4te", c.await(1000))
         val after = runCatching { get(port, "/?code=y&state=st4te") }.getOrDefault("")
         assertFalse(after, after.startsWith("HTTP/"))
         assertEquals("http://localhost:$port/?code=the%2Bcode&state=st4te", c.await(10))
+    }
+
+    @Test
+    fun theDonePageSendsTheBrowserBackToTheApp() {
+        val port = freePort()
+        val back = "de.cwrau.gatekeeper.debug://done"
+        val c = LoopbackCatcher(port, "/", "s", returnTo = back)
+        assertTrue(c.start())
+        val ok = get(port, "/?code=x&state=s")
+        assertTrue(ok, ok.contains("<meta http-equiv=\"refresh\" content=\"0;url=$back\">"))
+        assertTrue(ok, ok.contains("location.replace(\"$back\")"))
+        assertTrue(ok, ok.contains("<a href=\"$back\">"))
+        assertTrue(ok.contains("close this tab"))
+        c.close()
+        for (bad in listOf("javascript:alert(1)", "https://example.com/", "de.cwrau.gatekeeper://done\"><script>", "x://done?a=b")) {
+            assertThrows(bad, IllegalArgumentException::class.java) { LoopbackCatcher(port, "/", "s", returnTo = bad) }
+        }
     }
 
     @Test

@@ -1,13 +1,11 @@
 package de.cwrau.gatekeeper
 
-import android.app.Notification
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import de.cwrau.gatekeeper.RelayState.Phase
-import de.cwrau.gatekeeper.api.ApiException
 import de.cwrau.gatekeeper.api.Client
 import de.cwrau.gatekeeper.catcher.LoopbackCatcher
 import java.time.OffsetDateTime
@@ -47,7 +45,7 @@ class CatcherService : Service() {
             stopIfIdle()
             return START_NOT_STICKY
         }
-        val c = LoopbackCatcher(port, path, state)
+        val c = LoopbackCatcher(port, path, state, returnTo = ReturnActivity.uri(packageName))
         if (!c.start()) {
             RelayState.set(RelayState.Status(id, Phase.PORT_BUSY, getString(R.string.port_busy, port)))
             stopIfIdle()
@@ -73,30 +71,30 @@ class CatcherService : Service() {
         val url = c.await(maxOf(0L, deadline - System.currentTimeMillis()))
         c.close()
         if (!current(c)) return
-        if (url == null) {
-            RelayState.set(RelayState.Status(id, Phase.EXPIRED, getString(R.string.expired)))
-            finish(c, null)
-            return
+        val outcome = if (url == null) {
+            RelayOutcome.Expired
+        } else {
+            RelayState.set(RelayState.Status(id, Phase.SENDING, getString(R.string.sending)))
+            RelayOutcome.of { client.relay(id, url) }
         }
-        RelayState.set(RelayState.Status(id, Phase.SENDING, getString(R.string.sending)))
-        val result = try {
-            val status = client.relay(id, url)
-            if (status in 200..299) {
-                RelayState.Status(id, Phase.DONE, getString(R.string.tool_took_login, status))
-            } else {
-                RelayState.Status(id, Phase.FAILED, getString(R.string.tool_refused, status))
-            }
-        } catch (e: ApiException) {
-            RelayState.Status(id, Phase.FAILED, e.message ?: "HTTP ${e.status}")
-        } catch (e: Exception) {
-            RelayState.Status(id, Phase.FAILED, e.message ?: e.javaClass.simpleName)
+        Notifications.cancelLogin(this, id)
+        val message = when (outcome) {
+            RelayOutcome.Done -> null
+            RelayOutcome.Expired -> getString(R.string.login_expired)
+            is RelayOutcome.ToolRefused -> getString(R.string.tool_refused, outcome.status)
+            is RelayOutcome.Refused -> getString(R.string.gatekeeper_refused, outcome.message)
+            is RelayOutcome.Unreachable -> getString(R.string.gatekeeper_unreachable, outcome.message)
         }
-        RelayState.set(result)
-        finish(c, Notifications.result(this, result.message))
+        if (message == null) {
+            RelayState.set(RelayState.Status(id, Phase.DONE, ""))
+        } else {
+            RelayState.set(RelayState.Status(id, if (outcome == RelayOutcome.Expired) Phase.EXPIRED else Phase.FAILED, message))
+            Notifications.post(this, Notifications.RESULT_ID, Notifications.failed(this, message))
+        }
+        finish(c)
     }
 
-    private fun finish(c: LoopbackCatcher, n: Notification?) {
-        if (n != null) Notifications.post(this, Notifications.RESULT_ID, n)
+    private fun finish(c: LoopbackCatcher) {
         synchronized(lock) {
             if (catcher !== c) return
             catcher = null
