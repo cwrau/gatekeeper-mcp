@@ -1,0 +1,118 @@
+package de.cwrau.gatekeeper.catcher
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+
+class LoopbackCatcherTest {
+    private fun freePort(): Int {
+        val random = java.util.Random()
+        repeat(100) {
+            val port = 20000 + random.nextInt(12000)
+            val free = listOf("127.0.0.1", "::1").all { h ->
+                runCatching { ServerSocket(port, 1, InetAddress.getByName(h)).close() }.isSuccess
+            }
+            if (free) return port
+        }
+        throw IllegalStateException("no free port below the ephemeral range")
+    }
+
+    private fun get(port: Int, target: String): String {
+        Socket("127.0.0.1", port).use { s ->
+            s.soTimeout = 5000
+            s.getOutputStream().write("GET $target HTTP/1.1\r\nHost: localhost:$port\r\n\r\n".toByteArray())
+            return s.getInputStream().readBytes().toString(Charsets.UTF_8)
+        }
+    }
+
+    @Test
+    fun catchesOnlyTheMatchingCallback() {
+        val port = freePort()
+        val c = LoopbackCatcher(port, "/", "st4te")
+        assertTrue(c.start())
+        assertTrue(get(port, "/other?code=x&state=st4te").startsWith("HTTP/1.1 404"))
+        assertTrue(get(port, "/?code=x&state=wrong").startsWith("HTTP/1.1 404"))
+        assertTrue(get(port, "/?code=x&state=st4te&state=st4te").startsWith("HTTP/1.1 404"))
+        assertTrue(get(port, "/?state=st4te").startsWith("HTTP/1.1 404"))
+        val ok = get(port, "/?code=the%2Bcode&state=st4te")
+        assertTrue(ok, ok.startsWith("HTTP/1.1 200"))
+        assertTrue(ok.contains("Go back to the gatekeeper app"))
+        assertEquals("http://localhost:$port/?code=the%2Bcode&state=st4te", c.await(1000))
+        assertFalse(runCatching { get(port, "/?code=y&state=st4te") }.getOrDefault("").startsWith("HTTP/"))
+        assertEquals("http://localhost:$port/?code=the%2Bcode&state=st4te", c.await(10))
+    }
+
+    @Test
+    fun matchRules() {
+        val c = LoopbackCatcher(1, "/cb", "s")
+        assertTrue(c.matches("/cb?code=a&state=s"))
+        assertTrue(c.matches("/cb?state=s&error=x"))
+        assertFalse(c.matches("/cb"))
+        assertFalse(c.matches("/cb?code=a"))
+        assertFalse(c.matches("/cb?code=a&code=b&state=s"))
+        assertFalse(c.matches("/cb/?code=a&state=s"))
+        assertFalse(c.matches("/cb?code=a&state=%s"))
+        assertFalse(c.matches("http://evil/cb?code=a&state=s"))
+        assertFalse(c.matches("/cb?code=a&state=s" + "x".repeat(LoopbackCatcher.MAX_TARGET)))
+    }
+
+    @Test
+    fun errorCallbacksAreCaughtToo() {
+        val port = freePort()
+        val c = LoopbackCatcher(port, "/callback", "s")
+        assertTrue(c.start())
+        assertTrue(get(port, "/callback?error=access_denied&state=s").startsWith("HTTP/1.1 200"))
+        assertEquals("http://localhost:$port/callback?error=access_denied&state=s", c.await(1000))
+    }
+
+    @Test
+    fun portBusyIsReported() {
+        val port = freePort()
+        val taken = ServerSocket()
+        taken.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), port))
+        taken.use {
+            val c = LoopbackCatcher(port, "/", "s", hosts = listOf("127.0.0.1"))
+            assertFalse(c.start())
+            assertEquals(0, c.listening)
+        }
+    }
+
+    @Test
+    fun oneBusyLoopbackAddressRefusesTheWholePort() {
+        val port = freePort()
+        ServerSocket().use { taken ->
+            taken.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), port))
+            val c = LoopbackCatcher(port, "/", "s", hosts = listOf("::1", "127.0.0.1"))
+            assertFalse(c.start())
+            assertEquals(0, c.listening)
+            assertTrue(runCatching { ServerSocket(port, 1, InetAddress.getByName("::1")).close() }.isSuccess)
+        }
+    }
+
+    @Test
+    fun portCanBeReusedRightAfterACatch() {
+        val port = freePort()
+        val first = LoopbackCatcher(port, "/", "a", hosts = listOf("127.0.0.1"))
+        assertTrue(first.start())
+        get(port, "/?code=x&state=a")
+        first.await(1000)
+        val second = LoopbackCatcher(port, "/", "b", hosts = listOf("127.0.0.1"))
+        assertTrue(second.start())
+        second.close()
+    }
+
+    @Test
+    fun timesOutWithoutACallback() {
+        val port = freePort()
+        val c = LoopbackCatcher(port, "/", "s", hosts = listOf("127.0.0.1"))
+        assertTrue(c.start())
+        assertNull(c.await(100))
+        c.close()
+    }
+}

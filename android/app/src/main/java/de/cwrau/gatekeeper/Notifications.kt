@@ -1,0 +1,73 @@
+package de.cwrau.gatekeeper
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import de.cwrau.gatekeeper.api.QueueItem
+
+object Notifications {
+    const val LISTENING_ID = 1
+    const val RESULT_ID = 2
+    private const val LOGIN_BASE = 1000
+    private const val CH_LOGIN = "logins"
+    private const val CH_SERVICE = "listener"
+    private const val CH_RESULT = "results"
+
+    fun channels(ctx: Context) {
+        val nm = ctx.getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(NotificationChannel(CH_LOGIN, ctx.getString(R.string.channel_logins), NotificationManager.IMPORTANCE_HIGH))
+        nm.createNotificationChannel(NotificationChannel(CH_SERVICE, ctx.getString(R.string.channel_listener), NotificationManager.IMPORTANCE_LOW))
+        nm.createNotificationChannel(NotificationChannel(CH_RESULT, ctx.getString(R.string.channel_results), NotificationManager.IMPORTANCE_DEFAULT))
+    }
+
+    private fun open(ctx: Context, itemId: String?): PendingIntent {
+        val i = Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        if (itemId != null) i.putExtra(MainActivity.EXTRA_ITEM, itemId)
+        return PendingIntent.getActivity(ctx, itemId?.hashCode() ?: 0, i, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+    }
+
+    fun listening(ctx: Context, port: Int): Notification =
+        Notification.Builder(ctx, CH_SERVICE)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(ctx.getString(R.string.listening_title))
+            .setContentText(ctx.getString(R.string.listening, port))
+            .setContentIntent(open(ctx, null))
+            .setOngoing(true)
+            .build()
+
+    fun result(ctx: Context, text: String): Notification =
+        Notification.Builder(ctx, CH_RESULT)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(ctx.getString(R.string.app_name))
+            .setContentText(text)
+            .setContentIntent(open(ctx, null))
+            .setAutoCancel(true)
+            .build()
+
+    fun login(ctx: Context, item: QueueItem) {
+        val n = Notification.Builder(ctx, CH_LOGIN)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(ctx.getString(R.string.login_title, item.tool))
+            .setContentText(ctx.getString(R.string.login_text, item.originHost))
+            .setContentIntent(open(ctx, item.id))
+            .setAutoCancel(true)
+            .setCategory(Notification.CATEGORY_REMINDER)
+            .build()
+        post(ctx, LOGIN_BASE + (item.id.hashCode() and 0xffff), n)
+    }
+
+    fun post(ctx: Context, id: Int, n: Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        ctx.getSystemService(NotificationManager::class.java).notify(id, n)
+    }
+}
