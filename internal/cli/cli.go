@@ -18,6 +18,7 @@ import (
 
 	"github.com/cwrau/gatekeeper-mcp/internal/admin"
 	"github.com/cwrau/gatekeeper-mcp/internal/approval"
+	"github.com/cwrau/gatekeeper-mcp/internal/devices"
 	"github.com/cwrau/gatekeeper-mcp/internal/forge"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
 	"github.com/cwrau/gatekeeper-mcp/internal/web"
@@ -49,6 +50,9 @@ type Client interface {
 	WebEnroll(name string) (admin.WebEnrollResponse, error)
 	WebCredentials() ([]web.CredentialView, error)
 	WebRevoke(name string) error
+	DeviceAdd(name string) (devices.Enrollment, error)
+	Devices() ([]devices.View, error)
+	DeviceRevoke(name string) error
 	SetUpstreams(id string, defs map[string]json.RawMessage) ([]admin.UpstreamView, error)
 	Upstreams(id string) ([]admin.UpstreamView, error)
 	SetHostUpstreams(name string, defs map[string]json.RawMessage) ([]admin.UpstreamView, error)
@@ -95,6 +99,9 @@ const usageText = `usage:
   gatekeeper web enroll [-socket S] NAME                    (terminal only: prints a one-time link, valid 10 minutes, that registers a passkey)
   gatekeeper web list [-socket S]
   gatekeeper web revoke [-socket S] NAME                    (terminal only: deletes the passkey and ends its web sessions)
+  gatekeeper device add [-socket S] NAME                    (terminal only: prints a QR code and JSON for the gatekeeper app, one-shot, valid 10 minutes)
+  gatekeeper device list [-socket S]
+  gatekeeper device revoke [-socket S] [-yes] NAME          (ends the device's open requests; it can no longer call the device API)
   gatekeeper policy test [-config FILE] -tool T [-profile P] [-session-host H] [-sandboxed=false] [-arg k=v ...] [-fact k=v ...] [-live URL [-branch B]]
   gatekeeper policy list [-config FILE]
 
@@ -169,6 +176,8 @@ func run(args []string, env Env) error {
 		return pending(rest, env)
 	case "web":
 		return webCmd(rest, env)
+	case "device":
+		return deviceCmd(rest, env)
 	case "help", "-h", "-help", "--help":
 		return errUsage
 	}

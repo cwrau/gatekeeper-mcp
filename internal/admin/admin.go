@@ -125,6 +125,7 @@ type API struct {
 	ApprovalURL      func(id string) string
 	ActionURL        func(id string) string
 	Web              WebAdmin
+	Devices          DeviceAdmin
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -547,6 +548,9 @@ func (a *API) Handler() http.Handler {
 		{"POST", "/web/enrollments", a.webEnroll},
 		{"GET", "/web/credentials", a.webCredentials},
 		{"DELETE", "/web/credentials/{name}", a.webRevoke},
+		{"POST", "/device-enrollments", a.deviceAdd},
+		{"GET", "/devices", a.deviceList},
+		{"DELETE", "/devices/{name}", a.deviceRevoke},
 	}
 	mux := http.NewServeMux()
 	allowed := map[string][]string{}

@@ -9,9 +9,11 @@ import (
 	"path/filepath"
 	"slices"
 
+	"github.com/cwrau/gatekeeper-mcp/internal/actions"
 	"github.com/cwrau/gatekeeper-mcp/internal/admin"
 	"github.com/cwrau/gatekeeper-mcp/internal/audit"
 	"github.com/cwrau/gatekeeper-mcp/internal/browserrelay"
+	"github.com/cwrau/gatekeeper-mcp/internal/devices"
 	"github.com/cwrau/gatekeeper-mcp/internal/policy"
 )
 
@@ -75,7 +77,7 @@ func (a *app) startBrowserRelay(cfg *policy.Config, al *audit.Log) (*relayRunner
 			c := a.policy()
 			return browserrelay.Settings{Origins: slices.Clone(c.BrowserRelay.Origins), Opener: slices.Clone(c.BrowserRelay.LocalOpener)}
 		},
-		Actions: a.actions, Audit: al, Procs: browserrelay.LinuxProcs{Depth: portOwnerDepth}, Open: a.o.BrowserOpen,
+		Actions: wakeRaiser{Raiser: a.actions, wake: a.devices.Wake}, Audit: al, Procs: browserrelay.LinuxProcs{Depth: portOwnerDepth}, Open: a.o.BrowserOpen,
 	})
 	r := &relayRunner{relay: a.relay, server: browserrelay.NewServer(a.relay), done: make(chan error, 1)}
 	go func() { r.done <- r.server.Serve(ln) }()
@@ -97,4 +99,32 @@ func (a *app) actionDetail(id string) (string, string) {
 		return "", ""
 	}
 	return a.relay.Detail(id)
+}
+
+type wakeRaiser struct {
+	browserrelay.Raiser
+	wake func(push bool)
+}
+
+func (w wakeRaiser) Raise(req actions.Request) (actions.Action, bool, error) {
+	a, created, err := w.Raiser.Raise(req)
+	if err == nil && created {
+		go w.wake(true)
+	}
+	return a, created, err
+}
+
+func (w wakeRaiser) Close(id string, o actions.Outcome) bool {
+	ok := w.Raiser.Close(id, o)
+	if ok {
+		go w.wake(false)
+	}
+	return ok
+}
+
+func (a *app) deviceRelay() devices.Relay {
+	if a.relay == nil {
+		return nil
+	}
+	return a.relay
 }

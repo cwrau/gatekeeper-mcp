@@ -1,0 +1,369 @@
+package de.cwrau.gatekeeper
+
+import android.Manifest
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Typeface
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowInsets
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import androidx.browser.customtabs.CustomTabsClient
+import androidx.browser.customtabs.CustomTabsIntent
+import com.google.zxing.integration.android.IntentIntegrator
+import de.cwrau.gatekeeper.RelayState.Phase
+import de.cwrau.gatekeeper.api.ApiException
+import de.cwrau.gatekeeper.api.Client
+import de.cwrau.gatekeeper.api.EnrollPayload
+import de.cwrau.gatekeeper.api.HttpTransport
+import de.cwrau.gatekeeper.api.Queue
+import de.cwrau.gatekeeper.api.QueueItem
+import org.unifiedpush.android.connector.UnifiedPush
+import java.net.URI
+import java.time.Duration
+import java.time.Instant
+import java.time.OffsetDateTime
+import java.util.Base64
+import java.util.concurrent.atomic.AtomicInteger
+
+class MainActivity : Activity() {
+    private lateinit var prefs: Prefs
+    private lateinit var content: LinearLayout
+    private lateinit var status: TextView
+    private var pendingEnroll: EnrollPayload? = null
+    private var queue: Queue? = null
+    private var pendingLogin: QueueItem? = null
+    private var tabOpenedFor: String? = null
+    private val pollGen = AtomicInteger()
+    private var poll: Poll? = null
+
+    private class Poll(val gen: Int, val transport: HttpTransport, var thread: Thread? = null)
+
+    private val relayListener: (RelayState.Status) -> Unit = { s -> onRelayStatus(s) }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        prefs = Prefs(this)
+        Notifications.channels(this)
+        val scroll = ScrollView(this)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val pad = dp(16)
+            setPadding(pad, pad, pad, pad)
+        }
+        scroll.addView(root)
+        applyInsets(scroll)
+        root.addView(TextView(this).apply {
+            text = getString(R.string.app_name)
+            textSize = 22f
+            setTypeface(typeface, Typeface.BOLD)
+        })
+        status = TextView(this).apply { setPadding(0, dp(8), 0, dp(8)) }
+        root.addView(status)
+        content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(content)
+        setContentView(scroll)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+        }
+        handleIntent(intent)
+        render()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIntent(intent)
+        render()
+    }
+
+    private fun handleIntent(i: Intent?) {
+        if (i == null || !BuildConfig.ALLOW_CONNECT_OVERRIDE) return
+        i.getStringExtra(EXTRA_CONNECT)?.let { prefs.connect = it.ifEmpty { null } }
+        i.getStringExtra(EXTRA_ENROLL)?.let { offerEnrollment(it) }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        RelayState.listen(relayListener)
+        onRelayStatus(RelayState.current)
+        startPolling()
+    }
+
+    override fun onPause() {
+        RelayState.unlisten(relayListener)
+        stopPolling()
+        super.onPause()
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun applyInsets(v: View) {
+        v.setOnApplyWindowInsetsListener { view, insets ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val b = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
+                view.setPadding(b.left, b.top, b.right, b.bottom)
+            } else {
+                @Suppress("DEPRECATION")
+                view.setPadding(insets.systemWindowInsetLeft, insets.systemWindowInsetTop, insets.systemWindowInsetRight, insets.systemWindowInsetBottom)
+            }
+            insets
+        }
+    }
+
+    private fun button(label: String, onClick: () -> Unit): Button = Button(this).apply {
+        text = label
+        isAllCaps = false
+        setOnClickListener { onClick() }
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+    }
+
+    private fun text(s: String): TextView = TextView(this).apply {
+        text = s
+        setPadding(0, dp(6), 0, dp(6))
+    }
+
+    private fun render() {
+        content.removeAllViews()
+        val offer = pendingEnroll
+        if (offer != null) {
+            content.addView(text(getString(R.string.enroll_offer, offer.name, URI(offer.origin).host)))
+            content.addView(button(getString(R.string.enroll_confirm)) { enroll(offer) })
+            content.addView(button(getString(R.string.cancel)) {
+                pendingEnroll = null
+                render()
+            })
+            return
+        }
+        if (!prefs.enrolled) {
+            content.addView(text(getString(R.string.not_enrolled_hint)))
+            content.addView(button(getString(R.string.scan)) { scan() })
+            return
+        }
+        content.addView(text(getString(R.string.enrolled_as, prefs.name, URI(prefs.origin).host)))
+        val q = queue
+        if (q == null) {
+            content.addView(text(getString(R.string.loading)))
+        } else if (q.items.isEmpty()) {
+            content.addView(text(getString(R.string.nothing_waiting)))
+        } else {
+            for (item in q.items) renderItem(item)
+        }
+        content.addView(button(getString(if (prefs.push == null) R.string.push_setup else R.string.push_change)) { setupPush(true) })
+        content.addView(button(getString(R.string.forget)) {
+            stopPolling()
+            prefs.forget()
+            queue = null
+            render()
+        })
+    }
+
+    private fun renderItem(item: QueueItem) {
+        val left = timeLeft(item)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(12), 0, dp(12))
+        }
+        box.addView(TextView(this).apply {
+            text = getString(R.string.login_title, item.tool)
+            setTypeface(typeface, Typeface.BOLD)
+        })
+        val detail = if (item.relay) {
+            getString(R.string.item_relay, item.originHost, item.callbackPort, left)
+        } else {
+            getString(R.string.item_open_only, item.originHost, left)
+        }
+        box.addView(text(detail))
+        if (item.relay) {
+            box.addView(button(getString(R.string.log_in)) { logIn(item) }.apply { isEnabled = pendingLogin == null })
+        } else {
+            box.addView(button(getString(R.string.open_login)) { openUrl(item.loginUrl) })
+        }
+        content.addView(box)
+    }
+
+    private fun timeLeft(item: QueueItem): String = try {
+        val d = Duration.between(Instant.now(), OffsetDateTime.parse(item.expiresAt).toInstant())
+        if (d.isNegative) getString(R.string.expired) else getString(R.string.minutes_left, d.toMinutes(), d.seconds % 60)
+    } catch (e: java.time.format.DateTimeParseException) {
+        ""
+    }
+
+    private fun scan() {
+        IntentIntegrator(this)
+            .setDesiredBarcodeFormats(IntentIntegrator.QR_CODE)
+            .setPrompt(getString(R.string.scan_prompt))
+            .setBeepEnabled(false)
+            .setOrientationLocked(true)
+            .initiateScan()
+    }
+
+    @Deprecated("Activity result API of the framework Activity")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        val r = IntentIntegrator.parseActivityResult(requestCode, resultCode, data)
+        if (r == null) {
+            @Suppress("DEPRECATION")
+            super.onActivityResult(requestCode, resultCode, data)
+            return
+        }
+        r.contents?.let { offerEnrollment(it) }
+        render()
+    }
+
+    private fun offerEnrollment(text: String) {
+        pendingEnroll = try {
+            EnrollPayload.parse(text)
+        } catch (e: Exception) {
+            status.text = getString(R.string.bad_code, e.message ?: "")
+            null
+        }
+    }
+
+    private fun enroll(p: EnrollPayload) {
+        status.text = getString(R.string.enrolling)
+        pendingEnroll = null
+        render()
+        Thread({
+            val msg = try {
+                val signer = KeystoreSigner.fresh()
+                val bootstrap = Client(p.origin, p.name, signer, null, connect = prefs.connect)
+                val key = bootstrap.fetchServerKey(p.serverKeySha256)
+                val returned = bootstrap.enroll(p.token, key, prefs.push)
+                if (!Base64.getDecoder().decode(returned).contentEquals(key)) throw SecurityException("server key changed during enrollment")
+                prefs.saveEnrollment(p.origin, p.name, key)
+                getString(R.string.enrolled)
+            } catch (e: Exception) {
+                KeystoreSigner.delete()
+                getString(R.string.enroll_failed, e.message ?: e.javaClass.simpleName)
+            }
+            runOnUiThread {
+                status.text = msg
+                render()
+                if (prefs.enrolled) {
+                    setupPush(false)
+                    startPolling()
+                }
+            }
+        }, "gk-enroll").start()
+    }
+
+    private fun setupPush(pick: Boolean) {
+        val then: (Boolean) -> Unit = { ok ->
+            if (ok) {
+                UnifiedPush.register(this, "default", null, null)
+            } else {
+                status.text = getString(R.string.no_distributor)
+            }
+        }
+        if (pick) UnifiedPush.tryPickDistributor(this, then) else UnifiedPush.tryUseCurrentOrDefaultDistributor(this, then)
+    }
+
+    private fun startPolling() {
+        if (poll != null || !prefs.enrolled) return
+        val p = Poll(pollGen.incrementAndGet(), HttpTransport())
+        p.thread = Thread({ pollLoop(p) }, "gk-poll").also { it.start() }
+        poll = p
+    }
+
+    private fun stopPolling() {
+        val p = poll ?: return
+        poll = null
+        pollGen.incrementAndGet()
+        p.transport.cancel()
+        p.thread?.interrupt()
+    }
+
+    private fun pollLoop(p: Poll) {
+        val live = { pollGen.get() == p.gen }
+        val client = prefs.client(p.transport) ?: return
+        var seen: String? = null
+        while (live()) {
+            try {
+                val q = client.queue(if (seen == null) 0 else 45, seen)
+                if (!live()) return
+                seen = q.version
+                prefs.markNotified(q.items.map { it.id })
+                runOnUiThread {
+                    if (!live()) return@runOnUiThread
+                    queue = q
+                    if (pendingLogin == null) render()
+                }
+            } catch (e: Exception) {
+                if (!live()) return
+                val msg = if (e is ApiException) e.message ?: "" else e.message ?: e.javaClass.simpleName
+                runOnUiThread { if (live()) status.text = getString(R.string.queue_error, msg) }
+                if (!sleep(if (e is ApiException) 10_000 else 5_000)) return
+                if (e !is ApiException || e.status == 401) seen = null
+            }
+        }
+    }
+
+    private fun sleep(ms: Long): Boolean = try {
+        Thread.sleep(ms)
+        true
+    } catch (_: InterruptedException) {
+        false
+    }
+
+    private fun logIn(item: QueueItem) {
+        if (pendingLogin != null) return
+        pendingLogin = item
+        render()
+        status.text = getString(R.string.starting_listener)
+        val i = Intent(this, CatcherService::class.java)
+            .putExtra(CatcherService.EXTRA_ID, item.id)
+            .putExtra(CatcherService.EXTRA_PORT, item.callbackPort)
+            .putExtra(CatcherService.EXTRA_PATH, item.callbackPath)
+            .putExtra(CatcherService.EXTRA_STATE, item.state)
+            .putExtra(CatcherService.EXTRA_EXPIRES, item.expiresAt)
+        startForegroundService(i)
+    }
+
+    private fun onRelayStatus(s: RelayState.Status) {
+        if (s.phase != Phase.IDLE) status.text = s.message
+        val p = pendingLogin ?: return
+        if (s.itemId != p.id) return
+        when (s.phase) {
+            Phase.LISTENING -> if (tabOpenedFor != p.id) {
+                tabOpenedFor = p.id
+                openUrl(p.loginUrl)
+            }
+            Phase.PORT_BUSY, Phase.DONE, Phase.FAILED, Phase.EXPIRED -> {
+                pendingLogin = null
+                render()
+            }
+            else -> {}
+        }
+    }
+
+    private fun openUrl(url: String) {
+        val u = Uri.parse(url)
+        if (u.scheme != "https") {
+            status.text = getString(R.string.not_https)
+            return
+        }
+        val tab = CustomTabsIntent.Builder().setShowTitle(true).build()
+        val pkg = CustomTabsClient.getPackageName(this, null)
+        if (pkg != null) {
+            tab.intent.setPackage(pkg)
+            tab.launchUrl(this, u)
+        } else {
+            startActivity(Intent(Intent.ACTION_VIEW, u))
+        }
+    }
+
+    companion object {
+        const val EXTRA_ITEM = "item"
+        const val EXTRA_ENROLL = "enroll"
+        const val EXTRA_CONNECT = "connect"
+    }
+}

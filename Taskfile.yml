@@ -26,6 +26,11 @@ tasks:
   race:
     cmds:
       - go test -race ./...
+  android:
+    desc: unit test, build and lint the Android app inside android/shell.nix
+    dir: android
+    cmds:
+      - nix-shell --run './gradlew --no-daemon testDebugUnitTest assembleDebug lintDebug'
   ci:
     cmds:
       - task: vet

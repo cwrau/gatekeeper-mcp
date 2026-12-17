@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Gatekeeper</string>
+    <string name="channel_logins">Logins waiting</string>
+    <string name="channel_listener">Login listener</string>
+    <string name="channel_results">Login results</string>
+    <string name="listening_title">Waiting for the login to finish</string>
+    <string name="listening">Listening for the login redirect on localhost:%1$d.</string>
+    <string name="port_busy">Port %1$d is busy on this phone, so the login was not opened. Close the app that uses it, or finish the login at the computer.</string>
+    <string name="expired">Expired</string>
+    <string name="sending">Handing the login to gatekeeper…</string>
+    <string name="not_enrolled">This app is not enrolled.</string>
+    <string name="tool_took_login">The tool took the login (HTTP %1$d).</string>
+    <string name="tool_refused">The tool refused the login (HTTP %1$d). Start the login again.</string>
+    <string name="login_title">%1$s needs a browser login</string>
+    <string name="login_text">at %1$s. Tap to open gatekeeper.</string>
+    <string name="enroll_offer">Enroll this phone as device \"%1$s\" with the gatekeeper at %2$s?</string>
+    <string name="enroll_confirm">Enroll</string>
+    <string name="cancel">Cancel</string>
+    <string name="not_enrolled_hint">Not enrolled. Run gatekeeper device add NAME in a terminal on the gatekeeper machine and scan the code it shows.</string>
+    <string name="scan">Scan enrollment code</string>
+    <string name="scan_prompt">Scan the code from gatekeeper device add</string>
+    <string name="enrolled_as">Device %1$s at %2$s</string>
+    <string name="loading">Loading…</string>
+    <string name="nothing_waiting">Nothing waiting.</string>
+    <string name="push_setup">Set up push notifications</string>
+    <string name="push_change">Change push distributor</string>
+    <string name="forget">Forget this enrollment on the phone</string>
+    <string name="item_relay">Login at %1$s, the tool waits on port %2$d. %3$s</string>
+    <string name="item_open_only">Login at %1$s. Open it and confirm there; the tool picks it up itself. %2$s</string>
+    <string name="log_in">Log in</string>
+    <string name="open_login">Open login page</string>
+    <string name="minutes_left">%1$d min %2$d s left</string>
+    <string name="bad_code">Not a gatekeeper enrollment code: %1$s</string>
+    <string name="enrolling">Enrolling…</string>
+    <string name="enrolled">Enrolled.</string>
+    <string name="enroll_failed">Enrollment failed: %1$s</string>
+    <string name="no_distributor">No push distributor (for example the ntfy app) is installed; the app only sees logins while it is open.</string>
+    <string name="queue_error">Could not reach gatekeeper: %1$s</string>
+    <string name="starting_listener">Starting the listener…</string>
+    <string name="not_https">Refusing to open a login page that is not https.</string>
+</resources>

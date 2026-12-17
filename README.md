@@ -169,17 +169,26 @@ What gatekeeper checks (anything that fails is opened locally only and audited, 
 
 The captured URL carries `state`, the PKCE challenge or a device `user_code`, so it never goes into a notification, the audit log or the inbox; only the login-protected `/act/<id>` page of a `device_code` action shows it. Deduplication: one action per issuer origin and client id (`device:<origin>` for device codes), and a newer capture replaces the older one. The action closes as `done` when the owner process exits (pidfd), which happens when the login succeeded, failed or timed out, and expires after 10 minutes (600 s). Give the tool at least that long: kubelogin `--authentication-timeout-sec=600`.
 
-Until the phone app exists (next phase) there is no network route for the relay: away from the machine the notification tells the user that a login waits, and the login can only be finished at the machine (device codes from any device). The relayed callback is delivered like this, already built and tested:
+Away from the machine the login is finished in the gatekeeper app on an enrolled phone ([devices](#devices-the-gatekeeper-app)): the app catches the issuer's redirect on the phone's own `localhost:<port>` and sends it to gatekeeper, which delivers it to the waiting tool. Without an enrolled device the notification only tells the user that a login waits, and the login can only be finished at the machine (device codes from any device). The relayed callback is delivered like this:
 
 - The callback must be `http` on a loopback host with the stored port and path, carry the stored `state` exactly once and a `code` or `error`, and be at most 4 KiB. A mismatch is refused and does not use up the item.
 - An item is used once: the first matching callback claims it under a lock, a second one gets "already relayed". An expired item is refused, and expiry and delivery cannot both win.
 - At delivery the port must still be a listening socket of the same owner process (pid and start time). Then gatekeeper sends exactly one GET to it (no proxy, no redirects, 10 s, body discarded) and returns the tool's status. So a callback can only ever reach the tool that asked, never another loopback service.
 
+#### Devices: the gatekeeper app
+
+A device is an enrolled instance of the gatekeeper Android app (`android/`). It holds an ECDSA P-256 key that never leaves the phone's keystore, and talks to gatekeeper over `/device/v1/*` on the web listener's public host (`web.origin`; other hosts get the uniform 404).
+
+- Enrollment is only possible from a terminal on the gatekeeper machine: `gatekeeper device add NAME` (stdin and stderr must be terminals) prints a QR code and the same data as JSON: `{v, origin, name, token, server_key_sha256}`. The token is one-shot, valid 10 minutes and dies after 5 wrong tries. The app fetches `GET /device/v1/server-key?nonce=<32 hex>` (signed for the nonce with the server key, the same scheme as remote hosts), compares the key's SHA-256 with the scanned one, creates its key and sends `POST /device/v1/enroll` `{name, token, public_key, confirm_key?, push?}`, signed with the new key (proof of possession). `public_key` and `confirm_key` are base64 X.509 SubjectPublicKeyInfo (DER) of P-256 keys; `confirm_key` is an optional second key for later decision requests and is only stored for now. A key can be enrolled once, ever (also after a revoke). At most 8 devices and 4 pending enrollments.
+- `gatekeeper device list` shows each device with the SHA-256 of its key, the push host and the last use. `gatekeeper device revoke [-yes] NAME` waits for the device's running requests (at most a relay's 10 s), ends its open queue polls and refuses everything of it from then on; the name can be enrolled again with a new key.
+- Every request after the enrollment is signed: headers `X-Gk-Device` (name), `X-Gk-Time` (unix seconds), `X-Gk-Nonce` (32 lowercase hex), `X-Gk-Content-Sha256` (hex SHA-256 of the body, also for an empty body) and `X-Gk-Signature`, the base64 DER ECDSA signature (SHA-256) over `"gkd1\n" + device + "\n" + method + "\n" + request URI + "\n" + time + "\n" + nonce + "\n" + body hash`. The time must be within 60 s of gatekeeper's clock and not before its start, and a nonce is accepted once (replay protection). Every answer to a signed request carries `X-Gk-Resp-Sig`, the base64 ed25519 signature of the server key over `"gkdr1\n" + device + "\n" + nonce + "\n" + method + "\n" + request URI + "\n" + status + "\n" + body hash`; the app checks it before using the answer. Refusals before the signature check (401, 400, 413, 404) are not signed.
+- Limits: the web listener's per-client limit, plus 120 signed requests per device and minute, 20 per client and minute on the unsigned routes, 2 open queue polls per device, bodies at most 8 KiB.
+- Push wake-up: the app may register a [UnifiedPush](https://unifiedpush.org/) endpoint at enrollment or later (`POST /device/v1/push` `{endpoint, p256dh, auth}`, the Web Push keys in base64url). When a browser login is queued, gatekeeper posts `{"v":1,"wake":"queue"}` to it, encrypted for the app (RFC 8291, `aes128gcm`), so the push server sees nothing but ciphertext. The endpoint must be https and must not resolve to a loopback, link-local or unspecified address; redirects are not followed. A wake-up that comes while a push to the same device is still being sent is sent again right after it. While the app is open it long-polls the queue; in the background it depends on the push, so a push the push service loses means no notification for that login.
+- Audit: `phase: device` records for enrollments, refusals, revokes, push updates and relays (`channel: device:<name>`), never the callback's code or state.
+
 #### Device API contract for the phone app
 
-Planned routes on the web listener, device-signed like the other device requests (request signature with the device key, response signed by main, nonce and time window); not served yet.
-
-- `GET /device/v1/queue?wait=45` returns `{"browser_logins": [<item>...]}`, each item:
+- `GET /device/v1/queue[?wait=N&seen=VERSION]` returns `{"version": "<32 hex>", "browser_logins": [<item>...]}`. With `wait` (1 to 60 seconds) and the `version` of the last answer as `seen`, the call returns as soon as the queue differs from that version, or after `wait` seconds. Each item:
 
   ```json
   {
@@ -251,6 +260,7 @@ A UI can show pending approvals through the admin socket, with the same peer che
 - To resume, reconnect with the `Last-Event-ID` header or `?since=<id>` (the header wins). The server keeps the last 256 events. If the id is older than that, from another process or ahead of the server, it sends a fresh `snapshot` with `reset: true` and the client replaces everything it knows. A bad id is a 400.
 - An idle stream gets a `: keepalive` comment every 15 s. Every write has a 10 s deadline, and a stream that falls more than 64 events behind is closed (the approvals and the gate never wait for a client); the client reconnects and resumes. At most 16 streams are open at once, more get a 503. The server-wide write timeout does not apply to a stream, so a client must not use an overall request timeout.
 - `POST /web/enrollments` (`{"name": NAME}`), `GET /web/credentials` and `DELETE /web/credentials/NAME` back `gatekeeper web enroll|list|revoke`.
+- `POST /device-enrollments` (`{"name": NAME}`), `GET /devices` and `DELETE /devices/NAME` back `gatekeeper device add|list|revoke`.
 
 ## Policy
 
