@@ -73,7 +73,9 @@ type Env struct {
 	// Serve runs the server until it is stopped.
 	Serve func(configPath string) error
 	// Facts returns the fact source for policy test -live (nil: gh and glab).
-	Facts func() forge.FactSource
+	Facts   func() forge.FactSource
+	Command Command
+	Environ func() []string
 }
 
 const usageText = `usage:
@@ -102,6 +104,8 @@ const usageText = `usage:
   gatekeeper device add [-socket S] NAME                    (terminal only: prints a QR code and JSON for the gatekeeper app, one-shot, valid 10 minutes)
   gatekeeper device list [-socket S]
   gatekeeper device revoke [-socket S] [-yes] NAME          (ends the device's open requests; it can no longer call the device API)
+  gatekeeper card unlock [-key FPR]                         (at the laptop: one signature with your normal pinentry fills the card PIN cache; default key: the connected card's signing key)
+  gatekeeper pinentry                                       (the pinentry wrapper gpg-agent runs; also as gatekeeper-pinentry)
   gatekeeper policy test [-config FILE] -tool T [-profile P] [-session-host H] [-sandboxed=false] [-arg k=v ...] [-fact k=v ...] [-live URL [-branch B]]
   gatekeeper policy list [-config FILE]
 
@@ -178,6 +182,8 @@ func run(args []string, env Env) error {
 		return webCmd(rest, env)
 	case "device":
 		return deviceCmd(rest, env)
+	case "card":
+		return cardCmd(rest, env)
 	case "help", "-h", "-help", "--help":
 		return errUsage
 	}

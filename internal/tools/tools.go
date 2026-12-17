@@ -41,6 +41,7 @@ import (
 	"github.com/cwrau/gatekeeper-mcp/internal/remote"
 	"github.com/cwrau/gatekeeper-mcp/internal/scratch"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
+	"github.com/cwrau/gatekeeper-mcp/internal/signer"
 )
 
 // Bounds on what flows into approval facts. The approval page shows every
@@ -74,6 +75,7 @@ type Deps struct {
 	Forges   map[string]forge.Forge
 	Facts    forge.FactSource // nil: gathered facts are unknown (rules naming them never match)
 	Sign     bool
+	Signing  *signer.Guard
 	AllRoots func() []string
 	OnTamper func(sess session.Session, reason string)
 	Scratch  *scratch.Manager
@@ -654,7 +656,7 @@ func (d *Deps) GitCommit(ctx context.Context, sess session.Session, in CommitInp
 		Action: a,
 		Desc:   approval.Desc{Tool: tool, Facts: withPolicy(map[string]string{"repo": rc.repo.WorkTree, "message": in.Message}, cfg.Evaluate(a))},
 		Run: func(ctx context.Context) (gate.Output, error) {
-			res, err := gitexec.Commit(ctx, d.Git, rc.repo, in.Message, d.Sign)
+			res, err := d.commit(ctx, rc.repo, in.Message)
 			return toOutput(res), err
 		},
 	})

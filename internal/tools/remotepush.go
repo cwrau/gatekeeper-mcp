@@ -617,12 +617,12 @@ func (j *pushJob) resign(ctx context.Context, plan scratch.Plan, audit map[strin
 		for i, p := range c.Parents {
 			parents[i] = cmp.Or(mapping[p], p)
 		}
-		sha, err := gitexec.CommitTree(ctx, j.d.Git, j.gr, gitexec.CommitTreeInput{
+		sha, err := j.d.commitTree(ctx, j.gr, gitexec.CommitTreeInput{
 			Tree: c.Tree, Parents: parents, Message: c.Message,
 			AuthorName: c.AuthorName, AuthorEmail: c.AuthorEmail, AuthorDate: c.AuthorDate,
-		}, j.d.Sign)
+		})
 		if err != nil {
-			return nil, nil, public(msgResignFailed, err)
+			return nil, nil, signFailure(msgResignFailed, err)
 		}
 		j.signed = true
 		audit["unrecorded_signature"] = c.SHA[:7] + "->" + sha[:7]
