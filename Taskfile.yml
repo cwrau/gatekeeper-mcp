@@ -31,6 +31,18 @@ tasks:
     dir: android
     cmds:
       - nix-shell --run './gradlew --no-daemon testDebugUnitTest assembleDebug lintDebug'
+  android-release:
+    desc: build and verify the signed release APK; the keystore and its password file stay outside the repo
+    dir: android
+    vars:
+      KEYSTORE: '{{.GK_ANDROID_KEYSTORE | default (printf "%s/.local/state/gatekeeper/android/release.keystore" .HOME)}}'
+      PASSWORD_FILE: '{{.GK_ANDROID_KEYSTORE_PASSWORD_FILE | default (printf "%s.password" .KEYSTORE)}}'
+    preconditions:
+      - sh: test -r "{{.KEYSTORE}}" && test -r "{{.PASSWORD_FILE}}"
+        msg: "release signing key missing: set GK_ANDROID_KEYSTORE and GK_ANDROID_KEYSTORE_PASSWORD_FILE, or create {{.KEYSTORE}} and {{.PASSWORD_FILE}}"
+    cmds:
+      - GK_ANDROID_KEYSTORE="{{.KEYSTORE}}" GK_ANDROID_KEYSTORE_PASSWORD_FILE="{{.PASSWORD_FILE}}" nix-shell --run './gradlew --no-daemon assembleRelease'
+      - nix-shell --run '"$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs app/build/outputs/apk/release/app-release.apk'
   ci:
     cmds:
       - task: vet

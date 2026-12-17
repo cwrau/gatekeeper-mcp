@@ -2,6 +2,9 @@ plugins {
     id("com.android.application")
 }
 
+val releaseKeystore = providers.environmentVariable("GK_ANDROID_KEYSTORE").orNull
+val releasePasswordFile = providers.environmentVariable("GK_ANDROID_KEYSTORE_PASSWORD_FILE").orNull
+
 android {
     namespace = "de.cwrau.gatekeeper"
     compileSdk = 36
@@ -15,6 +18,18 @@ android {
         versionName = "0.1.0"
     }
 
+    signingConfigs {
+        if (releaseKeystore != null && releasePasswordFile != null) {
+            create("release") {
+                val password = file(releasePasswordFile).readText().trim()
+                storeFile = file(releaseKeystore)
+                storePassword = password
+                keyAlias = "gatekeeper"
+                keyPassword = password
+            }
+        }
+    }
+
     buildTypes {
         debug {
             applicationIdSuffix = ".debug"
@@ -23,6 +38,7 @@ android {
         release {
             isMinifyEnabled = false
             buildConfigField("boolean", "ALLOW_CONNECT_OVERRIDE", "false")
+            signingConfig = signingConfigs.findByName("release")
         }
     }
 
