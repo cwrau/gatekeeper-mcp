@@ -5,6 +5,7 @@ import com.google.crypto.tink.subtle.Ed25519Verify
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -163,6 +164,23 @@ class ClientTest {
                 assertTrue(failed.get(5, java.util.concurrent.TimeUnit.SECONDS) != null)
             }
             assertThrows(java.io.InterruptedIOException::class.java) { t.execute("GET", "http://127.0.0.1:${srv.localPort}/", emptyMap(), null) }
+        }
+    }
+
+    @Test
+    fun typedCodeIsTheSamePayloadAsTheQrCode() {
+        val json = """{"v":1,"origin":"https://gate.example.com","name":"phone","token":"${"ab".repeat(32)}","server_key_sha256":"e448619d${"0".repeat(50)}94e2eb"}"""
+        val code = "gk1:" + Base64.getUrlEncoder().withoutPadding().encodeToString(json.toByteArray())
+        assertEquals(EnrollPayload.parse(json), EnrollPayload.parse(code))
+        assertEquals(EnrollPayload.parse(json), EnrollPayload.parse("  $code\n"))
+        assertEquals("e448619d…94e2eb", EnrollPayload.parse(code).serverKeyShort)
+        for (bad in listOf("gk1:", "gk1:!!!", "gk2:" + code.removePrefix("gk1:"), "gk1:" + Base64.getUrlEncoder().withoutPadding().encodeToString("""{"v":1}""".toByteArray()))) {
+            assertThrows(bad, Exception::class.java) { EnrollPayload.parse(bad) }
+        }
+        val cut = "gk1:" + Base64.getUrlEncoder().withoutPadding().encodeToString(json.dropLast(3).toByteArray())
+        for (bad in listOf(cut, json.dropLast(3), json.replace("\"v\":1", "\"v\":\"${"ab".repeat(32)}\""))) {
+            val e = assertThrows(bad, IllegalArgumentException::class.java) { EnrollPayload.parse(bad) }
+            assertFalse(e.message ?: "", (e.message ?: "").contains("abab"))
         }
     }
 

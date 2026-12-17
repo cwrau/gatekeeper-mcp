@@ -8,10 +8,13 @@ import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.text.InputFilter
+import android.text.InputType
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -133,6 +136,7 @@ class MainActivity : Activity() {
         val offer = pendingEnroll
         if (offer != null) {
             content.addView(text(getString(R.string.enroll_offer, offer.name, URI(offer.origin).host)))
+            content.addView(text(getString(R.string.enroll_server_key, offer.serverKeyShort)))
             content.addView(button(getString(R.string.enroll_confirm)) { enroll(offer) })
             content.addView(button(getString(R.string.cancel)) {
                 pendingEnroll = null
@@ -143,6 +147,23 @@ class MainActivity : Activity() {
         if (!prefs.enrolled) {
             content.addView(text(getString(R.string.not_enrolled_hint)))
             content.addView(button(getString(R.string.scan)) { scan() })
+            content.addView(text(getString(R.string.enter_code_hint)))
+            val field = EditText(this).apply {
+                hint = getString(R.string.enter_code_field)
+                contentDescription = getString(R.string.enter_code_field)
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+                isSingleLine = true
+                filters = arrayOf(InputFilter.LengthFilter(EnrollPayload.MAX_INPUT))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            }
+            content.addView(field)
+            content.addView(button(getString(R.string.enter_code_continue)) {
+                val code = field.text.toString()
+                field.text.clear()
+                offerEnrollment(code)
+                render()
+            })
             return
         }
         content.addView(text(getString(R.string.enrolled_as, prefs.name, URI(prefs.origin).host)))
@@ -217,7 +238,7 @@ class MainActivity : Activity() {
     private fun offerEnrollment(text: String) {
         pendingEnroll = try {
             EnrollPayload.parse(text)
-        } catch (e: Exception) {
+        } catch (e: IllegalArgumentException) {
             status.text = getString(R.string.bad_code, e.message ?: "")
             null
         }
