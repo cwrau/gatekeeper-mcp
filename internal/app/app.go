@@ -29,6 +29,7 @@ import (
 	"github.com/cwrau/gatekeeper-mcp/internal/approval"
 	"github.com/cwrau/gatekeeper-mcp/internal/audit"
 	"github.com/cwrau/gatekeeper-mcp/internal/browserrelay"
+	"github.com/cwrau/gatekeeper-mcp/internal/devices"
 	"github.com/cwrau/gatekeeper-mcp/internal/forge"
 	"github.com/cwrau/gatekeeper-mcp/internal/gate"
 	"github.com/cwrau/gatekeeper-mcp/internal/gitexec"
@@ -92,6 +93,7 @@ type Options struct {
 	// before they are canceled (zero: 10 s).
 	ShutdownTimeout time.Duration
 	BrowserOpen     func(ctx context.Context, argv []string, url string) error
+	DevicePush      devices.Pusher
 }
 
 // Run serves with the production defaults until ctx is canceled. SIGHUP
@@ -113,6 +115,7 @@ type app struct {
 	scratch  *scratch.Manager
 	web      *web.Server
 	relay    *browserrelay.Relay
+	devices  *devices.Service
 
 	alertSem chan struct{}
 	bgMu     sync.Mutex
@@ -252,6 +255,15 @@ func RunWith(ctx context.Context, o Options) (err error) {
 		return errors.Join(fmt.Errorf("listen admin: %w", err), closeListeners())
 	}
 	lns = append(lns, adminLn)
+	push := o.DevicePush
+	if push == nil {
+		push = devices.NewWebPush()
+	}
+	a.devices = devices.New(devices.Options{
+		Store: a.sessions, Relay: a.deviceRelay, Origin: cfg.Web.Origin, Audit: al, Push: push,
+		ClientIPHeader: cfg.Approval.ClientIPHeader,
+	})
+	defer a.devices.Stop()
 	relay, err := a.startBrowserRelay(cfg, al)
 	if err != nil {
 		return errors.Join(err, closeListeners())
@@ -275,6 +287,7 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	a.web, err = web.New(web.Config{
 		Origin: cfg.Web.Origin, SessionIdle: cfg.Web.SessionIdle, SessionMax: cfg.Web.SessionMax,
 		ClientIPHeader: cfg.Approval.ClientIPHeader, RateLimit: int(cfg.Approval.RateLimit), ActionDetail: a.actionDetail,
+		Devices: a.devices,
 	}, a.mgr, a.sessions)
 	if err != nil {
 		return errors.Join(fmt.Errorf("web listener: %w", err), closeListeners())
@@ -409,6 +422,7 @@ func (a *app) adminAPI(roots, trees []string) *admin.API {
 		Sessions: a.sessions, Approvals: a.mgr, ForbiddenRoots: roots, ForbiddenTrees: trees,
 		DynamicForbidden: a.dynamicForbidden, OnRevoke: a.onRevoke, OnUpstreamsSet: a.onUpstreamsSet,
 		PruneHostScratch: a.pruneHostScratch, ApprovalURL: a.approvalURL, ActionURL: a.actionURL, Web: a.web,
+		Devices: a.devices,
 	}
 }
 

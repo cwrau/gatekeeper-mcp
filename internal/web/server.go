@@ -39,6 +39,7 @@ const (
 	limiterWindow  = time.Minute
 	idLen          = 12
 	enrollIDLen    = 64
+	devicePrefix   = "/device/v1/"
 )
 
 var (
@@ -63,6 +64,7 @@ type Config struct {
 	ClientIPHeader string
 	RateLimit      int
 	ActionDetail   func(id string) (link, note string)
+	Devices        http.Handler
 }
 
 type webSession struct {
@@ -288,6 +290,8 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, p string) {
 		}
 	case strings.HasPrefix(p, "/act/") && validApprovalID(p[len("/act/"):]) && get:
 		s.serveAction(w, r, p[len("/act/"):])
+	case strings.HasPrefix(p, devicePrefix) && s.cfg.Devices != nil:
+		s.cfg.Devices.ServeHTTP(w, r)
 	case strings.HasPrefix(p, "/enroll/"):
 		s.routeEnroll(w, r, strings.TrimPrefix(p, "/enroll/"), get, post)
 	default:

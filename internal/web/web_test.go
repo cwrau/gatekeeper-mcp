@@ -991,3 +991,31 @@ func TestActionPageShowsDetail(t *testing.T) {
 		t.Fatalf("inbox leaks the link: %q", inbox.body)
 	}
 }
+
+func TestDeviceRoutesOnlyOnThePublicHost(t *testing.T) {
+	var hits []string
+	dev := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits = append(hits, r.URL.Path)
+		w.WriteHeader(http.StatusTeapot)
+	})
+	e := newEnv(t, func(c *Config) { c.Devices = dev })
+	b := e.browser()
+	if r := b.get("/device/v1/queue"); r.code != http.StatusTeapot || r.header.Get("Strict-Transport-Security") == "" {
+		t.Fatalf("public host: %d %v", r.code, r.header)
+	}
+	lb := e.browser()
+	lb.host = loopHost
+	if r := lb.get("/device/v1/queue"); r.code != 404 {
+		t.Fatalf("loopback host: %d", r.code)
+	}
+	if r := b.get("/device/v1/../v1/queue"); r.code != 404 {
+		t.Fatalf("unclean path: %d", r.code)
+	}
+	if len(hits) != 1 || hits[0] != "/device/v1/queue" {
+		t.Fatalf("hits %v", hits)
+	}
+	plain := newEnv(t)
+	if r := plain.browser().get("/device/v1/queue"); r.code != 404 {
+		t.Fatalf("without devices: %d", r.code)
+	}
+}
