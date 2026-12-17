@@ -197,6 +197,9 @@ func (OSRunner) Run(ctx context.Context, dir string, env []string, name string, 
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	}
+	if in, ok := ctx.Value(stdinKey{}).([]byte); ok {
+		cmd.Stdin = bytes.NewReader(in)
+	}
 	var stdout, stderr capped
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err := cmd.Run()
@@ -674,11 +677,13 @@ func runShadow(ctx context.Context, r Runner, repo Repo, commit, hooks bool, nam
 
 	// Everything from the first look at the repo to the check after git exited runs under the
 	// per-repository lock.
-	unlock, err := lockRepo(ctx, repo.CommonDir)
-	if err != nil {
-		return Result{}, err
+	if held, _ := ctx.Value(heldRepoLock{}).(string); held == "" || held != filepath.Clean(repo.CommonDir) {
+		unlock, err := lockRepo(ctx, repo.CommonDir)
+		if err != nil {
+			return Result{}, err
+		}
+		defer unlock()
 	}
-	defer unlock()
 	if err := repo.checkResolved(); err != nil {
 		return Result{}, err
 	}

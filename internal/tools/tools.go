@@ -658,7 +658,7 @@ func (d *Deps) GitCommit(ctx context.Context, sess session.Session, in CommitInp
 		Action: a,
 		Desc:   approval.Desc{Tool: tool, Facts: withPolicy(map[string]string{"repo": rc.repo.WorkTree, "message": in.Message}, cfg.Evaluate(a))},
 		Run: func(ctx context.Context) (gate.Output, error) {
-			res, err := d.commit(ctx, rc.repo, in.Message, signer.RunOptions{Ctx: phonesign.Context{Repo: rc.repo.WorkTree, Session: sess.Label, Host: sess.Host}})
+			res, err := d.commit(ctx, rc.repo, in.Message, signer.RunOptions{Ctx: phonesign.Context{Repo: rc.repo.WorkTree, Session: sess.Label, Host: sess.Host, ChangesOf: d.changesOf(rc.repo, gitexec.ChangesOpts{DuringSigning: true, Verify: true})}})
 			return toOutput(res), err
 		},
 	})

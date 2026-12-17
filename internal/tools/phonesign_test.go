@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -164,6 +165,9 @@ func TestGitCommitSignedOnThePhoneWhenTheCardIsMissing(t *testing.T) {
 	if v := phone.views[0]; v.Repo == "" || v.Session != f.sess.Label || len(v.Entries) != 1 || v.Entries[0].Message != "feat: b\n" {
 		t.Fatalf("request %+v", v)
 	}
+	if ch := phone.views[0].Entries[0].Changes; ch == nil || ch.FileCount != 1 || len(ch.Files) != 1 || ch.Files[0].Path != "b" || ch.Files[0].Added != 1 {
+		t.Fatalf("changes %+v", ch)
+	}
 	if open := reg.Open(); len(open) != 0 {
 		t.Fatalf("open actions after the signature %+v", open)
 	}
@@ -187,13 +191,42 @@ func TestGitCommitPhoneRefusalFailsTheCommit(t *testing.T) {
 	}
 }
 
+func TestRemotePushListsTheChangedFilesOfThePhoneBatch(t *testing.T) {
+	p := newPushFx(t, 0)
+	p.commit(t, "feat: one", map[string]string{"a.txt": "1\n"})
+	tip := p.commit(t, "feat: two", map[string]string{"b.txt": "2\n"})
+	p.upload(t)
+	svc := phonesign.New(phonesign.Options{})
+	t.Cleanup(svc.Stop)
+	p.deps.Phone = svc
+	before := len(p.subs())
+	res := p.mustPush(t, tip)
+	if len(res.Resigned) != 2 {
+		t.Fatalf("%+v", res)
+	}
+	diffs := 0
+	for _, s := range p.subs()[before:] {
+		if s == "diff-tree" {
+			diffs++
+		}
+	}
+	if diffs < 2 {
+		t.Fatalf("changed files listed %d times for 2 re-signed commits: %v", diffs, p.subs()[before:])
+	}
+}
+
 func TestPhoneBatchFromPlan(t *testing.T) {
 	svc := phonesign.New(phonesign.Options{})
 	j := &pushJob{d: &Deps{Phone: svc}}
 	c1 := scratch.PlanCommit{SHA: headA, Tree: "4b825dc642cb6eb9a060e54bf8d69288fbee4904", Parents: []string{headB}, Message: []byte("one\n"), AuthorName: "A", AuthorEmail: "a@example.com", AuthorDate: "1 +0000", Recreate: true}
 	c2 := scratch.PlanCommit{SHA: "3333333333333333333333333333333333333333", Tree: c1.Tree, Parents: []string{headB}, Message: []byte("kept\n")}
 	c3 := scratch.PlanCommit{SHA: "4444444444444444444444444444444444444444", Tree: c1.Tree, Parents: []string{headA, c2.SHA}, Message: []byte("merge\n"), AuthorName: "A", AuthorEmail: "a@example.com", AuthorDate: "2 +0000", Recreate: true}
-	b, index, err := j.phoneBatch(scratch.Plan{Commits: []scratch.PlanCommit{c1, c2, c3}, Recreated: 2})
+	var diffs [][2]string
+	pc := phonesign.Context{ChangesOf: func(_ context.Context, from, to string) (phonesign.Changes, error) {
+		diffs = append(diffs, [2]string{from, to})
+		return phonesign.Changes{Files: []phonesign.FileChange{{Path: "f", Added: 1}}, FileCount: 1, Added: 1}, nil
+	}}
+	b, index, err := j.phoneBatch(bg(), pc, scratch.Plan{Commits: []scratch.PlanCommit{c1, c2, c3}, Recreated: 2})
 	if err != nil || b == nil {
 		t.Fatalf("batch %v %v", b, err)
 	}
@@ -201,7 +234,10 @@ func TestPhoneBatchFromPlan(t *testing.T) {
 	if index[headA] != 0 || index[c3.SHA] != 1 || len(index) != 2 {
 		t.Fatalf("index %v", index)
 	}
-	if b, _, err := (&pushJob{d: &Deps{}}).phoneBatch(scratch.Plan{Commits: []scratch.PlanCommit{c1}, Recreated: 1}); b != nil || err != nil {
+	if want := [][2]string{{headB, c1.Tree}, {c1.Tree, c3.Tree}}; !slices.Equal(diffs, want) {
+		t.Fatalf("diffs %v, want %v", diffs, want)
+	}
+	if b, _, err := (&pushJob{d: &Deps{}}).phoneBatch(bg(), pc, scratch.Plan{Commits: []scratch.PlanCommit{c1}, Recreated: 1}); b != nil || err != nil {
 		t.Fatalf("without phone signing: %v %v", b, err)
 	}
 }

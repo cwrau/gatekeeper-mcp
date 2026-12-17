@@ -602,7 +602,7 @@ func (d *Deps) runRemoteCommit(ctx context.Context, cfg *policy.Config, sess ses
 		HostHooks: hooks, RepoConfigAllow: cfg.RepoConfigAllow, MappedRoots: mapped,
 		AttrSource: emptyTreeID(len(in.Tree)),
 	}
-	res, err := d.commit(ctx, gr, in.Message, signer.RunOptions{Ctx: phonesign.Context{Repo: remote.Display(in.RepoURL), Session: sess.Label, Host: sess.Host}})
+	res, err := d.commit(ctx, gr, in.Message, signer.RunOptions{Ctx: phonesign.Context{Repo: remote.Display(in.RepoURL), Session: sess.Label, Host: sess.Host, ChangesOf: d.changesOf(gr, gitexec.ChangesOpts{DuringSigning: true})}})
 	if err != nil {
 		return CommitResult{}, signFailure(msgCommitFailed, err)
 	}

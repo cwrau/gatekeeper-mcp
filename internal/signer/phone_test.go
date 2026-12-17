@@ -130,7 +130,7 @@ func TestPhoneBatchEntryIsPassed(t *testing.T) {
 	p := &fakePhone{res: phonesign.Result{Armor: "A", Status: "S"}}
 	g, h := phoneGuard(p)
 	svc := phonesign.New(phonesign.Options{})
-	b, err := svc.NewBatch(phonesign.Context{Repo: "r"}, []phonesign.Entry{{Tree: "4b825dc642cb6eb9a060e54bf8d69288fbee4904", Author: "a", Message: "m"}})
+	b, err := svc.NewBatch(context.Background(), phonesign.Context{Repo: "r"}, []phonesign.Entry{{Tree: "4b825dc642cb6eb9a060e54bf8d69288fbee4904", Author: "a", Message: "m"}})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -23,6 +23,7 @@ const (
 	MaxPayload     = 40 << 10
 	MaxBatch       = 50
 	MaxOpen        = 2
+	MaxFiles       = 100
 	DefaultTimeout = 5 * time.Minute
 	idBytes        = 6
 	maxReason      = 200
@@ -62,9 +63,10 @@ type Options struct {
 }
 
 type Context struct {
-	Repo    string
-	Session string
-	Host    string
+	Repo      string
+	Session   string
+	Host      string
+	ChangesOf func(ctx context.Context, from, to string) (Changes, error)
 }
 
 type Call struct {
@@ -224,16 +226,47 @@ func validEntry(e Entry, i int) error {
 	return nil
 }
 
-func (s *Service) NewBatch(c Context, entries []Entry) (*Batch, error) {
+func (c Context) changes(ctx context.Context, from, to string) (*Changes, error) {
+	if c.ChangesOf == nil {
+		return nil, nil
+	}
+	ch, err := c.ChangesOf(ctx, from, to)
+	if err != nil {
+		return nil, fmt.Errorf("listing the changed files: %w", err)
+	}
+	if len(ch.Files) > MaxFiles {
+		ch.Files = ch.Files[:MaxFiles]
+	}
+	if ch.Files == nil {
+		ch.Files = []FileChange{}
+	}
+	return &ch, nil
+}
+
+func (s *Service) NewBatch(ctx context.Context, c Context, entries []Entry) (*Batch, error) {
 	if len(entries) == 0 || len(entries) > MaxBatch {
 		return nil, fmt.Errorf("a batch has 1 to %d entries", MaxBatch)
 	}
+	out := make([]Entry, len(entries))
 	for i, e := range entries {
 		if err := validEntry(e, i); err != nil {
 			return nil, err
 		}
+		from := ""
+		if len(e.Parents) > 0 {
+			from = e.Parents[0].SHA
+			if p := e.Parents[0].Entry; p != nil {
+				from = entries[*p].Tree
+			}
+		}
+		ch, err := c.changes(ctx, from, e.Tree)
+		if err != nil {
+			return nil, fmt.Errorf("entry %d: %w", i, err)
+		}
+		e.Changes = ch
+		out[i] = e
 	}
-	return &Batch{s: s, ctx: c, entries: entries, signed: map[int]string{}}, nil
+	return &Batch{s: s, ctx: c, entries: out, signed: map[int]string{}}, nil
 }
 
 func (b *Batch) Done(index int, id string) {
@@ -304,8 +337,18 @@ func (s *Service) Sign(ctx context.Context, call Call) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
+	single := entryOf(c)
+	if call.Batch == nil {
+		from := ""
+		if len(c.Parents) > 0 {
+			from = c.Parents[0]
+		}
+		if single.Changes, err = call.Ctx.changes(ctx, from, c.Tree); err != nil {
+			return Result{}, err
+		}
+	}
 	s.mu.Lock()
-	cur, r, err := s.enqueueLocked(call, c, keys)
+	cur, r, err := s.enqueueLocked(call, c, single, keys)
 	s.mu.Unlock()
 	if err != nil {
 		return Result{}, err
@@ -327,7 +370,7 @@ func (s *Service) Sign(ctx context.Context, call Call) (Result, error) {
 	return out.res, out.err
 }
 
-func (s *Service) enqueueLocked(call Call, c Commit, keys []pgpsig.Key) (*current, *request, error) {
+func (s *Service) enqueueLocked(call Call, c Commit, single Entry, keys []pgpsig.Key) (*current, *request, error) {
 	if s.stopped {
 		return nil, nil, ErrStopped
 	}
@@ -363,7 +406,7 @@ func (s *Service) enqueueLocked(call Call, c Commit, keys []pgpsig.Key) (*curren
 		b.req = r
 	} else {
 		cur.index = 0
-		r.entries = []Entry{entryOf(c)}
+		r.entries = []Entry{single}
 	}
 	if s.o.Actions != nil {
 		name := r.ctx.Repo

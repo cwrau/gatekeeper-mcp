@@ -24,11 +24,27 @@ type Parent struct {
 	Entry *int   `json:"entry,omitempty"`
 }
 
+type FileChange struct {
+	Path    string `json:"path"`
+	Added   int    `json:"added"`
+	Removed int    `json:"removed"`
+	Binary  bool   `json:"binary,omitempty"`
+}
+
+type Changes struct {
+	Files     []FileChange `json:"files"`
+	FileCount int          `json:"file_count"`
+	Added     int          `json:"added"`
+	Removed   int          `json:"removed"`
+	Truncated bool         `json:"truncated,omitempty"`
+}
+
 type Entry struct {
 	Tree    string   `json:"tree"`
 	Parents []Parent `json:"parents"`
 	Author  string   `json:"author"`
 	Message string   `json:"message"`
+	Changes *Changes `json:"changes,omitempty"`
 }
 
 func objectID(s string) bool {

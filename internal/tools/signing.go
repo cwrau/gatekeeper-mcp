@@ -6,6 +6,7 @@ import (
 
 	"github.com/cwrau/gatekeeper-mcp/internal/actions"
 	"github.com/cwrau/gatekeeper-mcp/internal/gitexec"
+	"github.com/cwrau/gatekeeper-mcp/internal/phonesign"
 	"github.com/cwrau/gatekeeper-mcp/internal/signer"
 )
 
@@ -32,6 +33,20 @@ func (d *Deps) commit(ctx context.Context, repo gitexec.Repo, message string, o 
 		}
 	}
 	return res, err
+}
+
+func (d *Deps) changesOf(repo gitexec.Repo, o gitexec.ChangesOpts) func(context.Context, string, string) (phonesign.Changes, error) {
+	return func(ctx context.Context, from, to string) (phonesign.Changes, error) {
+		c, err := gitexec.ChangedFiles(ctx, d.Git, repo, from, to, phonesign.MaxFiles, o)
+		if err != nil {
+			return phonesign.Changes{}, err
+		}
+		out := phonesign.Changes{FileCount: c.FileCount, Added: c.Added, Removed: c.Removed, Truncated: c.Truncated, Files: make([]phonesign.FileChange, len(c.Files))}
+		for i, f := range c.Files {
+			out.Files[i] = phonesign.FileChange{Path: f.Path, Added: f.Added, Removed: f.Removed, Binary: f.Binary}
+		}
+		return out, nil
+	}
 }
 
 func (d *Deps) commitTree(ctx context.Context, repo gitexec.Repo, in gitexec.CommitTreeInput, o signer.RunOptions) (string, error) {

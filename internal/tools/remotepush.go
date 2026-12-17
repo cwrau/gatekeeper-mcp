@@ -603,7 +603,7 @@ func (j *pushJob) resign(ctx context.Context, plan scratch.Plan, audit map[strin
 	mapping := map[string]string{}
 	var out []hostproto.ResignedCommit
 	var total int
-	batch, index, err := j.phoneBatch(plan)
+	batch, index, err := j.phoneBatch(ctx, j.phoneContext(), plan)
 	if err != nil {
 		return nil, nil, public(msgResignFailed, err)
 	}
@@ -666,10 +666,10 @@ func (j *pushJob) resign(ctx context.Context, plan scratch.Plan, audit map[strin
 }
 
 func (j *pushJob) phoneContext() phonesign.Context {
-	return phonesign.Context{Repo: remote.Display(j.in.RepoURL), Session: j.sess.Label, Host: j.sess.Host}
+	return phonesign.Context{Repo: remote.Display(j.in.RepoURL), Session: j.sess.Label, Host: j.sess.Host, ChangesOf: j.d.changesOf(j.gr, gitexec.ChangesOpts{})}
 }
 
-func (j *pushJob) phoneBatch(plan scratch.Plan) (*phonesign.Batch, map[string]int, error) {
+func (j *pushJob) phoneBatch(ctx context.Context, pc phonesign.Context, plan scratch.Plan) (*phonesign.Batch, map[string]int, error) {
 	if j.d.Phone == nil || plan.Recreated == 0 {
 		return nil, nil, nil
 	}
@@ -690,7 +690,7 @@ func (j *pushJob) phoneBatch(plan scratch.Plan) (*phonesign.Batch, map[string]in
 		index[c.SHA] = len(entries)
 		entries = append(entries, phonesign.Entry{Tree: c.Tree, Parents: parents, Author: authorLine(c), Message: string(c.Message)})
 	}
-	b, err := j.d.Phone.NewBatch(j.phoneContext(), entries)
+	b, err := j.d.Phone.NewBatch(ctx, pc, entries)
 	if err != nil {
 		return nil, nil, err
 	}

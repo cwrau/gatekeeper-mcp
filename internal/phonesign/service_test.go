@@ -7,6 +7,8 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -303,7 +305,7 @@ func chain(t *testing.T) ([]Entry, func(i int, parent string) []byte) {
 func TestBatchSignsChainAfterOneConfirmation(t *testing.T) {
 	f := newFixture(t)
 	entries, mk := chain(t)
-	b, err := f.s.NewBatch(Context{Repo: "example/repo"}, entries)
+	b, err := f.s.NewBatch(context.Background(), Context{Repo: "example/repo"}, entries)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -346,7 +348,7 @@ func TestBatchSignsChainAfterOneConfirmation(t *testing.T) {
 func TestBatchRefusesPayloadOffTheConfirmedList(t *testing.T) {
 	f := newFixture(t)
 	entries, mk := chain(t)
-	b, _ := f.s.NewBatch(Context{}, entries)
+	b, _ := f.s.NewBatch(context.Background(), Context{}, entries)
 	defer b.Close()
 	if _, err := f.s.Sign(context.Background(), Call{KeyArg: "card", Payload: mk(1, parentA), Batch: b, Index: 0}); err == nil || errors.Is(err, ErrNotApplicable) {
 		t.Fatalf("other message: err = %v", err)
@@ -359,7 +361,7 @@ func TestBatchRefusesPayloadOffTheConfirmedList(t *testing.T) {
 func TestBatchStartingAfterGPGSignedEntries(t *testing.T) {
 	f := newFixture(t)
 	entries, mk := chain(t)
-	b, _ := f.s.NewBatch(Context{}, entries)
+	b, _ := f.s.NewBatch(context.Background(), Context{}, entries)
 	defer b.Close()
 	b.Done(0, parentB)
 	p := mk(1, parentB)
@@ -379,7 +381,7 @@ func TestBatchStartingAfterGPGSignedEntries(t *testing.T) {
 func TestBatchCloseEndsTheRequest(t *testing.T) {
 	f := newFixture(t)
 	entries, mk := chain(t)
-	b, _ := f.s.NewBatch(Context{}, entries)
+	b, _ := f.s.NewBatch(context.Background(), Context{}, entries)
 	p := mk(0, parentA)
 	ch := f.start(Call{KeyArg: "card", Payload: p, Batch: b, Index: 0})
 	v := f.waitPending(t, 0)
@@ -408,7 +410,7 @@ func TestNewBatchValidation(t *testing.T) {
 		"both kinds": {{Tree: treeA, Parents: []Parent{{SHA: parentA, Entry: &self}}, Author: author, Message: "m"}},
 		"no author":  {{Tree: treeA, Message: "m"}},
 	} {
-		if _, err := f.s.NewBatch(Context{}, entries); err == nil {
+		if _, err := f.s.NewBatch(context.Background(), Context{}, entries); err == nil {
 			t.Errorf("%s accepted", name)
 		}
 	}
@@ -416,7 +418,7 @@ func TestNewBatchValidation(t *testing.T) {
 	for i := range many {
 		many[i] = Entry{Tree: treeA, Author: author, Message: "m"}
 	}
-	if _, err := f.s.NewBatch(Context{}, many); err == nil {
+	if _, err := f.s.NewBatch(context.Background(), Context{}, many); err == nil {
 		t.Error("oversized batch accepted")
 	}
 }
@@ -424,7 +426,7 @@ func TestNewBatchValidation(t *testing.T) {
 func TestDeviceRevokedCancelsItsRequests(t *testing.T) {
 	f := newFixture(t)
 	entries, mk := chain(t)
-	b, _ := f.s.NewBatch(Context{}, entries)
+	b, _ := f.s.NewBatch(context.Background(), Context{}, entries)
 	defer b.Close()
 	p := mk(0, parentA)
 	ch := f.start(Call{KeyArg: "card", Payload: p, Batch: b, Index: 0})
@@ -443,4 +445,106 @@ func TestDeviceRevokedCancelsItsRequests(t *testing.T) {
 	if len(f.s.Pending()) != 0 {
 		t.Fatal("request of a revoked device still pending")
 	}
+}
+
+type diffRecorder struct {
+	mu    sync.Mutex
+	calls [][2]string
+	files int
+	err   error
+}
+
+func (d *diffRecorder) changesOf(_ context.Context, from, to string) (Changes, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.calls = append(d.calls, [2]string{from, to})
+	if d.err != nil {
+		return Changes{}, d.err
+	}
+	c := Changes{FileCount: d.files}
+	for i := range d.files {
+		c.Files = append(c.Files, FileChange{Path: "f" + strconv.Itoa(i), Added: 1})
+		c.Added++
+	}
+	return c, nil
+}
+
+func TestSingleCommitShowsItsChangedFiles(t *testing.T) {
+	f := newFixture(t)
+	d := &diffRecorder{files: MaxFiles + 5}
+	p := payload(treeA, []string{parentA, parentB}, "", "merge\n")
+	ch := f.start(Call{KeyArg: "card", Payload: p, Ctx: Context{ChangesOf: d.changesOf}})
+	v := f.waitPending(t, 0)
+	c := v.Entries[0].Changes
+	if c == nil || len(c.Files) != MaxFiles || c.FileCount != MaxFiles+5 || c.Added != MaxFiles+5 {
+		t.Fatalf("changes %+v", c)
+	}
+	if want := [][2]string{{parentA, treeA}}; !slices.Equal(d.calls, want) {
+		t.Fatalf("diffs %v, want %v", d.calls, want)
+	}
+	if err := f.s.Refuse(v.ID, "phone", ""); err != nil {
+		t.Fatal(err)
+	}
+	<-ch
+}
+
+func TestRootCommitAndEmptyChanges(t *testing.T) {
+	f := newFixture(t)
+	d := &diffRecorder{}
+	ch := f.start(Call{KeyArg: "card", Payload: payload(treeA, nil, "", "root\n"), Ctx: Context{ChangesOf: d.changesOf}})
+	v := f.waitPending(t, 0)
+	if c := v.Entries[0].Changes; c == nil || c.Files == nil || c.FileCount != 0 {
+		t.Fatalf("changes %+v", c)
+	}
+	if want := [][2]string{{"", treeA}}; !slices.Equal(d.calls, want) {
+		t.Fatalf("diffs %v, want %v", d.calls, want)
+	}
+	if err := f.s.Refuse(v.ID, "phone", ""); err != nil {
+		t.Fatal(err)
+	}
+	<-ch
+}
+
+func TestChangesFailureFailsTheSignature(t *testing.T) {
+	f := newFixture(t)
+	d := &diffRecorder{err: errors.New("boom")}
+	if _, err := f.s.Sign(context.Background(), Call{KeyArg: "card", Payload: payload(treeA, []string{parentA}, "", "m\n"), Ctx: Context{ChangesOf: d.changesOf}}); err == nil || !strings.Contains(err.Error(), "changed files") {
+		t.Fatalf("err = %v", err)
+	}
+	if len(f.s.Pending()) != 0 {
+		t.Fatal("request created without its changes")
+	}
+	entries, _ := chain(t)
+	if _, err := f.s.NewBatch(context.Background(), Context{ChangesOf: d.changesOf}, entries); err == nil {
+		t.Fatal("batch created without its changes")
+	}
+}
+
+func TestBatchEntriesShowTheirChangedFiles(t *testing.T) {
+	f := newFixture(t)
+	d := &diffRecorder{files: 1}
+	entries, mk := chain(t)
+	entries[1].Tree = treeB
+	b, err := f.s.NewBatch(context.Background(), Context{ChangesOf: d.changesOf}, entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if want := [][2]string{{parentA, treeA}, {treeA, treeB}, {treeB, treeA}}; !slices.Equal(d.calls, want) {
+		t.Fatalf("diffs %v, want %v", d.calls, want)
+	}
+	ch := f.start(Call{KeyArg: "card", Payload: mk(0, parentA), Batch: b, Index: 0})
+	v := f.waitPending(t, 0)
+	for i, e := range v.Entries {
+		if e.Changes == nil || e.Changes.FileCount != 1 || e.Changes.Files[0].Path != "f0" {
+			t.Fatalf("entry %d changes %+v", i, e.Changes)
+		}
+	}
+	if entries[0].Changes != nil {
+		t.Fatal("NewBatch changed the caller's entries")
+	}
+	if err := f.s.Refuse(v.ID, "phone", ""); err != nil {
+		t.Fatal(err)
+	}
+	<-ch
 }
