@@ -229,6 +229,16 @@ A tool reaches the helper only through its environment. These settings make `xdg
 - Leave out servers that drive a browser as their job (browser automation) and servers in containers (they reach neither the socket nor the host's loopback). A bridge in front of a server (for example `mcp-proxy`) must pass its environment to the child.
 - A server without the override behaves as before. A tool that opens a browser some other way (an absolute browser path, `gio open` directly, the desktop portal over D-Bus) is not captured, and without a display it may no longer open a browser at all: check each server's login path before adding the override.
 
+### Card and PIN for commit signing
+
+When a signing key lives on an OpenPGP card, a commit can fail because the card is not plugged in or its PIN is not cached. Gatekeeper turns that into a `card_missing` or `pin_needed` [human action](#human-actions) instead of leaving a PIN dialog waiting on an empty desk.
+
+- Every signing git run (`git_commit`, a remote host's commit, re-signing at a remote push) gets `PINENTRY_USER_DATA=gatekeeper:<handle>`, a random one-time handle for that run. gpg passes it through gpg-agent to the pinentry.
+- The pinentry wrapper is the gatekeeper binary under another name: `ln -s gatekeeper ~/.local/bin/gatekeeper-pinentry` (or `gatekeeper pinentry`), set as `pinentry-program` in `~/.gnupg/gpg-agent.conf`, then `gpgconf --reload gpg-agent`. For any caller without a gatekeeper handle (your own gpg, ssh with the card, a `PINENTRY_USER_DATA` of your own) it execs the real pinentry unchanged: `$GATEKEEPER_PINENTRY` (absolute path) if gpg-agent's environment has it, else `pinentry` on `PATH`, never itself. For a gatekeeper run it never opens a dialog: it asks gatekeeper over `$GATEKEEPER_PINENTRY_SOCKET`, else `$XDG_RUNTIME_DIR/gatekeeper/pinentry.sock` (`pinentry.sock` next to `listen.admin_socket`; 0600, same uid only on both ends), and answers cancel unless gatekeeper holds a PIN for that handle. Gatekeeper only hands a PIN to the handle it was registered for, once, for the card serial named in the prompt, within 60 seconds; nothing registers a PIN yet (the sealed PIN unlock from the app will). If the socket is not reachable the wrapper cancels.
+- After a failed signing run gatekeeper looks at what the wrapper saw for its handle: gpg-agent's "insert the card" prompt means `card_missing`, a PIN prompt means `pin_needed`. A failure without a prompt (a hook, a missing key) stays a plain failure. The call fails with the action's summary, for example `the OpenPGP card needs its PIN; the user was notified`. Both kinds share one deduplication key.
+- Without the wrapper (before it is set up, or removed) a missing PIN shows the normal pinentry on the laptop display. For openpgp signing (`gpg.format` unset or `openpgp`) gatekeeper points `gpg.openpgp.program` of its own signing runs at `gatekeeper-sign-helper` (link it like the others: `ln -s gatekeeper ~/.local/bin/gatekeeper-sign-helper`, found next to the binary or on `PATH`). The helper runs your configured program (`gpg.openpgp.program`, else `gpg.program`, else `gpg`) with the same arguments and stops it after 60 seconds, which then counts as `pin_needed`. Hooks are not bounded by it. Without the link gatekeeper logs a warning at start and gpg runs unbounded; ssh and x509 signing are never touched.
+- `gatekeeper card unlock` at the laptop makes one signature of a fixed payload with your normal pinentry, which fills the card's PIN cache. It signs with the connected card's signing key; with several cards connected, name the key with `-key FPR`.
+
 ### Web login with passkeys
 
 The web listener serves the login and the approval pages only on the host of `web.origin`. Any other `Host` header, the loopback address included, gets the same 404 as an unknown path; only `GET /healthz` and the secret links `/a/<uuid>` answer on every host. No route trusts the source address, so a local process that talks to the loopback port directly gets what an anonymous internet client gets.
@@ -636,6 +646,8 @@ ExecStart=%h/.local/bin/gatekeeper serve
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 ```
+
+Next to the binary, link the helpers it is also run as: `gatekeeper-sign-helper` (bounds gpg in signing runs) and `gatekeeper-pinentry` (the pinentry wrapper, used only once set in gpg-agent.conf); see [Card and PIN for commit signing](#card-and-pin-for-commit-signing).
 
 The unit deliberately has no `[Install]` section. Wiring it into boot (a `WantedBy=`, or a `Wants=` from one of your targets) is your choice.
 

@@ -1,0 +1,162 @@
+package pinunlock
+
+import (
+	"bufio"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net"
+	"os"
+	"sync"
+	"time"
+)
+
+const (
+	SocketEnv    = "GATEKEEPER_PINENTRY_SOCKET"
+	protoVersion = 1
+	connTimeout  = 10 * time.Second
+	maxRequest   = 4 << 10
+	maxConns     = 8
+	maxSerial    = 64
+
+	minAcceptPause = 5 * time.Millisecond
+	maxAcceptPause = time.Second
+)
+
+type request struct {
+	V      int    `json:"v"`
+	Handle string `json:"handle"`
+	Event  Event  `json:"event"`
+	Serial string `json:"serial,omitempty"`
+}
+
+type response struct {
+	PIN []byte `json:"pin,omitempty"`
+}
+
+type Answerer interface {
+	Answer(handle string, ev Event, serial string) []byte
+}
+
+type Server struct {
+	a     Answerer
+	peer  func(net.Conn) (pid, uid int, err error)
+	sem   chan struct{}
+	wg    sync.WaitGroup
+	mu    sync.Mutex
+	conns map[net.Conn]struct{}
+	done  bool
+}
+
+func NewServer(a Answerer) *Server {
+	return &Server{a: a, peer: peerCred, sem: make(chan struct{}, maxConns), conns: map[net.Conn]struct{}{}}
+}
+
+func (s *Server) Serve(ln net.Listener) error {
+	var pause time.Duration
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			s.mu.Lock()
+			done := s.done
+			s.mu.Unlock()
+			if done || errors.Is(err, net.ErrClosed) {
+				return nil
+			}
+			pause = min(max(2*pause, minAcceptPause), maxAcceptPause)
+			slog.Error("pinentry socket accept failed, retrying", "error", err, "pause", pause)
+			time.Sleep(pause)
+			continue
+		}
+		pause = 0
+		select {
+		case s.sem <- struct{}{}:
+		default:
+			slog.Warn("pinentry socket refused: too many connections")
+			_ = conn.Close()
+			continue
+		}
+		s.mu.Lock()
+		if s.done {
+			s.mu.Unlock()
+			<-s.sem
+			_ = conn.Close()
+			continue
+		}
+		s.conns[conn] = struct{}{}
+		s.wg.Add(1)
+		s.mu.Unlock()
+		go s.handle(conn)
+	}
+}
+
+func validRequest(req request) bool {
+	if req.V != protoVersion || !ValidHandle(req.Handle) || len(req.Serial) > maxSerial {
+		return false
+	}
+	switch req.Event {
+	case EventGetPIN, EventConfirm, EventTimeout:
+		return true
+	}
+	return false
+}
+
+func (s *Server) handle(conn net.Conn) {
+	defer s.wg.Done()
+	defer func() { <-s.sem }()
+	defer func() {
+		s.mu.Lock()
+		delete(s.conns, conn)
+		s.mu.Unlock()
+		_ = conn.Close()
+	}()
+	defer func() {
+		if p := recover(); p != nil {
+			slog.Error("pinentry socket handler panicked")
+		}
+	}()
+	_ = conn.SetDeadline(time.Now().Add(connTimeout))
+	_, uid, err := s.peer(conn)
+	if err != nil || uid != os.Getuid() {
+		return
+	}
+	line, err := bufio.NewReaderSize(conn, maxRequest).ReadSlice('\n')
+	if err != nil {
+		return
+	}
+	var req request
+	if err := json.Unmarshal(line, &req); err != nil || !validRequest(req) {
+		_, _ = conn.Write([]byte("{}\n"))
+		return
+	}
+	pin := s.a.Answer(req.Handle, req.Event, req.Serial)
+	slog.Info("pinentry wrapper asked", "event", req.Event, "serial", req.Serial, "answered", pin != nil)
+	_ = writeAnswer(conn, pin)
+}
+
+func writeAnswer(conn net.Conn, pin []byte) error {
+	defer clear(pin)
+	if pin == nil {
+		_, err := conn.Write([]byte("{}\n"))
+		return err
+	}
+	const head, tail = `{"pin":"`, "\"}\n"
+	buf := make([]byte, len(head)+base64.StdEncoding.EncodedLen(len(pin))+len(tail))
+	defer clear(buf)
+	copy(buf, head)
+	base64.StdEncoding.Encode(buf[len(head):], pin)
+	copy(buf[len(buf)-len(tail):], tail)
+	_, err := conn.Write(buf)
+	return err
+}
+
+func (s *Server) Close() {
+	s.mu.Lock()
+	s.done = true
+	for c := range s.conns {
+		_ = c.Close()
+	}
+	s.mu.Unlock()
+	s.wg.Wait()
+}

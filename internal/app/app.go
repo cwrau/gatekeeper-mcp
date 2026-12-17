@@ -280,6 +280,14 @@ func RunWith(ctx context.Context, o Options) (err error) {
 		}()
 	}
 
+	guard, closePinentry := a.startSigning(listen.AdminSocket)
+	defer func() {
+		if cerr := closePinentry(); cerr != nil {
+			err = errors.Join(err, fmt.Errorf("close pinentry socket: %w", cerr))
+		}
+	}()
+	deps.Signing = guard
+
 	// Before any git runs: leftovers of an earlier process are removed.
 	a.sweep()
 

@@ -1,0 +1,86 @@
+package app
+
+import (
+	"errors"
+	"log/slog"
+	"os"
+	"os/exec"
+	"path/filepath"
+
+	"github.com/cwrau/gatekeeper-mcp/internal/actions"
+	"github.com/cwrau/gatekeeper-mcp/internal/admin"
+	"github.com/cwrau/gatekeeper-mcp/internal/pinunlock"
+	"github.com/cwrau/gatekeeper-mcp/internal/signer"
+)
+
+func siblingExecutable(name string) string {
+	var candidates []string
+	if filepath.IsAbs(os.Args[0]) {
+		candidates = append(candidates, filepath.Join(filepath.Dir(os.Args[0]), name))
+	}
+	if p, err := exec.LookPath(name); err == nil && filepath.IsAbs(p) {
+		candidates = append(candidates, p)
+	}
+	if exe, err := os.Executable(); err == nil {
+		candidates = append(candidates, filepath.Join(filepath.Dir(exe), name))
+	}
+	for _, p := range candidates {
+		if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() && fi.Mode().Perm()&0o111 != 0 { //nolint:gosec // candidates are the binary's own directory and PATH, never request input
+			return p
+		}
+	}
+	return ""
+}
+
+func pinentrySocket(adminSocket string) string {
+	return filepath.Join(filepath.Dir(adminSocket), "pinentry.sock")
+}
+
+type signRaiser struct {
+	*actions.Registry
+	wake func(push bool)
+}
+
+func (s signRaiser) Raise(req actions.Request) (actions.Action, bool, error) {
+	a, created, err := s.Registry.Raise(req)
+	if err == nil && created && s.wake != nil {
+		go s.wake(!a.Quiet)
+	}
+	return a, created, err
+}
+
+type pinentryRunner struct {
+	server *pinunlock.Server
+	done   chan error
+	close  func() error
+}
+
+func (a *app) startSigning(adminSocket string) (*signer.Guard, func() error) {
+	handles := pinunlock.NewHandles()
+	helper := siblingExecutable(signer.HelperName)
+	if helper == "" {
+		slog.Warn("signing helper not found next to the binary: gpg runs without the 60 s bound (link it with ln -s gatekeeper " + signer.HelperName + ")")
+	}
+	guard := &signer.Guard{
+		Handles: handles, Actions: signRaiser{Registry: a.actions, wake: a.devices.Wake},
+		Helper: func() string { return helper },
+	}
+	sock := pinentrySocket(adminSocket)
+	ln, err := admin.Listen(sock)
+	if err != nil {
+		slog.Error("pinentry wrapper socket not available: card and PIN prompts of signing runs are cancelled without a human action", "socket", sock, "error", err)
+		return guard, func() error { return nil }
+	}
+	r := &pinentryRunner{server: pinunlock.NewServer(handles), done: make(chan error, 1)}
+	go func() { r.done <- r.server.Serve(ln) }()
+	r.close = func() error {
+		err := ln.Close()
+		r.server.Close()
+		if serr := <-r.done; serr != nil {
+			err = errors.Join(err, serr)
+		}
+		return err
+	}
+	slog.Info("pinentry wrapper socket listening", "socket", sock)
+	return guard, r.close
+}

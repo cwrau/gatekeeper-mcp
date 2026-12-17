@@ -600,9 +600,9 @@ func (d *Deps) runRemoteCommit(ctx context.Context, cfg *policy.Config, sess ses
 		HostHooks: hooks, RepoConfigAllow: cfg.RepoConfigAllow, MappedRoots: mapped,
 		AttrSource: emptyTreeID(len(in.Tree)),
 	}
-	res, err := gitexec.Commit(ctx, d.Git, gr, in.Message, d.Sign)
+	res, err := d.commit(ctx, gr, in.Message)
 	if err != nil {
-		return CommitResult{}, public(msgCommitFailed, err)
+		return CommitResult{}, signFailure(msgCommitFailed, err)
 	}
 	if res.ExitCode != 0 {
 		detail := fmt.Errorf("%w: exit %d: %s", gate.ErrExitCode, res.ExitCode, strings.TrimSpace(res.Stderr))
