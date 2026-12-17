@@ -31,7 +31,10 @@ type ctxKey struct{}
 // Option configures Handler.
 type Option func(*options)
 
-type options struct{ pool *upstream.Pool }
+type options struct {
+	pool   *upstream.Pool
+	notify *ToolNotifier
+}
 
 // WithUpstreams enables /mcp/<name> upstream endpoints backed by pool.
 func WithUpstreams(p *upstream.Pool) Option { return func(o *options) { o.pool = p } }
@@ -52,7 +55,10 @@ func Handler(d *tools.Deps, sessions *session.Store, opts ...Option) http.Handle
 	if deps.AllRoots == nil {
 		deps.AllRoots = func() []string { return HostRoots(sessions) }
 	}
-	px := &proxy{Upstreams: NewUpstreams(&deps, sessions, o.pool)}
+	if o.notify == nil {
+		o.notify = NewToolNotifier()
+	}
+	px := &proxy{Upstreams: NewUpstreams(&deps, sessions, o.pool), notify: o.notify}
 	sdk := mcp.NewStreamableHTTPHandler(serverFor(&deps, px), &mcp.StreamableHTTPOptions{
 		// The SDK's localhost check rejects a loopback connection carrying a
 		// non-localhost Host header, which is what the sandbox sends when it

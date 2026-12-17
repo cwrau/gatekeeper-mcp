@@ -96,6 +96,7 @@ type Config struct {
 	Audit      Auditor
 	HTTPClient *http.Client
 	Now        func() time.Time
+	OnLogin    func(resource string)
 }
 
 type Manager struct {
@@ -501,6 +502,9 @@ func (m *Manager) Callback(ctx context.Context, query url.Values, cookie string)
 	}
 	res, err := m.finish(ctx, f, query)
 	m.record(f, res, err)
+	if err == nil && m.cfg.OnLogin != nil {
+		m.cfg.OnLogin(f.up.URL)
+	}
 	return res, err
 }
 

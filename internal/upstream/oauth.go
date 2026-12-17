@@ -1,6 +1,7 @@
 package upstream
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -26,6 +27,11 @@ type OAuth interface {
 	Token(ctx context.Context, t OAuthTarget) (string, error)
 	Unauthorized(ctx context.Context, t OAuthTarget, used, wwwAuthenticate string) (string, error)
 	Rejected(ctx context.Context, t OAuthTarget, used string) error
+}
+
+type ToolWatcher interface {
+	UpstreamChanged(sessionID, name string)
+	UpstreamURLChanged(url string)
 }
 
 type ToolCache interface {
@@ -160,8 +166,16 @@ func (p *Pool) cacheTools(d Def, list []*mcp.Tool) {
 	if err != nil {
 		return
 	}
+	old, had, err := p.o.ToolCache.UpstreamTools(d.URL)
+	if err == nil && had && bytes.Equal(old, b) {
+		return
+	}
 	if err := p.o.ToolCache.PutUpstreamTools(d.URL, b); err != nil {
 		slog.Warn("caching the upstream tool list failed", "error", err)
+		return
+	}
+	if p.o.ToolWatcher != nil {
+		p.o.ToolWatcher.UpstreamURLChanged(d.URL)
 	}
 }
 

@@ -195,15 +195,17 @@ func (m *memAudit) Write(r audit.Record) error {
 }
 
 type env struct {
-	as      *fakeAS
-	gk      *httptest.Server
-	store   *session.Store
-	acts    *actions.Registry
-	audit   *memAudit
-	m       *Manager
-	now     time.Time
-	gkDown  atomic.Bool
-	failPut atomic.Bool
+	as       *fakeAS
+	gk       *httptest.Server
+	store    *session.Store
+	acts     *actions.Registry
+	audit    *memAudit
+	m        *Manager
+	now      time.Time
+	gkDown   atomic.Bool
+	failPut  atomic.Bool
+	logins   []string
+	loginsMu sync.Mutex
 }
 
 type failingStore struct {
@@ -246,6 +248,11 @@ func newEnv(t *testing.T) *env {
 	mgr, err = New(Config{
 		Origin: e.gk.URL, Store: failingStore{st, e}, Actions: e.acts, Audit: e.audit,
 		HTTPClient: e.as.srv.Client(), Now: func() time.Time { return e.now },
+		OnLogin: func(resource string) {
+			e.loginsMu.Lock()
+			e.logins = append(e.logins, resource)
+			e.loginsMu.Unlock()
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -329,6 +336,11 @@ func TestLoginWithClientDocument(t *testing.T) {
 	if _, err := e.m.Callback(context.Background(), url.Values{"state": {state}, "code": {code}}, cookie); err == nil {
 		t.Fatal("flow reused after a refused callback")
 	}
+	e.loginsMu.Lock()
+	if len(e.logins) != 0 {
+		t.Fatalf("login hook ran for refused callbacks: %v", e.logins)
+	}
+	e.loginsMu.Unlock()
 	if _, ok := e.acts.Lookup(id); !ok {
 		t.Fatal("action closed by a refused callback")
 	}
@@ -344,6 +356,11 @@ func TestLoginWithClientDocument(t *testing.T) {
 	if _, ok := e.acts.Lookup(id); ok {
 		t.Fatal("login action still open")
 	}
+	e.loginsMu.Lock()
+	if len(e.logins) != 1 || e.logins[0] != up.URL {
+		t.Fatalf("login hook %v", e.logins)
+	}
+	e.loginsMu.Unlock()
 	if c, ok := e.acts.Closed(id); !ok || c.Outcome != actions.Done {
 		t.Fatalf("closed %+v", c)
 	}

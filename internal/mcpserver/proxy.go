@@ -34,6 +34,7 @@ type upstreamRef struct {
 // proxy serves /mcp/<name>: one registered upstream of the caller's session.
 type proxy struct {
 	*Upstreams
+	notify *ToolNotifier
 }
 
 // route sends /mcp/<name> to the upstream server and everything else to next.
@@ -60,7 +61,10 @@ func (px *proxy) route(next http.Handler) http.Handler {
 // those the policy hides from the listing, each behind the gate. An unreachable upstream gives
 // an empty tool list.
 func (px *proxy) server(sess session.Session, ref upstreamRef, reqCtx context.Context) *mcp.Server {
-	s := mcp.NewServer(&mcp.Implementation{Name: "gatekeeper-mcp/" + ref.name, Version: Version}, nil)
+	s := mcp.NewServer(&mcp.Implementation{Name: "gatekeeper-mcp/" + ref.name, Version: Version}, &mcp.ServerOptions{
+		Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{ListChanged: true}},
+	})
+	px.notify.watch(reqCtx, sess.ID, ref, s)
 	l, err := px.listing(reqCtx, sess.ID, ref)
 	if err != nil {
 		slog.Warn("upstream tools unavailable", "session_id", sess.ID, "upstream", ref.name, "error", err)

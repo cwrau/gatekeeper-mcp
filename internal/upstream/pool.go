@@ -69,10 +69,11 @@ type Options struct {
 	// Dial builds the transport for d. nil means the production dial. dir is the
 	// session's working directory for a stdio upstream, empty otherwise. The
 	// returned *exec.Cmd (may be nil) lets the pool kill the process group.
-	Dial      func(d Def, env []string, dir string) (mcp.Transport, *exec.Cmd, error)
-	Transport http.RoundTripper
-	OAuth     OAuth
-	ToolCache ToolCache
+	Dial        func(d Def, env []string, dir string) (mcp.Transport, *exec.Cmd, error)
+	Transport   http.RoundTripper
+	OAuth       OAuth
+	ToolCache   ToolCache
+	ToolWatcher ToolWatcher
 }
 
 type key struct{ session, name, hash string }
@@ -435,7 +436,12 @@ func (e *entry) ensure(ctx context.Context) (cs *mcp.ClientSession, g *sizeGuard
 			return nil, nil, nil, ErrUnavailable
 		}
 		client := mcp.NewClient(&mcp.Implementation{Name: "gatekeeper-mcp", Version: "0"}, &mcp.ClientOptions{
-			ToolListChangedHandler: func(context.Context, *mcp.ToolListChangedRequest) { e.stale.Store(true) },
+			ToolListChangedHandler: func(context.Context, *mcp.ToolListChangedRequest) {
+				e.stale.Store(true)
+				if w := e.p.o.ToolWatcher; w != nil {
+					w.UpstreamChanged(e.k.session, e.k.name)
+				}
+			},
 		})
 		// The context given to Connect also owns long-lived streams (SSE GET),
 		// so it must not be canceled once Connect succeeded: the limit is a timer

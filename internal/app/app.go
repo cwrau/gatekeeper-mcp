@@ -112,14 +112,16 @@ type app struct {
 	pool     *upstream.Pool
 	oauth    *oauth.Manager
 	mgr      *approval.Manager
-	actions  *actions.Registry
-	notifier approval.Notifier
-	facts    forge.FactSource
-	hostlink *hostlink.Server
-	scratch  *scratch.Manager
-	web      *web.Server
-	relay    *browserrelay.Relay
-	devices  *devices.Service
+
+	toolNotify *mcpserver.ToolNotifier
+	actions    *actions.Registry
+	notifier   approval.Notifier
+	facts      forge.FactSource
+	hostlink   *hostlink.Server
+	scratch    *scratch.Manager
+	web        *web.Server
+	relay      *browserrelay.Relay
+	devices    *devices.Service
 
 	alertSem chan struct{}
 	bgMu     sync.Mutex
@@ -195,7 +197,8 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	a.limitGate(g)
 	// Created after the audit log opened, so every return from here on closes
 	// it (an earlier return has no pool to leak).
-	a.oauth = newOAuth(cfg.Web.Origin, a.sessions, a.actions, al)
+	a.toolNotify = mcpserver.NewToolNotifier()
+	a.oauth = newOAuth(cfg.Web.Origin, a.sessions, a.actions, al, a.toolNotify.UpstreamURLChanged)
 	a.pool = upstream.NewPool(a.poolOptions(cfg))
 	// Runs on every return. The pool closes after the background closers it
 	// was handed to (stopBackground waits for them) and before the audit log
@@ -303,7 +306,7 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	defer cancelRequests()
 	base := func(net.Listener) context.Context { return reqCtx }
 	track := &inflight{}
-	mcpSrv := mcpServer(track.wrap(mcpserver.Handler(deps, a.sessions, mcpserver.WithUpstreams(a.pool))), base)
+	mcpSrv := mcpServer(track.wrap(mcpserver.Handler(deps, a.sessions, mcpserver.WithUpstreams(a.pool), mcpserver.WithToolNotifier(a.toolNotify))), base)
 	webCfg := web.Config{
 		Origin: cfg.Web.Origin, SessionIdle: cfg.Web.SessionIdle, SessionMax: cfg.Web.SessionMax,
 		ClientIPHeader: cfg.Approval.ClientIPHeader, RateLimit: int(cfg.Approval.RateLimit), ActionDetail: a.actionDetail,
@@ -437,17 +440,20 @@ func (a *app) poolOptions(cfg *policy.Config) upstream.Options {
 		GroupLimit:   func(host string) int { return hostProcessLimit(a.policy(), host) },
 		ExtraEnv:     browserEnv(cfg),
 	}
+	if a.toolNotify != nil {
+		o.ToolWatcher = a.toolNotify
+	}
 	if a.oauth != nil {
 		o.OAuth, o.ToolCache = a.oauth, a.sessions
 	}
 	return o
 }
 
-func newOAuth(origin string, store *session.Store, acts *actions.Registry, al *audit.Log) *oauth.Manager {
+func newOAuth(origin string, store *session.Store, acts *actions.Registry, al *audit.Log, onLogin func(string)) *oauth.Manager {
 	if origin == "" {
 		return nil
 	}
-	m, err := oauth.New(oauth.Config{Origin: origin, Store: store, Actions: acts, Audit: al})
+	m, err := oauth.New(oauth.Config{Origin: origin, Store: store, Actions: acts, Audit: al, OnLogin: onLogin})
 	if err != nil {
 		slog.Warn("OAuth logins of upstreams are off", "error", err)
 		return nil
