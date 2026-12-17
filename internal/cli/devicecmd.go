@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,8 @@ import (
 
 	"github.com/cwrau/gatekeeper-mcp/internal/devices"
 )
+
+const TypedCodePrefix = "gk1:"
 
 type DeviceQR struct {
 	V               int    `json:"v"`
@@ -109,6 +112,7 @@ func deviceAdd(args []string, env Env) error {
 	if err := writeQR(env.Stderr, string(payload)); err != nil {
 		return err
 	}
+	fmt.Fprintf(env.Stderr, "Or enter this code in the app instead of scanning:\n%s\n", TypedCodePrefix+base64.RawURLEncoding.EncodeToString(payload))
 	return writeJSON(env.Stdout, e)
 }
 
