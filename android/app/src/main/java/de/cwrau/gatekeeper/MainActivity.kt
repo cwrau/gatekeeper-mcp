@@ -19,10 +19,8 @@ import androidx.browser.customtabs.CustomTabsClient
 import androidx.browser.customtabs.CustomTabsIntent
 import com.google.zxing.integration.android.IntentIntegrator
 import de.cwrau.gatekeeper.RelayState.Phase
-import de.cwrau.gatekeeper.api.ApiException
 import de.cwrau.gatekeeper.api.Client
 import de.cwrau.gatekeeper.api.EnrollPayload
-import de.cwrau.gatekeeper.api.HttpTransport
 import de.cwrau.gatekeeper.api.Queue
 import de.cwrau.gatekeeper.api.QueueItem
 import org.unifiedpush.android.connector.UnifiedPush
@@ -31,7 +29,6 @@ import java.time.Duration
 import java.time.Instant
 import java.time.OffsetDateTime
 import java.util.Base64
-import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : Activity() {
     private lateinit var prefs: Prefs
@@ -41,10 +38,7 @@ class MainActivity : Activity() {
     private var queue: Queue? = null
     private var pendingLogin: QueueItem? = null
     private var tabOpenedFor: String? = null
-    private val pollGen = AtomicInteger()
-    private var poll: Poll? = null
-
-    private class Poll(val gen: Int, val transport: HttpTransport, var thread: Thread? = null)
+    private var resumed = false
 
     private val relayListener: (RelayState.Status) -> Unit = { s -> onRelayStatus(s) }
 
@@ -94,12 +88,14 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        resumed = true
         RelayState.listen(relayListener)
         onRelayStatus(RelayState.current)
         startPolling()
     }
 
     override fun onPause() {
+        resumed = false
         RelayState.unlisten(relayListener)
         stopPolling()
         super.onPause()
@@ -160,10 +156,9 @@ class MainActivity : Activity() {
         }
         content.addView(button(getString(if (prefs.push == null) R.string.push_setup else R.string.push_change)) { setupPush(true) })
         content.addView(button(getString(R.string.forget)) {
-            stopPolling()
+            poller.stop()
             prefs.forget()
-            queue = null
-            render()
+            enrollmentChanged()
         })
     }
 
@@ -231,6 +226,7 @@ class MainActivity : Activity() {
     private fun enroll(p: EnrollPayload) {
         status.text = getString(R.string.enrolling)
         pendingEnroll = null
+        poller.stop()
         render()
         Thread({
             val msg = try {
@@ -242,16 +238,13 @@ class MainActivity : Activity() {
                 prefs.saveEnrollment(p.origin, p.name, key)
                 getString(R.string.enrolled)
             } catch (e: Exception) {
-                KeystoreSigner.delete()
+                prefs.forget()
                 getString(R.string.enroll_failed, e.message ?: e.javaClass.simpleName)
             }
             runOnUiThread {
                 status.text = msg
-                render()
-                if (prefs.enrolled) {
-                    setupPush(false)
-                    startPolling()
-                }
+                enrollmentChanged()
+                if (prefs.enrolled) setupPush(false)
             }
         }, "gk-enroll").start()
     }
@@ -268,51 +261,41 @@ class MainActivity : Activity() {
     }
 
     private fun startPolling() {
-        if (poll != null || !prefs.enrolled) return
-        val p = Poll(pollGen.incrementAndGet(), HttpTransport())
-        p.thread = Thread({ pollLoop(p) }, "gk-poll").also { it.start() }
-        poll = p
+        if (prefs.enrolled) poller.start()
     }
 
     private fun stopPolling() {
-        val p = poll ?: return
-        poll = null
-        pollGen.incrementAndGet()
-        p.transport.cancel()
-        p.thread?.interrupt()
+        poller.stop()
     }
 
-    private fun pollLoop(p: Poll) {
-        val live = { pollGen.get() == p.gen }
-        val client = prefs.client(p.transport) ?: return
-        var seen: String? = null
-        while (live()) {
-            try {
-                val q = client.queue(if (seen == null) 0 else 45, seen)
-                if (!live()) return
-                seen = q.version
+    private fun enrollmentChanged() {
+        poller.stop()
+        stopService(Intent(this, CatcherService::class.java))
+        RelayState.set(RelayState.Status())
+        queue = null
+        pendingLogin = null
+        tabOpenedFor = null
+        render()
+        if (resumed) startPolling()
+    }
+
+    private val poller = Poller(
+        newClient = { t -> prefs.client(t) },
+        listener = object : Poller.Listener {
+            override fun onQueue(q: Queue, live: () -> Boolean) {
                 prefs.markNotified(q.items.map { it.id })
                 runOnUiThread {
                     if (!live()) return@runOnUiThread
                     queue = q
                     if (pendingLogin == null) render()
                 }
-            } catch (e: Exception) {
-                if (!live()) return
-                val msg = if (e is ApiException) e.message ?: "" else e.message ?: e.javaClass.simpleName
-                runOnUiThread { if (live()) status.text = getString(R.string.queue_error, msg) }
-                if (!sleep(if (e is ApiException) 10_000 else 5_000)) return
-                if (e !is ApiException || e.status == 401) seen = null
             }
-        }
-    }
 
-    private fun sleep(ms: Long): Boolean = try {
-        Thread.sleep(ms)
-        true
-    } catch (_: InterruptedException) {
-        false
-    }
+            override fun onError(message: String, live: () -> Boolean) {
+                runOnUiThread { if (live()) status.text = getString(R.string.queue_error, message) }
+            }
+        },
+    )
 
     private fun logIn(item: QueueItem) {
         if (pendingLogin != null) return

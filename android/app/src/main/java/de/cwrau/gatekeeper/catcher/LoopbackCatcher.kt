@@ -18,6 +18,7 @@ class LoopbackCatcher(
     private val hosts: List<String> = listOf("127.0.0.1", "::1"),
 ) {
     private val sockets = ArrayList<ServerSocket>()
+    private val acceptors = ArrayList<Thread>()
     private val caught = AtomicReference<String?>(null)
     private val done = CountDownLatch(1)
     @Volatile private var closed = false
@@ -40,8 +41,9 @@ class LoopbackCatcher(
             }
         }
         for (s in sockets) {
-            Thread({ acceptLoop(s) }, "gk-catcher-$port").apply { isDaemon = true }.start()
+            acceptors.add(Thread({ acceptLoop(s) }, "gk-catcher-$port").apply { isDaemon = true })
         }
+        acceptors.forEach { it.start() }
         return true
     }
 
@@ -58,6 +60,15 @@ class LoopbackCatcher(
             } catch (_: java.io.IOException) {
             }
         }
+        for (t in acceptors) {
+            if (t === Thread.currentThread()) continue
+            try {
+                t.join(CLOSE_WAIT_MS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                break
+            }
+        }
         done.countDown()
     }
 
@@ -68,6 +79,13 @@ class LoopbackCatcher(
             } catch (_: SocketException) {
                 return
             } catch (_: java.io.IOException) {
+                return
+            }
+            if (closed) {
+                try {
+                    c.close()
+                } catch (_: java.io.IOException) {
+                }
                 return
             }
             Thread({ handle(c) }, "gk-catcher-conn").apply { isDaemon = true }.start()
@@ -88,7 +106,7 @@ class LoopbackCatcher(
             if (target != null && matches(target) && caught.compareAndSet(null, "http://localhost:$port$target")) {
                 respond(sock, 200, DONE_PAGE)
                 close()
-            } else {
+            } else if (!closed) {
                 respond(sock, 404, "not found\n")
             }
         }
@@ -148,6 +166,7 @@ class LoopbackCatcher(
     companion object {
         const val MAX_HEAD = 16 * 1024
         const val MAX_TARGET = 4 * 1024
+        const val CLOSE_WAIT_MS = 2_000L
         const val DONE_PAGE = "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Done</title></head><body><h1>Done</h1><p>The login was caught. Go back to the gatekeeper app.</p></body></html>"
     }
 }
