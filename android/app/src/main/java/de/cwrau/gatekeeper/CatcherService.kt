@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.IBinder
 import de.cwrau.gatekeeper.RelayState.Phase
 import de.cwrau.gatekeeper.api.ApiException
+import de.cwrau.gatekeeper.api.Client
 import de.cwrau.gatekeeper.catcher.LoopbackCatcher
 import java.time.OffsetDateTime
 
@@ -40,6 +41,12 @@ class CatcherService : Service() {
             catcher = null
             catcherId = null
         }
+        val client = Prefs(this).client()
+        if (client == null) {
+            RelayState.set(RelayState.Status(id, Phase.FAILED, getString(R.string.not_enrolled)))
+            stopIfIdle()
+            return START_NOT_STICKY
+        }
         val c = LoopbackCatcher(port, path, state)
         if (!c.start()) {
             RelayState.set(RelayState.Status(id, Phase.PORT_BUSY, getString(R.string.port_busy, port)))
@@ -56,13 +63,13 @@ class CatcherService : Service() {
         } catch (e: java.time.format.DateTimeParseException) {
             System.currentTimeMillis()
         }
-        Thread({ run(c, id, deadline) }, "gk-relay").start()
+        Thread({ run(c, client, id, deadline) }, "gk-relay").start()
         return START_NOT_STICKY
     }
 
     private fun current(c: LoopbackCatcher): Boolean = synchronized(lock) { catcher === c }
 
-    private fun run(c: LoopbackCatcher, id: String, deadline: Long) {
+    private fun run(c: LoopbackCatcher, client: Client, id: String, deadline: Long) {
         val url = c.await(maxOf(0L, deadline - System.currentTimeMillis()))
         c.close()
         if (!current(c)) return
@@ -73,7 +80,6 @@ class CatcherService : Service() {
         }
         RelayState.set(RelayState.Status(id, Phase.SENDING, getString(R.string.sending)))
         val result = try {
-            val client = Prefs(this).client() ?: throw IllegalStateException(getString(R.string.not_enrolled))
             val status = client.relay(id, url)
             if (status in 200..299) {
                 RelayState.Status(id, Phase.DONE, getString(R.string.tool_took_login, status))

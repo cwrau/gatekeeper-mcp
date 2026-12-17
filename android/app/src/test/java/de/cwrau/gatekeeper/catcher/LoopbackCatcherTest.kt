@@ -44,7 +44,8 @@ class LoopbackCatcherTest {
         assertTrue(ok, ok.startsWith("HTTP/1.1 200"))
         assertTrue(ok.contains("Go back to the gatekeeper app"))
         assertEquals("http://localhost:$port/?code=the%2Bcode&state=st4te", c.await(1000))
-        assertFalse(runCatching { get(port, "/?code=y&state=st4te") }.getOrDefault("").startsWith("HTTP/"))
+        val after = runCatching { get(port, "/?code=y&state=st4te") }.getOrDefault("")
+        assertFalse(after, after.startsWith("HTTP/"))
         assertEquals("http://localhost:$port/?code=the%2Bcode&state=st4te", c.await(10))
     }
 
@@ -93,6 +94,39 @@ class LoopbackCatcherTest {
             assertEquals(0, c.listening)
             assertTrue(runCatching { ServerSocket(port, 1, InetAddress.getByName("::1")).close() }.isSuccess)
         }
+    }
+
+    @Test
+    fun portIsFreeAsSoonAsACatchIsAwaited() {
+        val port = freePort()
+        repeat(50) { i ->
+            val c = LoopbackCatcher(port, "/", "s$i")
+            assertTrue("round $i: port still held by the previous catcher", c.start())
+            assertTrue(get(port, "/?code=x&state=s$i").startsWith("HTTP/1.1 200"))
+            c.await(1000)
+        }
+    }
+
+    @Test
+    fun closeReturnsOnlyOnceThePortIsFree() {
+        val port = freePort()
+        var busy = 0
+        repeat(300) {
+            val c = LoopbackCatcher(port, "/", "s", hosts = listOf("127.0.0.1"))
+            assertTrue(c.start())
+            Thread.sleep(1)
+            c.close()
+            val again = ServerSocket()
+            again.reuseAddress = true
+            try {
+                again.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 16)
+            } catch (_: java.net.BindException) {
+                busy++
+            } finally {
+                again.close()
+            }
+        }
+        assertEquals(0, busy)
     }
 
     @Test
