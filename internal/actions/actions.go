@@ -25,6 +25,11 @@ const (
 	PhoneSign    Kind = "phone_sign"
 )
 
+const (
+	NotifiedCommand = "notify_command"
+	NotifiedDevice  = "device"
+)
+
 type Outcome string
 
 const (
@@ -96,6 +101,7 @@ type Action struct {
 	CreatedAt time.Time
 	ExpiresAt time.Time
 	Quiet     bool
+	Notified  string
 }
 
 type Closed struct {
@@ -133,6 +139,7 @@ type Registry struct {
 	log      Log
 	notifier approval.Notifier
 	url      func(id string) string
+	toDevice func(Kind) bool
 	now      func() time.Time
 	after    func(time.Duration, func()) func()
 
@@ -157,6 +164,12 @@ func New(log Log, n approval.Notifier, url func(id string) string) *Registry {
 		notified: map[string]time.Time{}, closed: map[string]closedEntry{},
 		sem: make(chan struct{}, maxNotifyInFlight), ctx: ctx, cancel: cancel,
 	}
+}
+
+func (r *Registry) RouteToDevices(f func(Kind) bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.toDevice = f
 }
 
 func afterFunc(d time.Duration, f func()) func() {
@@ -266,11 +279,11 @@ func (r *Registry) Raise(req Request) (Action, bool, error) {
 	r.log.PutAction(approval.ActionView{
 		ID: e.ID, Kind: string(e.Kind), Summary: e.Summary, CreatedAt: e.CreatedAt, ExpiresAt: e.ExpiresAt,
 	})
-	slog.Info("human action raised", "action_id", e.ID, "kind", e.Kind, "summary", e.Summary, "quiet", e.Quiet)
 	if !e.Quiet {
 		r.notified[e.key] = e.ExpiresAt
-		r.notifyLocked(e.Action)
+		e.Notified = r.notifyLocked(e.Action)
 	}
+	slog.Info("human action raised", "action_id", e.ID, "kind", e.Kind, "summary", e.Summary, "quiet", e.Quiet, "notified", e.Notified)
 	return e.Action, true, nil
 }
 
@@ -295,15 +308,18 @@ func (r *Registry) pruneClosedLocked(now time.Time) {
 	r.closedOrder = r.closedOrder[n:]
 }
 
-func (r *Registry) notifyLocked(a Action) {
+func (r *Registry) notifyLocked(a Action) string {
+	if r.toDevice != nil && r.toDevice(a.Kind) {
+		return NotifiedDevice
+	}
 	if r.notifier == nil {
-		return
+		return ""
 	}
 	select {
 	case r.sem <- struct{}{}:
 	default:
 		slog.Warn("human action notification dropped: too many in flight; the action stays open", "action_id", a.ID)
-		return
+		return ""
 	}
 	n := approval.Notification{Kind: "action", Action: string(a.Kind), ID: a.ID, Summary: a.Summary}
 	if r.url != nil {
@@ -311,6 +327,7 @@ func (r *Registry) notifyLocked(a Action) {
 	}
 	r.wg.Add(1)
 	go r.notify(n)
+	return NotifiedCommand
 }
 
 func (r *Registry) notify(n approval.Notification) {

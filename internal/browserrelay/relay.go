@@ -76,13 +76,14 @@ type Options struct {
 
 type item struct {
 	Item
-	owner   Owner
-	key     string
-	used    bool
-	relayed bool
-	gone    chan struct{}
-	stop    func()
-	unwatch func()
+	owner    Owner
+	key      string
+	notified string
+	used     bool
+	relayed  bool
+	gone     chan struct{}
+	stop     func()
+	unwatch  func()
 }
 
 type Relay struct {
@@ -207,6 +208,7 @@ func (r *Relay) capture(helperPID int, raw string) {
 		return
 	}
 	facts["action_id"] = it.ID
+	facts["notified"] = it.notified
 	decision := "relay"
 	if !relay {
 		decision = "open_only"
@@ -239,7 +241,7 @@ func (r *Relay) register(req actions.Request, it *item, watch bool, owner Owner)
 		r.dropLocked(old)
 	}
 	id := a.ID
-	it.ID, it.ExpiresAt, it.gone = id, a.ExpiresAt, make(chan struct{})
+	it.ID, it.ExpiresAt, it.notified, it.gone = id, a.ExpiresAt, a.Notified, make(chan struct{})
 	if watch {
 		gone := it.gone
 		r.wg.Go(func() {

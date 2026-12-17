@@ -13,6 +13,7 @@
     <string name="tool_took_login">The tool took the login (HTTP %1$d).</string>
     <string name="tool_refused">The tool refused the login (HTTP %1$d). Start the login again.</string>
     <string name="login_title">%1$s needs a browser login</string>
+    <string name="device_login_title">%1$s needs a device login</string>
     <string name="login_text">at %1$s. Tap to open gatekeeper.</string>
     <string name="enroll_offer">Enroll this phone as device \"%1$s\" with the gatekeeper at %2$s?</string>
     <string name="enroll_confirm">Enroll</string>
@@ -25,6 +26,7 @@
     <string name="enroll_server_key">Server key %1$s. It must match the server_key_sha256 that gatekeeper device add printed.</string>
     <string name="scan_prompt">Scan the code from gatekeeper device add</string>
     <string name="enrolled_as">Device %1$s at %2$s</string>
+    <string name="notifications_off">Notifications are off for this app. Gatekeeper tells you about logins only here, so allow notifications in the system settings.</string>
     <string name="loading">Loading…</string>
     <string name="nothing_waiting">Nothing waiting.</string>
     <string name="push_setup">Set up push notifications</string>

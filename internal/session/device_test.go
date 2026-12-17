@@ -108,3 +108,23 @@ func TestDeviceMigrationFromV6(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestDropDevicePushOnlyDropsTheGivenEndpoint(t *testing.T) {
+	s, _ := newStore(t)
+	push := DevicePush{Endpoint: "https://push.example.com/up1", P256DH: bytes.Repeat([]byte{4}, 65), Auth: bytes.Repeat([]byte{7}, 16)}
+	if err := s.AddDevice(Device{Name: "phone", PubKey: []byte("key-1"), Push: push}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.DropDevicePush("phone", "https://push.example.com/other"); err != nil || ok {
+		t.Fatalf("drop of another endpoint: %v %v", ok, err)
+	}
+	if d, _ := s.Device("phone"); d.Push.Endpoint != push.Endpoint {
+		t.Fatalf("endpoint changed: %+v", d.Push)
+	}
+	if ok, err := s.DropDevicePush("phone", push.Endpoint); err != nil || !ok {
+		t.Fatalf("drop: %v %v", ok, err)
+	}
+	if d, _ := s.Device("phone"); d.Push.Endpoint != "" || d.Push.P256DH != nil || d.Push.Auth != nil {
+		t.Fatalf("endpoint kept: %+v", d.Push)
+	}
+}

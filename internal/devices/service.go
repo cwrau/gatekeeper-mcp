@@ -10,6 +10,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/url"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -47,6 +48,7 @@ type Store interface {
 	DeviceNameTaken(name string) (bool, error)
 	TouchDevice(name string, at time.Time)
 	SetDevicePush(name string, p session.DevicePush) error
+	DropDevicePush(name, endpoint string) (bool, error)
 	RevokeDevice(name string) (bool, error)
 	ServerKey() (ed25519.PrivateKey, error)
 }
@@ -255,6 +257,18 @@ func (s *Service) consumeToken(name, token string) bool {
 	return true
 }
 
+func (s *Service) PushReachable() bool {
+	if s.o.Push == nil {
+		return false
+	}
+	all, err := s.o.Store.Devices()
+	if err != nil {
+		slog.Warn("device push check failed: devices could not be read", "error", err)
+		return false
+	}
+	return slices.ContainsFunc(all, func(d session.Device) bool { return !d.Revoked() && d.Push.Endpoint != "" })
+}
+
 func (s *Service) Devices() ([]View, error) {
 	all, err := s.o.Store.Devices()
 	if err != nil {
@@ -393,7 +407,19 @@ func (s *Service) sendPush(name string) {
 	ctx, cancel := context.WithTimeout(s.ctx, pushTimeout)
 	defer cancel()
 	t := PushTarget{Endpoint: d.Push.Endpoint, P256DH: d.Push.P256DH, Auth: d.Push.Auth}
-	if err := s.o.Push.Send(ctx, t, []byte(pushPayload)); err != nil {
+	err := s.o.Push.Send(ctx, t, []byte(pushPayload))
+	switch {
+	case errors.Is(err, ErrPushGone):
+		dropped, derr := s.o.Store.DropDevicePush(d.Name, t.Endpoint)
+		if derr != nil {
+			slog.Warn("device push endpoint is gone but could not be dropped", "device", d.Name, "error", derr)
+			return
+		}
+		slog.Warn("device push endpoint is gone, dropped it", "device", d.Name, "dropped", dropped)
+		if dropped {
+			s.record(audit.Record{Tool: "device_push", Decision: "endpoint_gone", Facts: map[string]string{"device": d.Name}})
+		}
+	case err != nil:
 		slog.Warn("device push failed", "device", d.Name, "error", err)
 	}
 }

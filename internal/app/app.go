@@ -264,6 +264,10 @@ func RunWith(ctx context.Context, o Options) (err error) {
 		ClientIPHeader: cfg.Approval.ClientIPHeader,
 	})
 	defer a.devices.Stop()
+	devs := a.devices
+	a.actions.RouteToDevices(func(k actions.Kind) bool {
+		return (k == actions.BrowserLogin || k == actions.DeviceCode) && devs.PushReachable()
+	})
 	relay, err := a.startBrowserRelay(cfg, al)
 	if err != nil {
 		return errors.Join(err, closeListeners())

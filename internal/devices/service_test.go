@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -703,5 +704,64 @@ func TestLimits(t *testing.T) {
 	}
 	if r := h2.send("", nil, nil, http.MethodGet, "/device/v1/server-key?nonce="+strings.Repeat("a", 32), nil); r.status != http.StatusTooManyRequests {
 		t.Fatalf("open limit: %d", r.status)
+	}
+}
+
+func TestPushReachableNeedsAnActiveDeviceWithAnEndpoint(t *testing.T) {
+	h := newHarness(t)
+	if h.svc.PushReachable() {
+		t.Fatal("no device")
+	}
+	d := h.enroll("phone")
+	if h.svc.PushReachable() {
+		t.Fatal("device without push endpoint")
+	}
+	_, target := newUA(t)
+	req := PushRequest{Endpoint: target.Endpoint, P256DH: base64.RawURLEncoding.EncodeToString(target.P256DH), Auth: base64.RawURLEncoding.EncodeToString(target.Auth)}
+	if r := d.call(http.MethodPost, "/device/v1/push", req); r.status != http.StatusOK {
+		t.Fatalf("%d %s", r.status, r.body)
+	}
+	if !h.svc.PushReachable() {
+		t.Fatal("device with push endpoint")
+	}
+	if ok, err := h.svc.Revoke("phone"); !ok || err != nil {
+		t.Fatalf("revoke %v %v", ok, err)
+	}
+	if h.svc.PushReachable() {
+		t.Fatal("revoked device")
+	}
+	if New(Options{Store: h.store}).PushReachable() {
+		t.Fatal("no push sender")
+	}
+}
+
+type gonePush struct{ ch chan struct{} }
+
+func (g *gonePush) Send(context.Context, PushTarget, []byte) error {
+	g.ch <- struct{}{}
+	return fmt.Errorf("%w (410)", ErrPushGone)
+}
+
+func TestAGonePushEndpointIsDropped(t *testing.T) {
+	h := newHarness(t)
+	gone := &gonePush{ch: make(chan struct{}, 4)}
+	h.svc.o.Push = gone
+	d := h.enroll("phone")
+	_, target := newUA(t)
+	req := PushRequest{Endpoint: target.Endpoint, P256DH: base64.RawURLEncoding.EncodeToString(target.P256DH), Auth: base64.RawURLEncoding.EncodeToString(target.Auth)}
+	if r := d.call(http.MethodPost, "/device/v1/push", req); r.status != http.StatusOK {
+		t.Fatalf("%d %s", r.status, r.body)
+	}
+	if !h.svc.PushReachable() {
+		t.Fatal("not reachable before the push")
+	}
+	h.svc.Wake(true)
+	<-gone.ch
+	h.svc.Stop()
+	if got, _ := h.store.Device("phone"); got.Push.Endpoint != "" {
+		t.Fatalf("gone endpoint kept: %+v", got.Push)
+	}
+	if h.svc.PushReachable() || !h.audit.has("device_push", "endpoint_gone") {
+		t.Fatal("gone endpoint still counts or was not audited")
 	}
 }
