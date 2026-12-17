@@ -187,6 +187,16 @@ func (s *Store) SetDevicePush(name string, p DevicePush) error {
 	return nil
 }
 
+func (s *Store) DropDevicePush(name, endpoint string) (bool, error) {
+	res, err := s.db.Exec(`UPDATE devices SET push_endpoint = '', push_p256dh = NULL, push_auth = NULL WHERE name = ? AND push_endpoint = ? AND push_endpoint != '' AND revoked_at IS NULL`,
+		name, endpoint)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
 func (s *Store) RevokeDevice(name string) (bool, error) {
 	res, err := s.db.Exec(`UPDATE devices SET revoked_at = ?, push_endpoint = '', push_p256dh = NULL, push_auth = NULL WHERE name = ? AND revoked_at IS NULL`,
 		s.now().UnixNano(), name)

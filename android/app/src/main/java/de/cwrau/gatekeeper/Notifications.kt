@@ -15,6 +15,7 @@ object Notifications {
     const val LISTENING_ID = 1
     const val RESULT_ID = 2
     private const val LOGIN_BASE = 1000
+    private const val KIND_DEVICE_CODE = "device_code"
     private const val CH_LOGIN = "logins"
     private const val CH_SERVICE = "listener"
     private const val CH_RESULT = "results"
@@ -50,10 +51,12 @@ object Notifications {
             .setAutoCancel(true)
             .build()
 
+    fun loginTitle(kind: String): Int = if (kind == KIND_DEVICE_CODE) R.string.device_login_title else R.string.login_title
+
     fun login(ctx: Context, item: QueueItem) {
         val n = Notification.Builder(ctx, CH_LOGIN)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle(ctx.getString(R.string.login_title, item.tool))
+            .setContentTitle(ctx.getString(loginTitle(item.kind), item.tool))
             .setContentText(ctx.getString(R.string.login_text, item.originHost))
             .setContentIntent(open(ctx, item.id))
             .setAutoCancel(true)

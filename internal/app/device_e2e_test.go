@@ -365,3 +365,63 @@ func TestDeviceRoutesNeedTheOrigin(t *testing.T) {
 		t.Fatalf("device add without web.origin: %v", err)
 	}
 }
+
+func TestAppLoginsNotifyThroughTheDeviceInsteadOfTheNotifyCommand(t *testing.T) {
+	dir := privateDir(t)
+	cfg := strings.Replace(relayConfigYAML(dir), "approval:\n  base_url: https://g\n", "approval:\n  client_ip_header: CF-Connecting-IP\nweb:\n  origin: "+e2eOrigin+"\n", 1)
+	cfg = strings.Replace(cfg, "    - https://issuer.example.com\n", "    - https://issuer.example.com\n    - https://other.example.com\n", 1)
+	writeFile(t, filepath.Join(dir, "c.yaml"), cfg)
+	writeHelper(t, dir)
+	push := &recPush{ch: make(chan struct{}, 8)}
+	n := &recNotifier{}
+	addrs, _ := startApp(t, dir, func(o *Options) {
+		o.BrowserOpen = func(context.Context, []string, string) error { return nil }
+		o.DevicePush = push
+		o.Notifier = n
+	})
+	sock := filepath.Join(dir, "run", "browser.sock")
+	capture := func(u string) {
+		t.Helper()
+		var stderr bytes.Buffer
+		rc := browserrelay.RunHelper(browserrelay.HelperEnv{
+			Args: []string{u}, Environ: []string{browserrelay.SocketEnv + "=" + sock}, Stderr: &stderr,
+			Run: func(string, []string, []string) int { t.Fatal("fallback ran"); return 1 },
+		})
+		if rc != 0 {
+			t.Fatalf("helper rc %d: %s", rc, stderr.String())
+		}
+	}
+	auditHas := func(want string) bool {
+		b, err := os.ReadFile(filepath.Join(dir, "state", "audit.jsonl"))
+		return err == nil && strings.Contains(string(b), want)
+	}
+
+	capture("https://issuer.example.com/device?user_code=ABCD-EFGH")
+	if got := n.wait(t, 1); got[0].Action != "device_code" {
+		t.Fatalf("without a device: %+v", got)
+	}
+	if !auditHas(`"notified":"notify_command"`) {
+		t.Fatal("audit lacks the notify_command channel")
+	}
+
+	ac := admin.NewUnixClient(addrs.AdminSocket)
+	ua, _ := devicePushKey(t)
+	enrollSimDevice(t, addrs, ac, "phone", &devices.PushRequest{
+		Endpoint: "https://push.example.com/upABC", P256DH: base64.RawURLEncoding.EncodeToString(ua), Auth: base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{9}, 16)),
+	})
+	for len(push.ch) > 0 {
+		<-push.ch
+	}
+	capture("https://other.example.com/device?user_code=IJKL-MNOP")
+	select {
+	case <-push.ch:
+	case <-time.After(e2eWait):
+		t.Fatal("no push wake-up")
+	}
+	if !auditHas(`"notified":"device"`) {
+		t.Fatal("audit lacks the device channel")
+	}
+	if got := n.wait(t, 1); len(got) != 1 {
+		t.Fatal("the notify command ran for a login the app shows")
+	}
+}

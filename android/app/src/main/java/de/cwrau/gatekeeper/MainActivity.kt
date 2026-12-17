@@ -2,6 +2,7 @@ package de.cwrau.gatekeeper
 
 import android.Manifest
 import android.app.Activity
+import android.app.NotificationManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Typeface
@@ -167,6 +168,9 @@ class MainActivity : Activity() {
             return
         }
         content.addView(text(getString(R.string.enrolled_as, prefs.name, URI(prefs.origin).host)))
+        if (!getSystemService(NotificationManager::class.java).areNotificationsEnabled()) {
+            content.addView(text(getString(R.string.notifications_off)))
+        }
         val q = queue
         if (q == null) {
             content.addView(text(getString(R.string.loading)))

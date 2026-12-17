@@ -544,3 +544,34 @@ func TestClosedHistoryIsBounded(t *testing.T) {
 		t.Fatal("closed ids are kept at most maxTTL")
 	}
 }
+
+func TestDeviceRoutedKindsSkipTheNotifyCommand(t *testing.T) {
+	e := newEnv(t, actURL)
+	routed := true
+	e.r.RouteToDevices(func(k Kind) bool { return routed && k == BrowserLogin })
+	a, _, err := e.r.Raise(Request{Kind: BrowserLogin, Name: "kubectl-oidc_login", Host: "login.example.com", DedupKey: "browser:a"})
+	if err != nil || a.Notified != NotifiedDevice {
+		t.Fatalf("routed raise: %+v %v", a, err)
+	}
+	c, _, err := e.r.Raise(Request{Kind: CardMissing, DedupKey: "card"})
+	if err != nil || c.Notified != NotifiedCommand {
+		t.Fatalf("card raise: %+v %v", c, err)
+	}
+	routed = false
+	b, _, err := e.r.Raise(Request{Kind: BrowserLogin, Name: "kubectl-oidc_login", Host: "login.example.com", DedupKey: "browser:b"})
+	if err != nil || b.Notified != NotifiedCommand {
+		t.Fatalf("unrouted raise: %+v %v", b, err)
+	}
+	q, isNew, err := e.r.Raise(Request{Kind: BrowserLogin, Name: "kubectl-oidc_login", Host: "login.example.com", DedupKey: "browser:b"})
+	if err != nil || isNew || q.ID != b.ID {
+		t.Fatalf("deduplicated raise: %+v %v %v", q, isNew, err)
+	}
+	e.n.waitN(t, 2)
+	if err := e.r.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	got := e.n.all()
+	if len(got) != 2 || got[0].ID == a.ID || got[1].ID == a.ID {
+		t.Fatalf("notifications %+v", got)
+	}
+}

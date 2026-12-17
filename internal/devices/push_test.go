@@ -154,3 +154,16 @@ func TestWebPushSends(t *testing.T) {
 		t.Fatalf("got %q", pt)
 	}
 }
+
+func TestWebPushReportsAGoneEndpoint(t *testing.T) {
+	for _, code := range []int{http.StatusNotFound, http.StatusGone, http.StatusInternalServerError} {
+		_, p := newUA(t)
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(code) }))
+		p.Endpoint = srv.URL + "/up"
+		err := (&WebPush{Client: srv.Client()}).send(context.Background(), p, []byte("wake"))
+		srv.Close()
+		if err == nil || errors.Is(err, ErrPushGone) != (code != http.StatusInternalServerError) {
+			t.Fatalf("%d: %v", code, err)
+		}
+	}
+}

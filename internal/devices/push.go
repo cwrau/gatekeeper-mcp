@@ -34,6 +34,7 @@ const (
 
 var (
 	ErrBadPush   = errors.New("push: the endpoint must be an https URL and the keys a P-256 point (65 bytes) and a 16-byte auth secret")
+	ErrPushGone  = errors.New("push: the push endpoint is gone")
 	errBlockedIP = errors.New("push: the endpoint resolves to a loopback, link-local or unspecified address")
 )
 
@@ -190,6 +191,9 @@ func (w *WebPush) send(ctx context.Context, p PushTarget, payload []byte) error 
 	}
 	defer func() { _ = resp.Body.Close() }()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxPushReply))
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
+		return fmt.Errorf("%w (%d)", ErrPushGone, resp.StatusCode)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return fmt.Errorf("push: the push server answered %d", resp.StatusCode)
 	}
