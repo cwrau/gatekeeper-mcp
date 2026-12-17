@@ -42,11 +42,12 @@ object Notifications {
             .setOngoing(true)
             .build()
 
-    fun result(ctx: Context, text: String): Notification =
+    fun failed(ctx: Context, text: String): Notification =
         Notification.Builder(ctx, CH_RESULT)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle(ctx.getString(R.string.app_name))
+            .setContentTitle(ctx.getString(R.string.login_failed_title))
             .setContentText(text)
+            .setStyle(Notification.BigTextStyle().bigText(text))
             .setContentIntent(open(ctx, null))
             .setAutoCancel(true)
             .build()
@@ -62,8 +63,16 @@ object Notifications {
             .setAutoCancel(true)
             .setCategory(Notification.CATEGORY_REMINDER)
             .build()
-        post(ctx, LOGIN_BASE + (item.id.hashCode() and 0xffff), n)
+        post(ctx, loginId(item.id), n)
     }
+
+    fun cancelLogin(ctx: Context, itemId: String) = cancel(ctx, loginId(itemId))
+
+    fun cancel(ctx: Context, id: Int) {
+        ctx.getSystemService(NotificationManager::class.java).cancel(id)
+    }
+
+    private fun loginId(itemId: String): Int = LOGIN_BASE + (itemId.hashCode() and 0xffff)
 
     fun post(ctx: Context, id: Int, n: Notification) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
