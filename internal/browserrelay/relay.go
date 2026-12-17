@@ -79,6 +79,7 @@ type item struct {
 	owner   Owner
 	key     string
 	used    bool
+	relayed bool
 	gone    chan struct{}
 	stop    func()
 	unwatch func()
@@ -244,8 +245,12 @@ func (r *Relay) register(req actions.Request, it *item, watch bool, owner Owner)
 		r.wg.Go(func() {
 			select {
 			case <-exited:
-				if r.drop(id) {
-					r.o.Actions.Close(id, actions.Done)
+				if relayed, ok := r.take(id); ok {
+					o := actions.Exited
+					if relayed {
+						o = actions.Done
+					}
+					r.o.Actions.Close(id, o)
 				}
 			case <-gone:
 			case <-r.ctx.Done():
@@ -259,16 +264,25 @@ func (r *Relay) register(req actions.Request, it *item, watch bool, owner Owner)
 	return ""
 }
 
-func (r *Relay) drop(id string) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.dropLocked(id)
+func (r *Relay) drop(id string) {
+	r.take(id)
 }
 
-func (r *Relay) dropLocked(id string) bool {
+func (r *Relay) take(id string) (relayed, ok bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	it, ok := r.items[id]
 	if !ok {
-		return false
+		return false, false
+	}
+	r.dropLocked(id)
+	return it.relayed, true
+}
+
+func (r *Relay) dropLocked(id string) {
+	it, ok := r.items[id]
+	if !ok {
+		return
 	}
 	delete(r.items, id)
 	if r.byKey[it.key] == id {
@@ -279,7 +293,6 @@ func (r *Relay) dropLocked(id string) bool {
 	if it.unwatch != nil {
 		r.wg.Go(it.unwatch)
 	}
-	return true
 }
 
 func (r *Relay) openLocal(raw string) {
@@ -422,6 +435,9 @@ func (r *Relay) Deliver(ctx context.Context, id, callback string) (int, error) {
 		r.record("relay_refused", "the callback port is no longer held by the tool", map[string]string{"action_id": id, "tool": owner.Name})
 		return 0, ErrNotWaiting
 	}
+	r.mu.Lock()
+	it.relayed = true
+	r.mu.Unlock()
 	target := "http://" + net.JoinHostPort(cb.host, strconv.Itoa(cb.port)) + cb.path + "?" + rawQuery(callback)
 	status, _, err := getOnce(ctx, addr, target, deliverTimeout)
 	if err != nil {

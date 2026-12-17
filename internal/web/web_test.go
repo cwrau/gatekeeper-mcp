@@ -907,9 +907,14 @@ func TestHumanActionPagesNeedTheLogin(t *testing.T) {
 	}
 
 	e.m.DoneAction(id, "done")
-	for _, p := range []string{"/act/" + id, "/act/000000000000", "/act/zz", "/act/" + id + "/x", "/act//" + id} {
-		if r := b.get(p); r.code != 404 {
-			t.Errorf("%s: %d", p, r.code)
+	for _, p := range []string{"/act/" + id, "/act/000000000000"} {
+		if r := b.get(p); r.code != 404 || !strings.Contains(r.body, "no longer waiting") || !strings.Contains(r.body, `href="/"`) {
+			t.Errorf("%s: %d %q", p, r.code, r.body)
+		}
+	}
+	for _, p := range []string{"/act/zz", "/act/" + id + "/x", "/act//" + id} {
+		if r := b.get(p); r.code != 404 || strings.Contains(r.body, "no longer waiting") {
+			t.Errorf("%s: %d %q", p, r.code, r.body)
 		}
 	}
 	putAction(e, "ba9876543210", "card_missing", "the OpenPGP card is not connected")
@@ -935,6 +940,49 @@ func TestExpiredActionIsGone(t *testing.T) {
 	}
 	if r := b.get("/"); strings.Contains(r.body, "/act/") {
 		t.Fatalf("inbox lists an expired action: %q", r.body)
+	}
+}
+
+func TestClosedActionPageFollowsOrExplains(t *testing.T) {
+	type closed struct{ outcome, next string }
+	ends := map[string]closed{
+		"000000000001": {"exited", "0123456789ab"},
+		"000000000002": {"exited", ""},
+		"000000000003": {"replaced", "ffffffffffff"},
+		"000000000004": {"expired", ""},
+		"000000000005": {"done", ""},
+		"000000000006": {"canceled", ""},
+		"000000000007": {"exited", "../../logout"},
+	}
+	e := newEnv(t, func(c *Config) {
+		c.ActionClosed = func(id string) (string, string, bool) { x, ok := ends[id]; return x.outcome, x.next, ok }
+	})
+	a := newSoftAuth(t, testHost, testOrigin)
+	e.enroll(t, "phone", a)
+	putAction(e, "0123456789ab", "browser_login", "kubelogin needs a browser login at login.example.com")
+	b := e.browser()
+	if r := b.get("/act/000000000001"); r.code != http.StatusSeeOther || r.header.Get("Location") != "/login?next=%2Fact%2F000000000001" {
+		t.Fatalf("anonymous closed action: %d %q", r.code, r.header.Get("Location"))
+	}
+	b.login(t, a, "/")
+	if r := b.get("/act/000000000001"); r.code != http.StatusSeeOther || r.header.Get("Location") != "/act/0123456789ab" {
+		t.Fatalf("closed action with an open successor: %d %q", r.code, r.header.Get("Location"))
+	}
+	for id, want := range map[string]string{
+		"000000000002": "has stopped",
+		"000000000003": "newer request replaced it",
+		"000000000004": "expired",
+		"000000000005": "finished",
+		"000000000006": "canceled",
+		"000000000007": "has stopped",
+	} {
+		r := b.get("/act/" + id)
+		if r.code != http.StatusGone || !strings.Contains(r.body, "no longer waiting") || !strings.Contains(r.body, want) || r.header.Get("Location") != "" {
+			t.Errorf("%s: %d %q", id, r.code, r.body)
+		}
+	}
+	if r := b.get("/act/0000000000ff"); r.code != http.StatusNotFound || !strings.Contains(r.body, "no longer waiting") {
+		t.Fatalf("unknown action: %d %q", r.code, r.body)
 	}
 }
 

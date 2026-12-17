@@ -18,7 +18,10 @@ var (
 	ErrPortNotHeld = errors.New("the port is not a listening socket of the tool")
 )
 
-var skipComm = map[string]bool{"xdg-open": true, "sh": true, "bash": true, "dash": true}
+var skipComm = map[string]bool{
+	"xdg-open": true, "sh": true, "bash": true, "dash": true,
+	"timeout": true, "flock": true, "env": true, "nice": true, "ionice": true, "nohup": true, "setsid": true, "stdbuf": true,
+}
 
 type Owner struct {
 	PID   int

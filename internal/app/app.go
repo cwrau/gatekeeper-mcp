@@ -287,7 +287,7 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	a.web, err = web.New(web.Config{
 		Origin: cfg.Web.Origin, SessionIdle: cfg.Web.SessionIdle, SessionMax: cfg.Web.SessionMax,
 		ClientIPHeader: cfg.Approval.ClientIPHeader, RateLimit: int(cfg.Approval.RateLimit), ActionDetail: a.actionDetail,
-		Devices: a.devices,
+		ActionClosed: a.actionClosed, Devices: a.devices,
 	}, a.mgr, a.sessions)
 	if err != nil {
 		return errors.Join(fmt.Errorf("web listener: %w", err), closeListeners())
@@ -873,4 +873,12 @@ func (a *app) actionURL(id string) string {
 		return ""
 	}
 	return a.web.ActionURL(id)
+}
+
+func (a *app) actionClosed(id string) (string, string, bool) {
+	if a.actions == nil {
+		return "", "", false
+	}
+	c, ok := a.actions.Closed(id)
+	return string(c.Outcome), c.Next, ok
 }
