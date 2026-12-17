@@ -19,9 +19,10 @@ func TestCancelAndRetryLoopIsRateLimited(t *testing.T) {
 	cs := connect(t, s, reg.Token)
 
 	start := time.Now()
-	const attempts = 40
-	notified, limited := 0, 0
-	for i := range attempts {
+	const maxAttempts = 400
+	attempts, notified, limited := 0, 0, 0
+	for i := 0; i < maxAttempts && !toolCallLimited(t, w); i++ {
+		attempts++
 		before := len(w.notif.byKind("approval"))
 		ctx, cancel := context.WithCancel(context.Background())
 		ch := make(chan callResult, 1)
@@ -80,6 +81,16 @@ func TestCancelAndRetryLoopIsRateLimited(t *testing.T) {
 	if v, err := s.admin.Pending(); err != nil || len(v) != 0 {
 		t.Fatalf("pending = %+v (%v)", v, err)
 	}
+}
+
+func toolCallLimited(t *testing.T, w *world) bool {
+	t.Helper()
+	for _, r := range w.records(t) {
+		if r.Decision == "rate-limited" && r.Tier == "" {
+			return true
+		}
+	}
+	return false
 }
 
 // The configured limits are what the running server enforces.
