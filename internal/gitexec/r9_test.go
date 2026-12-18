@@ -76,15 +76,16 @@ func TestLegitimateGitActivityIsNotTampering(t *testing.T) {
 				if a.setup != nil {
 					a.setup(t, repo)
 				}
-				before := uint64(0)
+				replaced := false
 				fired := false
 				setCheckHook(t, func(p string) {
 					if p != point || fired {
 						return
 					}
 					fired = true
-					before = inode(t, a.file(repo))
+					before := inode(t, a.file(repo))
 					a.run(t, repo)
+					replaced = inode(t, a.file(repo)) != before
 				})
 				var res Result
 				var err error
@@ -102,7 +103,7 @@ func TestLegitimateGitActivityIsNotTampering(t *testing.T) {
 				if err != nil || res.ExitCode != 0 {
 					t.Fatalf("%s: %v %+v", a.op, err, res)
 				}
-				if after := inode(t, a.file(repo)); after == before {
+				if !replaced {
 					t.Fatalf("%s did not replace %s: the case proves nothing", a.name, a.file(repo))
 				}
 				assertNoShadows(t, repo.ShadowBase)
