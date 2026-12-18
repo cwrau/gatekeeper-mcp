@@ -104,6 +104,7 @@ type pending struct {
 	rule, label, reason   string
 	requested             time.Time
 	announced             bool
+	seen                  bool
 	outcome               Outcome
 	channel               string
 	done                  chan struct{}
@@ -129,6 +130,11 @@ type Manager struct {
 	subs   map[*Stream]struct{}
 
 	actions map[string]ActionView
+	changed chan struct{}
+
+	toDevice  func() bool
+	wake      func()
+	afterFunc func(time.Duration, func())
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -139,6 +145,8 @@ type Manager struct {
 
 // closeWait bounds how long Close waits for running notifiers.
 var closeWait = 5 * time.Second
+
+const deviceFallback = time.Minute
 
 // NewManager returns a Manager whose approvals expire after timeout. A timeout
 // <= 0 is replaced by DefaultTimeout.
@@ -151,8 +159,9 @@ func NewManager(timeout time.Duration, baseURL string, n Notifier) *Manager {
 		timeout: timeout, baseURL: strings.TrimRight(baseURL, "/"), notifier: n, now: time.Now,
 		byID: map[string]*pending{}, bySecret: map[string]*pending{}, revoked: map[string]bool{},
 		subs:    map[*Stream]struct{}{},
-		actions: map[string]ActionView{},
-		lastID:  uint64(time.Now().UnixMilli()), ctx: ctx, cancel: cancel, sem: make(chan struct{}, maxNotifyInFlight),
+		actions: map[string]ActionView{}, changed: make(chan struct{}),
+		afterFunc: func(d time.Duration, f func()) { time.AfterFunc(d, f) },
+		lastID:    uint64(time.Now().UnixMilli()), ctx: ctx, cancel: cancel, sem: make(chan struct{}, maxNotifyInFlight),
 	}
 }
 
@@ -244,7 +253,25 @@ func (h *Handle) Announce() {
 		return
 	}
 	p.announced = true
-	if m.notifier == nil {
+	route, wake := m.toDevice, m.wake
+	m.mu.Unlock()
+	if route != nil && route() {
+		if wake != nil {
+			go wake()
+		}
+		m.afterFunc(deviceFallback, func() { m.sendNotification(p, true) })
+		return
+	}
+	m.sendNotification(p, false)
+}
+
+func (m *Manager) sendNotification(p *pending, fallback bool) {
+	m.mu.Lock()
+	if fallback && p.seen {
+		m.mu.Unlock()
+		return
+	}
+	if m.notifier == nil || p.decided || !m.now().Before(p.expires) {
 		m.mu.Unlock()
 		return
 	}
@@ -263,8 +290,27 @@ func (h *Handle) Announce() {
 	m.wg.Add(1)
 	tpl := m.notifyURLTpl
 	m.mu.Unlock()
+	if fallback {
+		slog.Warn("approval notification sent by notify_command: no device fetched it in time", "approval_id", p.id)
+	}
 	n := Notification{Kind: "approval", ID: p.id, Summary: Summarize(p.desc), URL: ExpandNotifyURL(tpl, m.baseURL, p.id, p.secret), Tier: p.tier}
 	go m.notify(n, p.secret)
+}
+
+func (m *Manager) MarkSeen(ids []string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, id := range ids {
+		if p := m.byID[id]; p != nil {
+			p.seen = true
+		}
+	}
+}
+
+func (m *Manager) RouteToDevices(route func() bool, wake func()) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.toDevice, m.wake = route, wake
 }
 
 // Close cancels running notifiers, drops later notifications and waits up to
@@ -390,7 +436,10 @@ func Summarize(d Desc) string {
 	b.WriteString(truncRunes(cleanText(d.Tool), maxKeyRunes))
 	for _, k := range keys {
 		v := truncRunes(cleanText(d.Facts[k]), maxFactRunes)
-		b.WriteString(" " + truncRunes(cleanKey(k), maxKeyRunes) + "=" + strconv.Quote(v))
+		b.WriteByte(' ')
+		b.WriteString(truncRunes(cleanKey(k), maxKeyRunes))
+		b.WriteByte('=')
+		b.WriteString(strconv.Quote(v))
 	}
 	s := b.String()
 	if utf8.RuneCountInString(s) > maxSummaryRune {

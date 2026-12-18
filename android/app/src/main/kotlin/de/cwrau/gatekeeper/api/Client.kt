@@ -42,7 +42,13 @@ data class QueueItem(
     val expiresAt: String,
 )
 
-data class Queue(val version: String, val items: List<QueueItem>, val signing: List<SigningItem> = emptyList())
+data class Queue(
+    val version: String,
+    val items: List<QueueItem>,
+    val signing: List<SigningItem> = emptyList(),
+    val approvals: List<ApprovalItem> = emptyList(),
+    val actions: List<ActionItem> = emptyList(),
+)
 
 data class PushKeys(val endpoint: String, val p256dh: String, val auth: String)
 
@@ -275,6 +281,14 @@ class Client(
         signedCall("POST", "/device/v1/sign/$id/refuse", JSONObject().put("reason", reason.take(200)), requireKey())
     }
 
+    fun decide(item: ApprovalItem, approve: Boolean, reason: String, by: RequestSigner): String {
+        require(Approvals.ID.matches(item.id)) { "invalid id" }
+        require(approve || reason.length <= 200) { "reason too long" }
+        val body = JSONObject().put("hash", item.hash)
+        if (!approve && reason.isNotBlank()) body.put("reason", reason)
+        return signedCall("POST", "/device/v1/approvals/${item.id}/${if (approve) "approve" else "deny"}", body, requireKey(), by).getString("status")
+    }
+
     companion object {
         fun parseQueue(o: JSONObject): Queue {
             val arr: JSONArray = o.getJSONArray("browser_logins")
@@ -296,7 +310,13 @@ class Client(
                     ),
                 )
             }
-            return Queue(o.getString("version"), items, SignView.parseItems(o.optJSONArray("signing")))
+            return Queue(
+                o.getString("version"),
+                items,
+                SignView.parseItems(o.optJSONArray("signing")),
+                Approvals.parse(o.optJSONArray("approvals")),
+                Approvals.parseActions(o.optJSONArray("actions")),
+            )
         }
     }
 }

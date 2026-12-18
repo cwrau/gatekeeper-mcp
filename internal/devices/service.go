@@ -78,6 +78,7 @@ type Options struct {
 	RateLimit      int
 	Now            func() time.Time
 	Phone          PhoneRequests
+	Approvals      Approvals
 }
 
 type Enrollment struct {
@@ -450,7 +451,7 @@ func (s *Service) Stop() {
 	s.bg.Wait()
 }
 
-func Version(items []browserrelay.Item, signing []phonesign.Item) string {
+func Version(items []browserrelay.Item, signing []phonesign.Item, approvals []ApprovalItem, actions []ActionItem) string {
 	var b bytes.Buffer
 	for _, it := range items {
 		b.WriteString(it.ID)
@@ -458,6 +459,12 @@ func Version(items []browserrelay.Item, signing []phonesign.Item) string {
 	}
 	for _, it := range signing {
 		fmt.Fprintf(&b, "sign %s %t %d\n", it.ID, it.Waiting, it.ExpiresAt.Unix())
+	}
+	for _, it := range approvals {
+		fmt.Fprintf(&b, "approval %s %s %d\n", it.ID, it.Hash, it.ExpiresAt.Unix())
+	}
+	for _, it := range actions {
+		fmt.Fprintf(&b, "action %s %d\n", it.ID, it.ExpiresAt.Unix())
 	}
 	return hostauth.BodyHash(b.Bytes())[:32]
 }

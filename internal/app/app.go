@@ -270,7 +270,7 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	phone := a.newPhoneSigner(al)
 	a.devices = devices.New(devices.Options{
 		Store: a.sessions, Relay: a.deviceRelay, Origin: cfg.Web.Origin, Audit: al, Push: push,
-		ClientIPHeader: cfg.Approval.ClientIPHeader, Phone: phone,
+		ClientIPHeader: cfg.Approval.ClientIPHeader, Phone: phone, Approvals: a.mgr,
 	})
 	defer a.devices.Stop()
 	defer phone.Stop()
@@ -279,6 +279,8 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	a.actions.RouteToDevices(func(k actions.Kind) bool {
 		return (k == actions.BrowserLogin || k == actions.DeviceCode || k == actions.PhoneSign) && devs.PushReachable()
 	})
+	a.mgr.RouteToDevices(devs.ApprovalReachable, func() { devs.Wake(true) })
+	defer a.mgr.RouteToDevices(nil, nil)
 	relay, err := a.startBrowserRelay(cfg, al)
 	if err != nil {
 		return errors.Join(err, closeListeners())

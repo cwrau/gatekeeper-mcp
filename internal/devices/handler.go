@@ -53,6 +53,8 @@ type QueueResponse struct {
 	Version       string              `json:"version"`
 	BrowserLogins []browserrelay.Item `json:"browser_logins"`
 	Signing       []phonesign.Item    `json:"signing"`
+	Approvals     []ApprovalItem      `json:"approvals"`
+	Actions       []ActionItem        `json:"actions"`
 }
 
 type RelayRequest struct {
@@ -200,12 +202,25 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.authenticated(w, r, http.MethodPost, true, func(w http.ResponseWriter, r *http.Request, c caller) {
 			s.serveSignAnswer(w, r, c.dev, c.st, c.body, rest[len("sign/"):], c.confirmed)
 		})
+	case strings.HasPrefix(rest, "approvals/") && post && decisionPath(rest[len("approvals/"):]) != "":
+		id, verb, _ := strings.Cut(rest[len("approvals/"):], "/")
+		s.authenticated(w, r, http.MethodPost, true, func(w http.ResponseWriter, r *http.Request, c caller) {
+			s.serveDecision(w, r, c, id, verb == "approve")
+		})
 	default:
 		writePlain(w, http.StatusNotFound, "not found")
 	}
 }
 
 func validItemID(id string) bool { return lowerHex(id, itemIDLen) }
+
+func decisionPath(p string) string {
+	id, verb, ok := strings.Cut(p, "/")
+	if !ok || !validItemID(id) || (verb != "approve" && verb != "deny") {
+		return ""
+	}
+	return verb
+}
 
 func (s *Service) serveServerKey(w http.ResponseWriter, r *http.Request) {
 	if !s.lim.open.Allow(s.clientKey(r)) {
@@ -416,7 +431,19 @@ func (s *Service) queue() []browserrelay.Item {
 	return items
 }
 
-func (s *Service) serveQueue(w http.ResponseWriter, r *http.Request, _ session.Device, st *devState, _ []byte) {
+func (s *Service) writeQueue(w http.ResponseWriter, r *http.Request, d session.Device, resp QueueResponse) {
+	s.writeSigned(w, r, http.StatusOK, resp)
+	if s.o.Approvals == nil || len(d.ConfirmKey) == 0 || len(resp.Approvals) == 0 {
+		return
+	}
+	ids := make([]string, 0, len(resp.Approvals))
+	for _, a := range resp.Approvals {
+		ids = append(ids, a.ID)
+	}
+	s.o.Approvals.MarkSeen(ids)
+}
+
+func (s *Service) serveQueue(w http.ResponseWriter, r *http.Request, d session.Device, st *devState, _ []byte) {
 	q := r.URL.Query()
 	for k, v := range q {
 		if (k != "wait" && k != "seen") || len(v) != 1 {
@@ -451,15 +478,16 @@ func (s *Service) serveQueue(w http.ResponseWriter, r *http.Request, _ session.D
 	deadline := time.NewTimer(wait)
 	defer deadline.Stop()
 	for {
-		ch, pch := s.waitChan(), s.phoneChanged()
+		ch, pch, ach := s.waitChan(), s.phoneChanged(), s.approvalsChanged()
 		items, signing := s.queue(), s.signing()
-		v := Version(items, signing)
-		resp := QueueResponse{Version: v, BrowserLogins: items, Signing: signing}
+		approvals, acts := s.approvals()
+		v := Version(items, signing, approvals, acts)
+		resp := QueueResponse{Version: v, BrowserLogins: items, Signing: signing, Approvals: approvals, Actions: acts}
 		if wait == 0 || seen == "" || v != seen {
-			s.writeSigned(w, r, http.StatusOK, resp)
+			s.writeQueue(w, r, d, resp)
 			return
 		}
-		if !s.waitChange(r.Context(), st, ch, pch, deadline.C, nextExpiry(items, signing)) {
+		if !s.waitChange(r.Context(), st, ch, pch, ach, deadline.C, nextExpiry(resp)) {
 			if st.ctx.Err() != nil && s.ctx.Err() == nil {
 				s.fail(w, r, http.StatusUnauthorized, "device revoked")
 				return
@@ -471,29 +499,35 @@ func (s *Service) serveQueue(w http.ResponseWriter, r *http.Request, _ session.D
 			if r.Context().Err() != nil {
 				return
 			}
-			s.writeSigned(w, r, http.StatusOK, resp)
+			s.writeQueue(w, r, d, resp)
 			return
 		}
 	}
 }
 
-func nextExpiry(items []browserrelay.Item, signing []phonesign.Item) time.Time {
+func nextExpiry(q QueueResponse) time.Time {
 	var next time.Time
 	consider := func(t time.Time) {
 		if next.IsZero() || t.Before(next) {
 			next = t
 		}
 	}
-	for _, it := range items {
+	for _, it := range q.BrowserLogins {
 		consider(it.ExpiresAt)
 	}
-	for _, it := range signing {
+	for _, it := range q.Signing {
+		consider(it.ExpiresAt)
+	}
+	for _, it := range q.Approvals {
+		consider(it.ExpiresAt)
+	}
+	for _, it := range q.Actions {
 		consider(it.ExpiresAt)
 	}
 	return next
 }
 
-func (s *Service) waitChange(ctx context.Context, st *devState, ch, pch <-chan struct{}, deadline <-chan time.Time, next time.Time) bool {
+func (s *Service) waitChange(ctx context.Context, st *devState, ch, pch, ach <-chan struct{}, deadline <-chan time.Time, next time.Time) bool {
 	var expiry <-chan time.Time
 	if !next.IsZero() {
 		t := time.NewTimer(max(next.Sub(s.o.Now()), 0) + 10*time.Millisecond)
@@ -504,6 +538,8 @@ func (s *Service) waitChange(ctx context.Context, st *devState, ch, pch <-chan s
 	case <-ch:
 		return true
 	case <-pch:
+		return true
+	case <-ach:
 		return true
 	case <-expiry:
 		return true

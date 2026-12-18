@@ -104,6 +104,8 @@ func (m *Manager) emitLocked(e Event) {
 		m.events = append(m.events[:0], m.events[1:]...)
 	}
 	m.events = append(m.events, e)
+	close(m.changed)
+	m.changed = make(chan struct{})
 	for s := range m.subs {
 		select {
 		case s.ch <- e:
@@ -111,6 +113,12 @@ func (m *Manager) emitLocked(e Event) {
 			m.dropLocked(s)
 		}
 	}
+}
+
+func (m *Manager) Changed() <-chan struct{} {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.changed
 }
 
 // Subscribe starts a stream. With hasSince it resumes after event id since when the log still has

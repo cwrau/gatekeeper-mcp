@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import de.cwrau.gatekeeper.api.ApprovalItem
 import de.cwrau.gatekeeper.api.QueueItem
 import de.cwrau.gatekeeper.sign.SigningItem
 import de.cwrau.gatekeeper.sign.Visible
@@ -22,6 +23,7 @@ object Notifications {
     private const val CH_SERVICE = "listener"
     private const val CH_RESULT = "results"
     private const val CH_SIGNING = "signing"
+    private const val CH_APPROVALS = "approvals"
 
     fun channels(ctx: Context) {
         val nm = ctx.getSystemService(NotificationManager::class.java)
@@ -29,6 +31,7 @@ object Notifications {
         nm.createNotificationChannel(NotificationChannel(CH_SERVICE, ctx.getString(R.string.channel_listener), NotificationManager.IMPORTANCE_LOW))
         nm.createNotificationChannel(NotificationChannel(CH_RESULT, ctx.getString(R.string.channel_results), NotificationManager.IMPORTANCE_DEFAULT))
         nm.createNotificationChannel(NotificationChannel(CH_SIGNING, ctx.getString(R.string.channel_signing), NotificationManager.IMPORTANCE_HIGH))
+        nm.createNotificationChannel(NotificationChannel(CH_APPROVALS, ctx.getString(R.string.channel_approvals), NotificationManager.IMPORTANCE_HIGH))
     }
 
     private fun open(ctx: Context, itemId: String?): PendingIntent {
@@ -79,6 +82,21 @@ object Notifications {
             .setContentText(ctx.getString(R.string.signing_notification_text, Visible.text(item.repo, keepNewlines = false)))
             .setContentIntent(pi)
             .setAutoCancel(true)
+            .setCategory(Notification.CATEGORY_REMINDER)
+            .build()
+        post(ctx, loginId(item.id), n)
+    }
+
+    fun approval(ctx: Context, item: ApprovalItem) {
+        val i = Intent(ctx, ApprovalActivity::class.java).putExtra(ApprovalActivity.EXTRA_ID, item.id)
+        val pi = PendingIntent.getActivity(ctx, item.id.hashCode(), i, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val n = Notification.Builder(ctx, CH_APPROVALS)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(ctx.getString(R.string.approval_notification_title, Visible.text(item.tool, keepNewlines = false)))
+            .setContentText(ctx.getString(R.string.approval_notification_text, Visible.text(item.sessionLabel.ifEmpty { item.session }, keepNewlines = false), item.tier))
+            .setContentIntent(pi)
+            .setAutoCancel(true)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
             .setCategory(Notification.CATEGORY_REMINDER)
             .build()
         post(ctx, loginId(item.id), n)

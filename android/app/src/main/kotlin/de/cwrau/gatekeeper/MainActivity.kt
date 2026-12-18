@@ -23,6 +23,9 @@ import androidx.browser.customtabs.CustomTabsClient
 import androidx.browser.customtabs.CustomTabsIntent
 import com.google.zxing.integration.android.IntentIntegrator
 import de.cwrau.gatekeeper.RelayState.Phase
+import de.cwrau.gatekeeper.api.ActionItem
+import de.cwrau.gatekeeper.api.ApprovalItem
+import de.cwrau.gatekeeper.api.Approvals
 import de.cwrau.gatekeeper.api.Client
 import de.cwrau.gatekeeper.api.EnrollPayload
 import de.cwrau.gatekeeper.api.Queue
@@ -176,11 +179,13 @@ class MainActivity : Activity() {
         val q = queue
         if (q == null) {
             content.addView(text(getString(R.string.loading)))
-        } else if (q.items.isEmpty() && q.signing.isEmpty()) {
+        } else if (q.items.isEmpty() && q.signing.isEmpty() && q.approvals.isEmpty() && q.actions.isEmpty()) {
             content.addView(text(getString(R.string.nothing_waiting)))
         } else {
+            for (a in q.approvals) renderApproval(a)
             for (s in q.signing) renderSigning(s)
             for (item in q.items) renderItem(item)
+            for (a in q.actions) renderAction(a)
         }
         content.addView(button(getString(if (prefs.push == null) R.string.push_setup else R.string.push_change)) { setupPush(true) })
         content.addView(button(getString(R.string.forget)) {
@@ -226,6 +231,36 @@ class MainActivity : Activity() {
         box.addView(button(getString(R.string.review_and_sign)) {
             startActivity(Intent(this, SignActivity::class.java).putExtra(SignActivity.EXTRA_ID, s.id))
         })
+        content.addView(box)
+    }
+
+    private fun renderApproval(a: ApprovalItem) {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(12), 0, dp(12))
+        }
+        box.addView(TextView(this).apply {
+            val session = a.sessionLabel.ifEmpty { a.session }
+            text = getString(R.string.approval_item, Visible.text(a.tool, keepNewlines = false), Visible.text(session, keepNewlines = false), timeLeft(a.expiresAt))
+            setTypeface(typeface, Typeface.BOLD)
+        })
+        box.addView(button(getString(R.string.review_approval)) {
+            startActivity(Intent(this, ApprovalActivity::class.java).putExtra(ApprovalActivity.EXTRA_ID, a.id))
+        })
+        content.addView(box)
+    }
+
+    private fun renderAction(a: ActionItem) {
+        val origin = prefs.origin ?: return
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(12), 0, dp(12))
+        }
+        box.addView(TextView(this).apply {
+            text = getString(R.string.action_item, Visible.text(a.summary, keepNewlines = false), timeLeft(a.expiresAt))
+            setTypeface(typeface, Typeface.BOLD)
+        })
+        box.addView(button(getString(R.string.open_in_browser)) { openUrl(Approvals.actionUrl(origin, a.id)) })
         content.addView(box)
     }
 
@@ -329,7 +364,7 @@ class MainActivity : Activity() {
         newClient = { t -> prefs.client(t) },
         listener = object : Poller.Listener {
             override fun onQueue(q: Queue, live: () -> Boolean) {
-                prefs.markNotified(q.items.map { it.id } + q.signing.map { it.id })
+                prefs.markNotified(q.items.map { it.id } + q.signing.map { it.id } + q.approvals.map { it.id })
                 runOnUiThread {
                     if (!live()) return@runOnUiThread
                     queue = q
