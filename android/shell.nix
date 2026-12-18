@@ -9,8 +9,8 @@ let
     };
   };
   sdk = (pkgs.androidenv.composeAndroidPackages {
-    platformVersions = [ "36" ];
-    buildToolsVersions = [ "36.0.0" ];
+    platformVersions = [ "37.0" ];
+    buildToolsVersions = [ "37.0.0" ];
     includeEmulator = false;
     includeSystemImages = false;
     includeNDK = false;

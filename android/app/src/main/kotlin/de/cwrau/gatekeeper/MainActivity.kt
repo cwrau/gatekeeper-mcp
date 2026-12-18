@@ -27,6 +27,8 @@ import de.cwrau.gatekeeper.api.Client
 import de.cwrau.gatekeeper.api.EnrollPayload
 import de.cwrau.gatekeeper.api.Queue
 import de.cwrau.gatekeeper.api.QueueItem
+import de.cwrau.gatekeeper.sign.SigningItem
+import de.cwrau.gatekeeper.sign.Visible
 import org.unifiedpush.android.connector.UnifiedPush
 import java.net.URI
 import java.time.Duration
@@ -174,9 +176,10 @@ class MainActivity : Activity() {
         val q = queue
         if (q == null) {
             content.addView(text(getString(R.string.loading)))
-        } else if (q.items.isEmpty()) {
+        } else if (q.items.isEmpty() && q.signing.isEmpty()) {
             content.addView(text(getString(R.string.nothing_waiting)))
         } else {
+            for (s in q.signing) renderSigning(s)
             for (item in q.items) renderItem(item)
         }
         content.addView(button(getString(if (prefs.push == null) R.string.push_setup else R.string.push_change)) { setupPush(true) })
@@ -211,8 +214,25 @@ class MainActivity : Activity() {
         content.addView(box)
     }
 
-    private fun timeLeft(item: QueueItem): String = try {
-        val d = Duration.between(Instant.now(), OffsetDateTime.parse(item.expiresAt).toInstant())
+    private fun renderSigning(s: SigningItem) {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(12), 0, dp(12))
+        }
+        box.addView(TextView(this).apply {
+            text = getString(R.string.signing_item, Visible.text(s.repo, keepNewlines = false), timeLeft(s.expiresAt))
+            setTypeface(typeface, Typeface.BOLD)
+        })
+        box.addView(button(getString(R.string.review_and_sign)) {
+            startActivity(Intent(this, SignActivity::class.java).putExtra(SignActivity.EXTRA_ID, s.id))
+        })
+        content.addView(box)
+    }
+
+    private fun timeLeft(item: QueueItem): String = timeLeft(item.expiresAt)
+
+    private fun timeLeft(expiresAt: String): String = try {
+        val d = Duration.between(Instant.now(), OffsetDateTime.parse(expiresAt).toInstant())
         if (d.isNegative) getString(R.string.expired) else getString(R.string.minutes_left, d.toMinutes(), d.seconds % 60)
     } catch (e: java.time.format.DateTimeParseException) {
         ""
@@ -256,9 +276,10 @@ class MainActivity : Activity() {
         Thread({
             val msg = try {
                 val signer = KeystoreSigner.fresh()
+                val confirm = ConfirmKey.fresh()
                 val bootstrap = Client(p.origin, p.name, signer, null, connect = prefs.connect)
                 val key = bootstrap.fetchServerKey(p.serverKeySha256)
-                val returned = bootstrap.enroll(p.token, key, prefs.push)
+                val returned = bootstrap.enroll(p.token, key, prefs.push, confirm)
                 if (!Base64.getDecoder().decode(returned).contentEquals(key)) throw SecurityException("server key changed during enrollment")
                 prefs.saveEnrollment(p.origin, p.name, key)
                 getString(R.string.enrolled)
@@ -308,7 +329,7 @@ class MainActivity : Activity() {
         newClient = { t -> prefs.client(t) },
         listener = object : Poller.Listener {
             override fun onQueue(q: Queue, live: () -> Boolean) {
-                prefs.markNotified(q.items.map { it.id })
+                prefs.markNotified(q.items.map { it.id } + q.signing.map { it.id })
                 runOnUiThread {
                     if (!live()) return@runOnUiThread
                     queue = q

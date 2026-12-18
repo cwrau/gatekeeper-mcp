@@ -1,6 +1,8 @@
 package de.cwrau.gatekeeper.api
 
 import com.google.crypto.tink.subtle.Ed25519Verify
+import de.cwrau.gatekeeper.sign.SignView
+import de.cwrau.gatekeeper.sign.SigningItem
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
@@ -40,7 +42,7 @@ data class QueueItem(
     val expiresAt: String,
 )
 
-data class Queue(val version: String, val items: List<QueueItem>)
+data class Queue(val version: String, val items: List<QueueItem>, val signing: List<SigningItem> = emptyList())
 
 data class PushKeys(val endpoint: String, val p256dh: String, val auth: String)
 
@@ -134,7 +136,7 @@ class HttpTransport : Transport {
     }
 
     companion object {
-        private const val MAX_BODY = 1 shl 20
+        private const val MAX_BODY = 4 shl 20
     }
 }
 
@@ -187,13 +189,13 @@ class Client(
         }
     }
 
-    private fun signedCall(method: String, pathAndQuery: String, body: JSONObject?, key: ByteArray): JSONObject {
+    private fun signedCall(method: String, pathAndQuery: String, body: JSONObject?, key: ByteArray, by: RequestSigner = signer): JSONObject {
         val raw = body?.toString()?.toByteArray(Charsets.UTF_8)
         val bodyHash = Protocol.sha256Hex(raw ?: ByteArray(0))
         val time = now().toString()
         val nonce = nonce()
         val headers = baseHeaders()
-        val sig = signer.sign(Protocol.requestMessage(device, method, pathAndQuery, time, nonce, bodyHash))
+        val sig = by.sign(Protocol.requestMessage(device, method, pathAndQuery, time, nonce, bodyHash))
         headers[Protocol.HEADER_DEVICE] = device
         headers[Protocol.HEADER_TIME] = time
         headers[Protocol.HEADER_NONCE] = nonce
@@ -221,11 +223,12 @@ class Client(
 
     private fun requireKey(): ByteArray = serverKey ?: throw IllegalStateException("not enrolled")
 
-    fun enroll(token: String, key: ByteArray, push: PushKeys?): String {
+    fun enroll(token: String, key: ByteArray, push: PushKeys?, confirmKeyDer: ByteArray? = null): String {
         val body = JSONObject()
             .put("name", device)
             .put("token", token)
             .put("public_key", Base64.getEncoder().encodeToString(signer.publicKeyDer))
+        if (confirmKeyDer != null) body.put("confirm_key", Base64.getEncoder().encodeToString(confirmKeyDer))
         if (push != null) body.put("push", pushJson(push))
         val out = signedCall("POST", "/device/v1/enroll", body, key)
         if (out.getString("device") != device) throw ForgedResponseException("enrolled under another name")
@@ -246,6 +249,30 @@ class Client(
 
     fun updatePush(p: PushKeys) {
         signedCall("POST", "/device/v1/push", pushJson(p), requireKey())
+    }
+
+    private fun requireSignId(id: String) = require(Regex("^[0-9a-f]{12}$").matches(id)) { "invalid id" }
+
+    fun signRequest(id: String): SignView {
+        requireSignId(id)
+        val v = SignView.parse(signedCall("GET", "/device/v1/sign/$id", null, requireKey()))
+        if (v.id != id) throw ForgedResponseException("answer for another signing request")
+        return v
+    }
+
+    fun answerSign(id: String, index: Int, fingerprint: String, signature: ByteArray, counter: Int, by: RequestSigner = signer) {
+        requireSignId(id)
+        val body = JSONObject()
+            .put("index", index)
+            .put("key", fingerprint)
+            .put("signature", Base64.getEncoder().encodeToString(signature))
+            .put("card_counter", counter)
+        signedCall("POST", "/device/v1/sign/$id", body, requireKey(), by)
+    }
+
+    fun refuseSign(id: String, reason: String) {
+        requireSignId(id)
+        signedCall("POST", "/device/v1/sign/$id/refuse", JSONObject().put("reason", reason.take(200)), requireKey())
     }
 
     companion object {
@@ -269,7 +296,7 @@ class Client(
                     ),
                 )
             }
-            return Queue(o.getString("version"), items)
+            return Queue(o.getString("version"), items, SignView.parseItems(o.optJSONArray("signing")))
         }
     }
 }

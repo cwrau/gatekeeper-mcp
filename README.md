@@ -259,6 +259,7 @@ signing:
 - A remote push that re-signs several commits sends them as one batch: the user reviews the whole list once and enters the PIN once, then each commit is signed only if it matches the next entry exactly (same tree, author and message, and its parent is the commit just signed). Anything else ends the batch.
 - At most 2 open requests, 50 commits per batch. The card's signature counter is audited with each signature (`phase: device`, `tool: phone_sign`). Re-signs of a remote push count against `max_signatures_per_day` as usual.
 - `card_keys` (40 hex digits, spaces allowed) and `phone_timeout` apply to the next request.
+- The app needs Android 11 or newer (for the biometric-bound confirm key) and a USB OpenPGP card with an Ed25519 signing key. A device enrolled with an older app version has no confirm key: remove it and enroll it again. The app refuses a card with fewer than 2 PIN tries left, a commit with headers it does not show (for example `encoding` or `mergetag`), a batch commit whose committer name or email differs from the first commit's (the app shows that committer once, above the list), and any commit that does not parse strictly; sign those at the laptop.
 
 ### Web login with passkeys
 

@@ -7,8 +7,8 @@ val releasePasswordFile = providers.environmentVariable("GK_ANDROID_KEYSTORE_PAS
 
 android {
     namespace = "de.cwrau.gatekeeper"
-    compileSdk = 36
-    buildToolsVersion = "36.0.0"
+    compileSdk = 37
+    buildToolsVersion = "37.0.0"
 
     defaultConfig {
         applicationId = "de.cwrau.gatekeeper"
@@ -66,6 +66,8 @@ dependencies {
     implementation("org.unifiedpush.android:connector:3.3.6")
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     implementation("com.google.crypto.tink:tink:1.24.0")
+    implementation("com.yubico.yubikit:android:3.4.0")
+    implementation("com.yubico.yubikit:openpgp:3.4.0")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20261213")

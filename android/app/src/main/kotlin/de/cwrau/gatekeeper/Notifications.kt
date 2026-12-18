@@ -10,6 +10,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import de.cwrau.gatekeeper.api.QueueItem
+import de.cwrau.gatekeeper.sign.SigningItem
+import de.cwrau.gatekeeper.sign.Visible
 
 object Notifications {
     const val LISTENING_ID = 1
@@ -19,12 +21,14 @@ object Notifications {
     private const val CH_LOGIN = "logins"
     private const val CH_SERVICE = "listener"
     private const val CH_RESULT = "results"
+    private const val CH_SIGNING = "signing"
 
     fun channels(ctx: Context) {
         val nm = ctx.getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel(CH_LOGIN, ctx.getString(R.string.channel_logins), NotificationManager.IMPORTANCE_HIGH))
         nm.createNotificationChannel(NotificationChannel(CH_SERVICE, ctx.getString(R.string.channel_listener), NotificationManager.IMPORTANCE_LOW))
         nm.createNotificationChannel(NotificationChannel(CH_RESULT, ctx.getString(R.string.channel_results), NotificationManager.IMPORTANCE_DEFAULT))
+        nm.createNotificationChannel(NotificationChannel(CH_SIGNING, ctx.getString(R.string.channel_signing), NotificationManager.IMPORTANCE_HIGH))
     }
 
     private fun open(ctx: Context, itemId: String?): PendingIntent {
@@ -60,6 +64,20 @@ object Notifications {
             .setContentTitle(ctx.getString(loginTitle(item.kind), item.tool))
             .setContentText(ctx.getString(R.string.login_text, item.originHost))
             .setContentIntent(open(ctx, item.id))
+            .setAutoCancel(true)
+            .setCategory(Notification.CATEGORY_REMINDER)
+            .build()
+        post(ctx, loginId(item.id), n)
+    }
+
+    fun signing(ctx: Context, item: SigningItem) {
+        val i = Intent(ctx, SignActivity::class.java).putExtra(SignActivity.EXTRA_ID, item.id)
+        val pi = PendingIntent.getActivity(ctx, item.id.hashCode(), i, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val n = Notification.Builder(ctx, CH_SIGNING)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(ctx.getString(R.string.signing_notification_title))
+            .setContentText(ctx.getString(R.string.signing_notification_text, Visible.text(item.repo, keepNewlines = false)))
+            .setContentIntent(pi)
             .setAutoCancel(true)
             .setCategory(Notification.CATEGORY_REMINDER)
             .build()

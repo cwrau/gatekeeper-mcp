@@ -30,6 +30,7 @@ class Prefs(context: Context) {
     fun forget() {
         p.edit().remove(ORIGIN).remove(NAME).remove(SERVER_KEY).remove(NOTIFIED).apply()
         KeystoreSigner.delete()
+        ConfirmKey.delete()
     }
 
     fun client(transport: HttpTransport = HttpTransport()): Client? {

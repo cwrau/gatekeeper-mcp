@@ -48,4 +48,60 @@
     <string name="queue_error">Could not reach gatekeeper: %1$s</string>
     <string name="starting_listener">Starting the listener…</string>
     <string name="not_https">Refusing to open a login page that is not https.</string>
+    <string name="channel_signing">Signatures waiting</string>
+    <string name="signing_notification_title">A commit signature waits on the phone</string>
+    <string name="signing_notification_text">for %1$s. Plug in your card and tap to review.</string>
+    <string name="signing_item">Signature for %1$s. %2$s</string>
+    <string name="review_and_sign">Review and sign</string>
+    <string name="sign_title">Sign with your card</string>
+    <string name="sign_where">Repository %1$s\nSession %2$s on %3$s</string>
+    <string name="sign_when">Signed as of %1$s, request expires %2$s</string>
+    <plurals name="sign_count">
+        <item quantity="one">%1$d commit to sign</item>
+        <item quantity="other">%1$d commits to sign, in this order</item>
+    </plurals>
+    <plurals name="sign_button">
+        <item quantity="one">Sign %1$d commit</item>
+        <item quantity="other">Sign all %1$d commits</item>
+    </plurals>
+    <string name="sign_author">Author %1$s</string>
+    <string name="sign_committer">Committer of every commit: %1$s</string>
+    <string name="sign_parents">Parents %1$s</string>
+    <string name="sign_parent_entry">list entry %1$d</string>
+    <string name="sign_root">none (first commit)</string>
+    <plurals name="sign_changes">
+        <item quantity="one">%1$d file changed (+%2$d/-%3$d)</item>
+        <item quantity="other">%1$d files changed (+%2$d/-%3$d)</item>
+    </plurals>
+    <string name="sign_changes_truncated">(at least; git\'s list was cut)</string>
+    <plurals name="sign_more_files">
+        <item quantity="one">… and %1$d more file</item>
+        <item quantity="other">… and %1$d more files</item>
+    </plurals>
+    <string name="sign_no_changes_listed">Gatekeeper did not list the changed files.</string>
+    <string name="sign_gone">This signing request is no longer open.</string>
+    <string name="sign_error">Signing failed: %1$s</string>
+    <string name="sign_accepted_elsewhere">This request was already accepted on device %1$s.</string>
+    <string name="sign_nothing_waiting">Nothing waits for a signature in this request right now.</string>
+    <string name="sign_needs_confirm_key">This phone has no confirmation key. Enroll it again (gatekeeper device add) to sign on the phone; it needs Android 11 or newer and a screen lock.</string>
+    <string name="card_reading">Reading the card…</string>
+    <string name="card_seen">Card %1$d, PIN tries left: %2$d.</string>
+    <string name="card_wrong_key">The card (serial %1$d) does not hold a signing key gatekeeper accepts. Plug in the right card.</string>
+    <string name="card_ok">Card %1$d, signing key %2$s, PIN tries left: %3$d.</string>
+    <string name="card_error">Could not read the card: %1$s</string>
+    <string name="card_plug_in">Plug the card into the phone and allow the USB access.</string>
+    <string name="card_pin">Card PIN</string>
+    <string name="card_pin_empty">Enter the card PIN first.</string>
+    <string name="sign_refuse">Refuse</string>
+    <string name="sign_refused">Refused. The commit fails on the computer.</string>
+    <string name="close">Close</string>
+    <string name="sign_confirm_title">Confirm the signature request</string>
+    <string name="sign_not_confirmed">Not confirmed: %1$s</string>
+    <string name="sign_running">Signing… keep the card plugged in.</string>
+    <string name="sign_progress">Signed %1$d of %2$d, card counter %3$d. Keep the card plugged in.</string>
+    <string name="sign_done">Signed %1$d. Card signature counter %2$d. You can unplug the card.</string>
+    <string name="sign_partial">Signed %1$d of %2$d; gatekeeper ended the request.</string>
+    <string name="sign_card_refused">Not signed: %1$s</string>
+    <string name="sign_stopped">Stopped, nothing more signed: %1$s</string>
+    <string name="sign_wrong_pin">Wrong PIN, nothing was signed. PIN tries left: %1$d.</string>
 </resources>
