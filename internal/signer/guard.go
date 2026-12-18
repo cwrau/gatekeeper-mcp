@@ -8,10 +8,12 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/cwrau/gatekeeper-mcp/internal/actions"
 	"github.com/cwrau/gatekeeper-mcp/internal/gitexec"
 	"github.com/cwrau/gatekeeper-mcp/internal/phonesign"
+	"github.com/cwrau/gatekeeper-mcp/internal/pinremote"
 	"github.com/cwrau/gatekeeper-mcp/internal/pinunlock"
 )
 
@@ -26,18 +28,35 @@ type Phone interface {
 	Sign(ctx context.Context, c phonesign.Call) (phonesign.Result, error)
 }
 
+type PINUnlocker interface {
+	Unlock(ctx context.Context, c pinremote.Call) ([]byte, string, error)
+	Report(id, state string, triesAfter int)
+}
+
 type Guard struct {
 	Handles *pinunlock.Handles
 	Actions Raiser
 	Helper  func() string
 	Phone   Phone
+	PIN     PINUnlocker
+	Tries   func(ctx context.Context, serial string) (int, error)
 
 	mu   sync.Mutex
 	last string
 
-	rmu  sync.Mutex
-	runs map[string]*Run
+	rmu     sync.Mutex
+	runs    map[string]*Run
+	retries map[string]*retry
 }
+
+type retry struct {
+	parent *Run
+	run    *pinunlock.Run
+	id     string
+	serial string
+}
+
+const triesTimeout = 15 * time.Second
 
 type RunOptions struct {
 	Ctx   phonesign.Context
@@ -55,6 +74,7 @@ type Run struct {
 	mu        sync.Mutex
 	phoneErr  error
 	phoneDone bool
+	unlocking bool
 }
 
 func (g *Guard) Begin() (*Run, error) { return g.BeginWith(RunOptions{}) }
@@ -84,20 +104,152 @@ func (r *Run) End() {
 	}
 	r.g.rmu.Lock()
 	delete(r.g.runs, r.run.Handle())
+	var left []*retry
+	for h, rt := range r.g.retries {
+		if rt.parent == r {
+			left = append(left, rt)
+			delete(r.g.retries, h)
+		}
+	}
 	r.g.rmu.Unlock()
+	for _, rt := range left {
+		rt.run.End()
+		r.g.PIN.Report(rt.id, pinremote.StateFailed, -1)
+	}
 	r.cancel()
 	r.run.End()
 }
 
 func (g *Guard) Sign(ctx context.Context, handle, key string, payload []byte) pinunlock.SignAnswer {
-	fallback := pinunlock.SignAnswer{Fallback: true}
 	g.rmu.Lock()
 	r := g.runs[handle]
 	g.rmu.Unlock()
-	if r == nil || g.Phone == nil {
+	if r == nil {
+		return pinunlock.SignAnswer{Fallback: true}
+	}
+	switch seen := r.run.Seen(); {
+	case seen.GetPIN:
+		return g.unlock(ctx, r, seen.Serial, key, payload)
+	case seen.Confirm:
+		return g.phoneSign(ctx, r, key, payload)
+	}
+	return pinunlock.SignAnswer{Fallback: true}
+}
+
+func (g *Guard) unlock(ctx context.Context, r *Run, serial, key string, payload []byte) pinunlock.SignAnswer {
+	fallback := pinunlock.SignAnswer{Fallback: true}
+	if g.PIN == nil || g.Handles == nil {
 		return fallback
 	}
-	if seen := r.run.Seen(); !seen.Confirm || seen.GetPIN {
+	r.mu.Lock()
+	if r.unlocking {
+		r.mu.Unlock()
+		return fallback
+	}
+	r.unlocking = true
+	r.mu.Unlock()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(r.ctx, cancel)
+	defer stop()
+	pin, id, err := g.PIN.Unlock(ctx, pinremote.Call{KeyArg: key, Payload: payload, Serial: serial, Ctx: r.opts.Ctx, Batch: r.opts.Batch, Index: r.opts.Index})
+	defer clear(pin)
+	if errors.Is(err, pinremote.ErrNotApplicable) {
+		r.mu.Lock()
+		r.unlocking = false
+		r.mu.Unlock()
+		slog.Info("the PIN cannot be asked on the phone", "reason", err)
+		return fallback
+	}
+	handle := ""
+	if err == nil {
+		handle, err = g.retry(r, id, pin, serial)
+	}
+	if err != nil {
+		r.mu.Lock()
+		r.phoneErr = err
+		r.mu.Unlock()
+		slog.Warn("unlocking the card from the phone failed", "error", err)
+		return pinunlock.SignAnswer{Error: err.Error()}
+	}
+	return pinunlock.SignAnswer{Retry: handle}
+}
+
+func (g *Guard) triesLeft(serial string) int {
+	if g.Tries == nil {
+		return -1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), triesTimeout)
+	defer cancel()
+	t, err := g.Tries(ctx, serial)
+	if err != nil {
+		return -1
+	}
+	return t
+}
+
+func (g *Guard) retry(r *Run, id string, pin []byte, serial string) (string, error) {
+	if t := g.triesLeft(serial); t < pinremote.MinTries {
+		g.PIN.Report(id, pinremote.StateFailed, t)
+		return "", fmt.Errorf("the card PIN was not used: the card has %d PIN tries left or they could not be read", t)
+	}
+	nr, err := g.Handles.Begin()
+	if err == nil {
+		if err = nr.Offer(pin, serial, pinunlock.MaxPINTTL); err != nil {
+			nr.End()
+		}
+	}
+	if err != nil {
+		g.PIN.Report(id, pinremote.StateFailed, -1)
+		return "", fmt.Errorf("handing the PIN to gpg: %w", err)
+	}
+	g.rmu.Lock()
+	defer g.rmu.Unlock()
+	if g.runs[r.run.Handle()] != r {
+		nr.End()
+		g.PIN.Report(id, pinremote.StateFailed, -1)
+		return "", errors.New("the signing run ended")
+	}
+	if g.retries == nil {
+		g.retries = map[string]*retry{}
+	}
+	g.retries[nr.Handle()] = &retry{parent: r, run: nr, id: id, serial: serial}
+	return nr.Handle(), nil
+}
+
+func (g *Guard) Result(handle string, res pinunlock.Result) {
+	g.rmu.Lock()
+	rt := g.retries[handle]
+	delete(g.retries, handle)
+	g.rmu.Unlock()
+	if rt == nil {
+		return
+	}
+	rt.run.End()
+	state := pinremote.StateFailed
+	switch {
+	case res.OK:
+		state = pinremote.StateUnlocked
+	case res.BadPIN:
+		state = pinremote.StateWrongPIN
+	}
+	r := rt.parent
+	r.mu.Lock()
+	switch state {
+	case pinremote.StateUnlocked:
+		r.phoneDone = true
+	case pinremote.StateWrongPIN:
+		r.phoneErr = errors.New("the card refused the PIN entered on the phone")
+	default:
+		r.phoneErr = errors.New("gpg failed to sign with the PIN entered on the phone")
+	}
+	r.mu.Unlock()
+	go func() { g.PIN.Report(rt.id, state, g.triesLeft(rt.serial)) }()
+}
+
+func (g *Guard) phoneSign(ctx context.Context, r *Run, key string, payload []byte) pinunlock.SignAnswer {
+	fallback := pinunlock.SignAnswer{Fallback: true}
+	if g.Phone == nil {
 		return fallback
 	}
 	ctx, cancel := context.WithCancel(ctx)

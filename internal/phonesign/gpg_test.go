@@ -11,6 +11,36 @@ import (
 	"testing"
 )
 
+func TestPINTriesReadsPW1FromTheCard(t *testing.T) {
+	dir := t.TempDir()
+	agent := dir + "/agent"
+	if err := os.WriteFile(agent, []byte("#!/bin/sh\n[ \"$1|$2|$3|$4\" = \"--no-autostart|SCD GETATTR SERIALNO|SCD GETATTR CHV-STATUS|/bye\" ] || exit 9\necho 'S SERIALNO D2760001240103040006123456780000'\necho OK\necho 'S CHV-STATUS +1+127+127+127+2+0+3'\necho OK\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	g := &GPG{AgentProgram: agent}
+	for _, serial := range []string{"12345678", "D2760001240103040006123456780000"} {
+		if n, err := g.PINTries(context.Background(), serial); err != nil || n != 2 {
+			t.Fatalf("%s: tries %d %v", serial, n, err)
+		}
+	}
+	for _, serial := range []string{"87654321", ""} {
+		if _, err := g.PINTries(context.Background(), serial); err == nil {
+			t.Fatalf("other card %q accepted", serial)
+		}
+	}
+	for _, out := range []string{"OK\n", "S CHV-STATUS +1+127+127\n", "S CHV-STATUS +1+127+127+127+x+0+3\n", "S CHV-STATUS +1+127+127+127+-1+0+3\n", "ERR 100663406 Card removed\n"} {
+		if n, err := parseCHVStatus(out); err == nil {
+			t.Errorf("%q parsed as %d", out, n)
+		}
+	}
+	if n, err := parseCHVStatus("S PROGRESS x\nS CHV-STATUS 1+127+127+127+0+0+3\nOK\n"); err != nil || n != 0 {
+		t.Errorf("no leading plus: %d %v", n, err)
+	}
+	if _, err := (&GPG{AgentProgram: dir + "/missing"}).PINTries(context.Background(), "12345678"); err == nil {
+		t.Error("missing program")
+	}
+}
+
 type gpgFixture struct {
 	home, primary, sub string
 }

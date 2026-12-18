@@ -63,7 +63,7 @@ data class SignView(
             )
         }
 
-        private fun parseEntry(o: JSONObject): Entry {
+        fun parseEntry(o: JSONObject): Entry {
             val ps = o.getJSONArray("parents")
             val parents = (0 until ps.length()).map {
                 val p = ps.getJSONObject(it)

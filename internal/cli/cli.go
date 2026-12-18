@@ -53,6 +53,7 @@ type Client interface {
 	DeviceAdd(name string) (devices.Enrollment, error)
 	Devices() ([]devices.View, error)
 	DeviceRevoke(name string) error
+	DevicePINKeyRotate() (devices.PINKeyView, error)
 	SetUpstreams(id string, defs map[string]json.RawMessage) ([]admin.UpstreamView, error)
 	Upstreams(id string) ([]admin.UpstreamView, error)
 	SetHostUpstreams(name string, defs map[string]json.RawMessage) ([]admin.UpstreamView, error)
@@ -108,6 +109,7 @@ const usageText = `usage:
   gatekeeper device add [-socket S] NAME                    (terminal only: prints a QR code and JSON for the gatekeeper app, one-shot, valid 10 minutes)
   gatekeeper device list [-socket S]
   gatekeeper device revoke [-socket S] [-yes] NAME          (ends the device's open requests; it can no longer call the device API)
+  gatekeeper device rotate-pin-key [-socket S] [-yes]       (new key that phones seal the card PIN to; open PIN requests fail)
   gatekeeper card unlock [-key FPR]                         (at the laptop: one signature with your normal pinentry fills the card PIN cache; default key: the connected card's signing key)
   gatekeeper pinentry                                       (the pinentry wrapper gpg-agent runs; also as gatekeeper-pinentry)
   gatekeeper policy test [-config FILE] -tool T [-profile P] [-session-host H] [-sandboxed=false] [-arg k=v ...] [-fact k=v ...] [-live URL [-branch B]]

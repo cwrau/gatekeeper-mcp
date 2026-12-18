@@ -3,6 +3,7 @@
 package session
 
 import (
+	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -15,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -63,6 +65,9 @@ type Store struct {
 	lastLoadWarn atomic.Int64
 
 	serverKey atomic.Pointer[ed25519.PrivateKey]
+
+	pinKeyMu sync.Mutex
+	pinKey   *ecdh.PrivateKey
 }
 
 const schema = `

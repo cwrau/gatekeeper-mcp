@@ -12,6 +12,7 @@ import (
 	"github.com/cwrau/gatekeeper-mcp/internal/admin"
 	"github.com/cwrau/gatekeeper-mcp/internal/audit"
 	"github.com/cwrau/gatekeeper-mcp/internal/phonesign"
+	"github.com/cwrau/gatekeeper-mcp/internal/pinremote"
 	"github.com/cwrau/gatekeeper-mcp/internal/pinunlock"
 	"github.com/cwrau/gatekeeper-mcp/internal/signer"
 )
@@ -60,8 +61,36 @@ type pinentryRunner struct {
 	close  func() error
 }
 
-func (a *app) newPhoneSigner(al *audit.Log) *phonesign.Service {
-	g := &phonesign.GPG{CardKeys: func() []string { return a.policy().Signing.CardKeys }}
+func (a *app) cardGPG() *phonesign.GPG {
+	return &phonesign.GPG{CardKeys: func() []string { return a.policy().Signing.CardKeys }}
+}
+
+func deviceAudit(al *audit.Log, what string) func(audit.Record) {
+	return func(r audit.Record) {
+		r.Time, r.Phase = time.Now(), "device"
+		if err := al.Write(r); err != nil {
+			slog.Warn(what+" audit write failed", "error", err)
+		}
+	}
+}
+
+func (a *app) newPINUnlock(al *audit.Log, g *phonesign.GPG, phone *phonesign.Service) *pinremote.Service {
+	return pinremote.New(pinremote.Options{
+		Key: a.sessions.PINSealKey, Rotate: a.sessions.RotatePINSealKey,
+		Keys: g.Keys, Tries: g.PINTries, Describe: phone.Describe,
+		Reachable: func() bool { return a.devices != nil && a.devices.ApprovalReachable() },
+		Wake: func() {
+			if a.devices != nil {
+				a.devices.Wake(true)
+			}
+		},
+		Actions: a.actions,
+		Audit:   deviceAudit(al, "PIN unlock"),
+		Timeout: func() time.Duration { return a.policy().Signing.PhoneTimeout },
+	})
+}
+
+func (a *app) newPhoneSigner(al *audit.Log, g *phonesign.GPG) *phonesign.Service {
 	return phonesign.New(phonesign.Options{
 		Keys: g.Keys, Verify: g.Verify,
 		Reachable: func() bool { return a.devices != nil && a.devices.PushReachable() },
@@ -71,17 +100,12 @@ func (a *app) newPhoneSigner(al *audit.Log) *phonesign.Service {
 			}
 		},
 		Actions: a.actions,
-		Audit: func(r audit.Record) {
-			r.Time, r.Phase = time.Now(), "device"
-			if err := al.Write(r); err != nil {
-				slog.Warn("phone signing audit write failed", "error", err)
-			}
-		},
+		Audit:   deviceAudit(al, "phone signing"),
 		Timeout: func() time.Duration { return a.policy().Signing.PhoneTimeout },
 	})
 }
 
-func (a *app) startSigning(adminSocket string, phone *phonesign.Service) (*signer.Guard, func() error) {
+func (a *app) startSigning(adminSocket string, phone *phonesign.Service, pin *pinremote.Service, g *phonesign.GPG) (*signer.Guard, func() error) {
 	handles := pinunlock.NewHandles()
 	helper := siblingExecutable(signer.HelperName)
 	if helper == "" {
@@ -89,7 +113,7 @@ func (a *app) startSigning(adminSocket string, phone *phonesign.Service) (*signe
 	}
 	guard := &signer.Guard{
 		Handles: handles, Actions: signRaiser{Registry: a.actions, wake: a.devices.Wake},
-		Helper: func() string { return helper }, Phone: phone,
+		Helper: func() string { return helper }, Phone: phone, PIN: pin, Tries: g.PINTries,
 	}
 	sock := pinentrySocket(adminSocket)
 	ln, err := admin.Listen(sock)

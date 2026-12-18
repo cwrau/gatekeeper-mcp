@@ -557,6 +557,7 @@ func (a *API) Handler() http.Handler {
 		{"POST", "/device-enrollments", a.deviceAdd},
 		{"GET", "/devices", a.deviceList},
 		{"DELETE", "/devices/{name}", a.deviceRevoke},
+		{"POST", "/device-pin-key/rotate", a.devicePINKeyRotate},
 	}
 	mux := http.NewServeMux()
 	allowed := map[string][]string{}

@@ -267,17 +267,20 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	if push == nil {
 		push = devices.NewWebPush()
 	}
-	phone := a.newPhoneSigner(al)
+	card := a.cardGPG()
+	phone := a.newPhoneSigner(al, card)
+	pin := a.newPINUnlock(al, card, phone)
 	a.devices = devices.New(devices.Options{
 		Store: a.sessions, Relay: a.deviceRelay, Origin: cfg.Web.Origin, Audit: al, Push: push,
-		ClientIPHeader: cfg.Approval.ClientIPHeader, Phone: phone, Approvals: a.mgr,
+		ClientIPHeader: cfg.Approval.ClientIPHeader, Phone: phone, Approvals: a.mgr, PIN: pin,
 	})
 	defer a.devices.Stop()
 	defer phone.Stop()
+	defer pin.Stop()
 	deps.Phone = phone
 	devs := a.devices
 	a.actions.RouteToDevices(func(k actions.Kind) bool {
-		return (k == actions.BrowserLogin || k == actions.DeviceCode || k == actions.PhoneSign) && devs.PushReachable()
+		return (k == actions.BrowserLogin || k == actions.DeviceCode || k == actions.PhoneSign || k == actions.PINUnlock) && devs.PushReachable()
 	})
 	a.mgr.RouteToDevices(devs.ApprovalReachable, func() { devs.Wake(true) })
 	defer a.mgr.RouteToDevices(nil, nil)
@@ -293,7 +296,7 @@ func RunWith(ctx context.Context, o Options) (err error) {
 		}()
 	}
 
-	guard, closePinentry := a.startSigning(listen.AdminSocket, phone)
+	guard, closePinentry := a.startSigning(listen.AdminSocket, phone, pin, card)
 	defer func() {
 		if cerr := closePinentry(); cerr != nil {
 			err = errors.Join(err, fmt.Errorf("close pinentry socket: %w", cerr))

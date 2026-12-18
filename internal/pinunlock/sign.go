@@ -11,6 +11,7 @@ import (
 
 const (
 	EventSign      Event = "sign"
+	EventResult    Event = "result"
 	MaxSignPayload       = 64 << 10
 	maxSignKey           = 256
 	maxSignAnswer        = 16 << 10
@@ -22,10 +23,17 @@ type SignAnswer struct {
 	Status   string `json:"status,omitempty"`
 	Error    string `json:"error,omitempty"`
 	Fallback bool   `json:"fallback,omitempty"`
+	Retry    string `json:"retry,omitempty"`
+}
+
+type Result struct {
+	OK     bool `json:"ok,omitempty"`
+	BadPIN bool `json:"bad_pin,omitempty"`
 }
 
 type Signer interface {
 	Sign(ctx context.Context, handle, key string, payload []byte) SignAnswer
+	Result(handle string, r Result)
 }
 
 func (s *Server) SetSigner(sg Signer, timeout time.Duration) {
@@ -62,6 +70,26 @@ func (s *Server) serveSign(conn net.Conn, req request) {
 		return
 	}
 	_, _ = conn.Write(append(b, '\n'))
+}
+
+func (s *Server) serveResult(conn net.Conn, req request) {
+	s.mu.Lock()
+	sg := s.signer
+	s.mu.Unlock()
+	if sg != nil && req.Result != nil {
+		sg.Result(req.Handle, *req.Result)
+	}
+	_, _ = conn.Write([]byte("{}\n"))
+}
+
+func ReportResult(dial func(string) (net.Conn, error), environ []string, r Result) bool {
+	handle, ours := OurHandle(environ)
+	sock := DefaultSocket(environ)
+	if !ours || !ValidHandle(handle) || sock == "" {
+		return false
+	}
+	Ask(dial, sock, request{V: protoVersion, Handle: handle, Event: EventResult, Result: &r})
+	return true
 }
 
 func RequestSign(dial func(string) (net.Conn, error), environ []string, key string, payload []byte, timeout time.Duration) (SignAnswer, bool) {

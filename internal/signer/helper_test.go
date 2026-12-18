@@ -164,3 +164,38 @@ func TestHelperSuccessDoesNotAskThePhone(t *testing.T) {
 		t.Fatalf("code %d out %q err %q asked %q", code, out.String(), errb.String(), got)
 	}
 }
+
+func TestHelperRetriesGPGWithThePhonePINAndReportsTheResult(t *testing.T) {
+	dir := t.TempDir()
+	retry := strings.Repeat("cd", 16)
+	for name, tc := range map[string]struct {
+		second   string
+		code     int
+		out, res string
+	}{
+		"unlocked":  {`cat >/dev/null; echo SIG; echo "[GNUPG:] SIG_CREATED D" >&2; exit 0`, 0, "SIG\n", `"result":{"ok":true}`},
+		"bad pin":   {`cat >/dev/null; echo "[GNUPG:] SC_OP_FAILURE 2" >&2; exit 2`, 2, "", `"result":{"bad_pin":true}`},
+		"other err": {`cat >/dev/null; echo "[GNUPG:] SC_OP_FAILURE 1" >&2; exit 2`, 2, "", `"result":{}`},
+	} {
+		gpg := script(t, dir, "gpg-"+strings.ReplaceAll(name, " ", "-"), `if [ "$PINENTRY_USER_DATA" = "gatekeeper:`+retry+`" ]; then `+tc.second+`; fi; cat >/dev/null; echo first >&2; exit 2`)
+		var got []string
+		dial := func(s string) (net.Conn, error) {
+			answer := `{}`
+			if len(got) == 0 {
+				answer = `{"retry":"` + retry + `"}`
+			}
+			return signDial(t, answer, &got)(s)
+		}
+		var out, errb bytes.Buffer
+		code := RunHelper(HelperEnv{
+			Args: []string{"--status-fd=2", "-bsau", "KEY"}, Environ: phoneEnv(dir, gpg),
+			Stdin: strings.NewReader("tree x\n\nmsg\n"), Stdout: &out, Stderr: &errb, Self: "/nonexistent", Dial: dial,
+		})
+		if code != tc.code || out.String() != tc.out || strings.Contains(errb.String(), "first") {
+			t.Errorf("%s: code %d out %q err %q", name, code, out.String(), errb.String())
+		}
+		if len(got) != 2 || !strings.Contains(got[0], `"event":"sign"`) || !strings.Contains(got[1], `"event":"result"`) || !strings.Contains(got[1], retry) || !strings.Contains(got[1], tc.res) {
+			t.Errorf("%s: asked %q", name, got)
+		}
+	}
+}

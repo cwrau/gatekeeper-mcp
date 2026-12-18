@@ -20,6 +20,7 @@ import (
 	"github.com/cwrau/gatekeeper-mcp/internal/browserrelay"
 	"github.com/cwrau/gatekeeper-mcp/internal/hostauth"
 	"github.com/cwrau/gatekeeper-mcp/internal/phonesign"
+	"github.com/cwrau/gatekeeper-mcp/internal/pinremote"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
 )
 
@@ -55,6 +56,8 @@ type QueueResponse struct {
 	Signing       []phonesign.Item    `json:"signing"`
 	Approvals     []ApprovalItem      `json:"approvals"`
 	Actions       []ActionItem        `json:"actions"`
+	PINUnlocks    []pinremote.Item    `json:"pin_unlocks"`
+	PINKey        string              `json:"pin_key,omitempty"`
 }
 
 type RelayRequest struct {
@@ -82,6 +85,7 @@ type EnrollRequest struct {
 type EnrollResponse struct {
 	Device    string `json:"device"`
 	ServerKey string `json:"server_key"`
+	PINKey    string `json:"pin_key,omitempty"`
 }
 
 func baseHeaders(w http.ResponseWriter) {
@@ -201,6 +205,18 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(rest, "sign/") && post && validItemID(rest[len("sign/"):]):
 		s.authenticated(w, r, http.MethodPost, true, func(w http.ResponseWriter, r *http.Request, c caller) {
 			s.serveSignAnswer(w, r, c.dev, c.st, c.body, rest[len("sign/"):], c.confirmed)
+		})
+	case strings.HasPrefix(rest, "pin/") && strings.HasSuffix(rest, "/refuse") && post && validItemID(strings.TrimSuffix(rest[len("pin/"):], "/refuse")):
+		s.authed(w, r, http.MethodPost, func(w http.ResponseWriter, r *http.Request, d session.Device, _ *devState, body []byte) {
+			s.servePINRefuse(w, r, d, body, strings.TrimSuffix(rest[len("pin/"):], "/refuse"))
+		})
+	case strings.HasPrefix(rest, "pin/") && get && validItemID(rest[len("pin/"):]):
+		s.authed(w, r, http.MethodGet, func(w http.ResponseWriter, r *http.Request, d session.Device, _ *devState, _ []byte) {
+			s.servePINGet(w, r, d, rest[len("pin/"):])
+		})
+	case strings.HasPrefix(rest, "pin/") && post && validItemID(rest[len("pin/"):]):
+		s.authenticated(w, r, http.MethodPost, true, func(w http.ResponseWriter, r *http.Request, c caller) {
+			s.servePINAnswer(w, r, c, rest[len("pin/"):])
 		})
 	case strings.HasPrefix(rest, "approvals/") && post && decisionPath(rest[len("approvals/"):]) != "":
 		id, verb, _ := strings.Cut(rest[len("approvals/"):], "/")
@@ -342,7 +358,7 @@ func (s *Service) serveEnroll(w http.ResponseWriter, r *http.Request) {
 		writePlain(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	s.writeSigned(w, r, http.StatusOK, EnrollResponse{Device: req.Name, ServerKey: base64.StdEncoding.EncodeToString(key.Public().(ed25519.PublicKey))})
+	s.writeSigned(w, r, http.StatusOK, EnrollResponse{Device: req.Name, ServerKey: base64.StdEncoding.EncodeToString(key.Public().(ed25519.PublicKey)), PINKey: s.pinKey()})
 }
 
 type authedHandler func(w http.ResponseWriter, r *http.Request, d session.Device, st *devState, body []byte)
@@ -478,16 +494,15 @@ func (s *Service) serveQueue(w http.ResponseWriter, r *http.Request, d session.D
 	deadline := time.NewTimer(wait)
 	defer deadline.Stop()
 	for {
-		ch, pch, ach := s.waitChan(), s.phoneChanged(), s.approvalsChanged()
-		items, signing := s.queue(), s.signing()
+		c := changes{relay: s.waitChan(), phone: s.phoneChanged(), approvals: s.approvalsChanged(), pin: s.pinChanged()}
 		approvals, acts := s.approvals()
-		v := Version(items, signing, approvals, acts)
-		resp := QueueResponse{Version: v, BrowserLogins: items, Signing: signing, Approvals: approvals, Actions: acts}
-		if wait == 0 || seen == "" || v != seen {
+		resp := QueueResponse{BrowserLogins: s.queue(), Signing: s.signing(), Approvals: approvals, Actions: acts, PINUnlocks: s.pinUnlocks(), PINKey: s.pinKey()}
+		resp.Version = Version(resp)
+		if wait == 0 || seen == "" || resp.Version != seen {
 			s.writeQueue(w, r, d, resp)
 			return
 		}
-		if !s.waitChange(r.Context(), st, ch, pch, ach, deadline.C, nextExpiry(resp)) {
+		if !s.waitChange(r.Context(), st, c, deadline.C, nextExpiry(resp)) {
 			if st.ctx.Err() != nil && s.ctx.Err() == nil {
 				s.fail(w, r, http.StatusUnauthorized, "device revoked")
 				return
@@ -524,10 +539,17 @@ func nextExpiry(q QueueResponse) time.Time {
 	for _, it := range q.Actions {
 		consider(it.ExpiresAt)
 	}
+	for _, it := range q.PINUnlocks {
+		consider(it.ExpiresAt)
+	}
 	return next
 }
 
-func (s *Service) waitChange(ctx context.Context, st *devState, ch, pch, ach <-chan struct{}, deadline <-chan time.Time, next time.Time) bool {
+type changes struct {
+	relay, phone, approvals, pin <-chan struct{}
+}
+
+func (s *Service) waitChange(ctx context.Context, st *devState, c changes, deadline <-chan time.Time, next time.Time) bool {
 	var expiry <-chan time.Time
 	if !next.IsZero() {
 		t := time.NewTimer(max(next.Sub(s.o.Now()), 0) + 10*time.Millisecond)
@@ -535,11 +557,13 @@ func (s *Service) waitChange(ctx context.Context, st *devState, ch, pch, ach <-c
 		expiry = t.C
 	}
 	select {
-	case <-ch:
+	case <-c.relay:
 		return true
-	case <-pch:
+	case <-c.phone:
 		return true
-	case <-ach:
+	case <-c.approvals:
+		return true
+	case <-c.pin:
 		return true
 	case <-expiry:
 		return true

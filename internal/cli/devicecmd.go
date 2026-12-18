@@ -34,6 +34,8 @@ func deviceCmd(args []string, env Env) error {
 		return deviceList(args[1:], env)
 	case "revoke":
 		return deviceRevoke(args[1:], env)
+	case "rotate-pin-key":
+		return deviceRotatePINKey(args[1:], env)
 	}
 	return usageErr("device: unknown subcommand %q", args[0])
 }
@@ -135,6 +137,34 @@ func deviceList(args []string, env Env) error {
 		return err
 	}
 	return writeJSON(env.Stdout, l)
+}
+
+func deviceRotatePINKey(args []string, env Env) error {
+	fs := newFlags("device rotate-pin-key")
+	dial := adminFlags(fs, env)
+	yes := fs.Bool("yes", false, "rotate without asking")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 0 {
+		return usageErr("device rotate-pin-key takes no arguments")
+	}
+	c, err := dial()
+	if err != nil {
+		return err
+	}
+	if !*yes {
+		fmt.Fprintln(env.Stderr, "Rotate the key that phones seal the card PIN to (open PIN requests fail, phones pick up the new key with their next queue fetch)")
+		if err := confirm(env, "rotate", "PIN key not rotated"); err != nil {
+			return err
+		}
+	}
+	v, err := c.DevicePINKeyRotate()
+	if err != nil {
+		return err
+	}
+	return writeJSON(env.Stdout, v)
 }
 
 func deviceRevoke(args []string, env Env) error {

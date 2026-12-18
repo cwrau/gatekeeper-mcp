@@ -26,12 +26,13 @@ const (
 )
 
 type request struct {
-	V       int    `json:"v"`
-	Handle  string `json:"handle"`
-	Event   Event  `json:"event"`
-	Serial  string `json:"serial,omitempty"`
-	Key     string `json:"key,omitempty"`
-	Payload []byte `json:"payload,omitempty"`
+	V       int     `json:"v"`
+	Handle  string  `json:"handle"`
+	Event   Event   `json:"event"`
+	Serial  string  `json:"serial,omitempty"`
+	Key     string  `json:"key,omitempty"`
+	Payload []byte  `json:"payload,omitempty"`
+	Result  *Result `json:"result,omitempty"`
 }
 
 type response struct {
@@ -106,9 +107,11 @@ func validRequest(req request) bool {
 	}
 	switch req.Event {
 	case EventGetPIN, EventConfirm, EventTimeout:
-		return req.Key == "" && req.Payload == nil
+		return req.Key == "" && req.Payload == nil && req.Result == nil
 	case EventSign:
-		return req.Serial == "" && validSignKey(req.Key) && len(req.Payload) > 0 && len(req.Payload) <= MaxSignPayload
+		return req.Serial == "" && req.Result == nil && validSignKey(req.Key) && len(req.Payload) > 0 && len(req.Payload) <= MaxSignPayload
+	case EventResult:
+		return req.Serial == "" && req.Key == "" && req.Payload == nil && req.Result != nil && (!req.Result.OK || !req.Result.BadPIN)
 	}
 	return false
 }
@@ -141,8 +144,12 @@ func (s *Server) handle(conn net.Conn) {
 		_, _ = conn.Write([]byte("{}\n"))
 		return
 	}
-	if req.Event == EventSign {
+	switch req.Event {
+	case EventSign:
 		s.serveSign(conn, req)
+		return
+	case EventResult:
+		s.serveResult(conn, req)
 		return
 	}
 	pin := s.a.Answer(req.Handle, req.Event, req.Serial)

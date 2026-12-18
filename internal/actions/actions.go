@@ -24,6 +24,7 @@ const (
 	CardMissing    Kind = "card_missing"
 	PINNeeded      Kind = "pin_needed"
 	PhoneSign      Kind = "phone_sign"
+	PINUnlock      Kind = "pin_unlock"
 )
 
 const (
@@ -86,6 +87,9 @@ var kinds = map[Kind]kindSpec{
 	}},
 	PhoneSign: {name: true, ttl: 5 * time.Minute, summary: func(n, _ string) string {
 		return "a signature for " + n + " waits on the phone"
+	}},
+	PINUnlock: {name: true, ttl: 5 * time.Minute, summary: func(n, _ string) string {
+		return "the OpenPGP card needs its PIN for " + n + ": enter it in the phone app"
 	}},
 }
 

@@ -29,7 +29,6 @@ import de.cwrau.gatekeeper.sign.Batch
 import de.cwrau.gatekeeper.sign.CardRefusedException
 import de.cwrau.gatekeeper.sign.ClientSignApi
 import de.cwrau.gatekeeper.sign.CommitObject
-import de.cwrau.gatekeeper.sign.Entry
 import de.cwrau.gatekeeper.sign.Pin
 import de.cwrau.gatekeeper.sign.SignEngine
 import de.cwrau.gatekeeper.sign.SignView
@@ -195,7 +194,7 @@ class SignActivity : Activity() {
         content.addView(text(getString(R.string.sign_when, time(v.signedAt), v.expiresAt)))
         committer?.let { content.addView(text(getString(R.string.sign_committer, Visible.text(it, keepNewlines = false)))) }
         content.addView(text(resources.getQuantityString(R.plurals.sign_count, v.entries.size, v.entries.size), bold = true))
-        for ((i, e) in v.entries.withIndex()) renderEntry(v.start + i, e)
+        for ((i, e) in v.entries.withIndex()) content.addView(EntryViews.entry(this, v.start + i, e))
         val problem = blocked
         if (problem != null) {
             content.addView(text(problem, bold = true))
@@ -226,33 +225,6 @@ class SignActivity : Activity() {
             }
         })
         content.addView(button(getString(R.string.sign_refuse), !running) { refuse(v) })
-    }
-
-    private fun renderEntry(index: Int, e: Entry) {
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(10), 0, dp(10))
-        }
-        val subject = e.message.substringBefore('\n')
-        val body = e.message.substringAfter('\n', "").trim('\n')
-        box.addView(text("${index + 1}. ${Visible.text(subject, keepNewlines = false)}", bold = true))
-        if (body.isNotEmpty()) box.addView(text(Visible.text(body)))
-        box.addView(text(getString(R.string.sign_author, Visible.text(e.author, keepNewlines = false))))
-        val parents = e.parents.joinToString(", ") { p -> p.sha?.take(10) ?: getString(R.string.sign_parent_entry, (p.entry ?: 0) + 1) }
-        box.addView(text(getString(R.string.sign_parents, parents.ifEmpty { getString(R.string.sign_root) })))
-        val ch = e.changes
-        if (ch == null) {
-            box.addView(text(getString(R.string.sign_no_changes_listed)))
-        } else {
-            box.addView(text(resources.getQuantityString(R.plurals.sign_changes, ch.fileCount, ch.fileCount, ch.added, ch.removed) + if (ch.truncated) " " + getString(R.string.sign_changes_truncated) else ""))
-            val lines = ch.files.joinToString("\n") { f ->
-                val counts = if (f.binary) "bin" else "+${f.added} -${f.removed}"
-                "$counts  ${Visible.text(f.path, keepNewlines = false)}"
-            }
-            if (lines.isNotEmpty()) box.addView(text(lines, mono = true))
-            if (ch.fileCount > ch.files.size) box.addView(text((ch.fileCount - ch.files.size).let { resources.getQuantityString(R.plurals.sign_more_files, it, it) }))
-        }
-        content.addView(box)
     }
 
     private fun time(unix: Long): String =

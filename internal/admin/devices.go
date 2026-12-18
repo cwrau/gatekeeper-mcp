@@ -6,12 +6,36 @@ import (
 	"net/url"
 
 	"github.com/cwrau/gatekeeper-mcp/internal/devices"
+	"github.com/cwrau/gatekeeper-mcp/internal/pinremote"
 )
 
 type DeviceAdmin interface {
 	CreateEnrollment(name string) (devices.Enrollment, error)
 	Devices() ([]devices.View, error)
 	Revoke(name string) (bool, error)
+	RotatePINKey() (devices.PINKeyView, error)
+}
+
+func (a *API) devicePINKeyRotate(w http.ResponseWriter, _ *http.Request) {
+	if a.Devices == nil {
+		fail(w, http.StatusConflict, devices.ErrNotConfigured.Error())
+		return
+	}
+	v, err := a.Devices.RotatePINKey()
+	switch {
+	case errors.Is(err, pinremote.ErrNotApplicable):
+		fail(w, http.StatusConflict, "PIN unlock on the phone is not set up")
+	case err != nil:
+		fail(w, http.StatusInternalServerError, "internal error")
+	default:
+		writeJSON(w, http.StatusOK, v)
+	}
+}
+
+func (c *Client) DevicePINKeyRotate() (devices.PINKeyView, error) {
+	var out devices.PINKeyView
+	err := c.do("POST", "/device-pin-key/rotate", nil, &out)
+	return out, err
 }
 
 type DeviceAddRequest struct {

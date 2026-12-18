@@ -28,6 +28,8 @@ import de.cwrau.gatekeeper.api.ApprovalItem
 import de.cwrau.gatekeeper.api.Approvals
 import de.cwrau.gatekeeper.api.Client
 import de.cwrau.gatekeeper.api.EnrollPayload
+import de.cwrau.gatekeeper.api.PinItem
+import de.cwrau.gatekeeper.api.PinUnlock
 import de.cwrau.gatekeeper.api.Queue
 import de.cwrau.gatekeeper.api.QueueItem
 import de.cwrau.gatekeeper.sign.SigningItem
@@ -179,9 +181,10 @@ class MainActivity : Activity() {
         val q = queue
         if (q == null) {
             content.addView(text(getString(R.string.loading)))
-        } else if (q.items.isEmpty() && q.signing.isEmpty() && q.approvals.isEmpty() && q.actions.isEmpty()) {
+        } else if (q.items.isEmpty() && q.signing.isEmpty() && q.approvals.isEmpty() && q.actions.isEmpty() && q.pinUnlocks.none { it.state == PinUnlock.STATE_WAITING }) {
             content.addView(text(getString(R.string.nothing_waiting)))
         } else {
+            for (p in q.pinUnlocks) if (p.state == PinUnlock.STATE_WAITING) renderPin(p)
             for (a in q.approvals) renderApproval(a)
             for (s in q.signing) renderSigning(s)
             for (item in q.items) renderItem(item)
@@ -230,6 +233,21 @@ class MainActivity : Activity() {
         })
         box.addView(button(getString(R.string.review_and_sign)) {
             startActivity(Intent(this, SignActivity::class.java).putExtra(SignActivity.EXTRA_ID, s.id))
+        })
+        content.addView(box)
+    }
+
+    private fun renderPin(p: PinItem) {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(12), 0, dp(12))
+        }
+        box.addView(TextView(this).apply {
+            text = getString(R.string.pin_item, Visible.text(p.repo, keepNewlines = false), timeLeft(p.expiresAt))
+            setTypeface(typeface, Typeface.BOLD)
+        })
+        box.addView(button(getString(R.string.review_pin)) {
+            startActivity(Intent(this, PinActivity::class.java).putExtra(PinActivity.EXTRA_ID, p.id))
         })
         content.addView(box)
     }
@@ -364,7 +382,7 @@ class MainActivity : Activity() {
         newClient = { t -> prefs.client(t) },
         listener = object : Poller.Listener {
             override fun onQueue(q: Queue, live: () -> Boolean) {
-                prefs.markNotified(q.items.map { it.id } + q.signing.map { it.id } + q.approvals.map { it.id })
+                prefs.markNotified(q.items.map { it.id } + q.signing.map { it.id } + q.approvals.map { it.id } + q.pinUnlocks.filter { it.state == PinUnlock.STATE_WAITING }.map { it.id })
                 runOnUiThread {
                     if (!live()) return@runOnUiThread
                     queue = q

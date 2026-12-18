@@ -35,6 +35,7 @@ var (
 
 type Seen struct {
 	GetPIN, Confirm, Timeout bool
+	Serial                   string
 }
 
 func (s Seen) Any() bool { return s.GetPIN || s.Confirm || s.Timeout }
@@ -149,6 +150,9 @@ func (h *Handles) Answer(handle string, ev Event, serial string) []byte {
 	switch ev {
 	case EventGetPIN:
 		st.seen.GetPIN = true
+		if serial != "" {
+			st.seen.Serial = serial
+		}
 	case EventConfirm:
 		st.seen.Confirm = true
 		return nil

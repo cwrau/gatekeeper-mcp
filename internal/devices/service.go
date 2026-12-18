@@ -79,6 +79,7 @@ type Options struct {
 	Now            func() time.Time
 	Phone          PhoneRequests
 	Approvals      Approvals
+	PIN            PINRequests
 }
 
 type Enrollment struct {
@@ -451,21 +452,25 @@ func (s *Service) Stop() {
 	s.bg.Wait()
 }
 
-func Version(items []browserrelay.Item, signing []phonesign.Item, approvals []ApprovalItem, actions []ActionItem) string {
+func Version(q QueueResponse) string {
 	var b bytes.Buffer
-	for _, it := range items {
+	for _, it := range q.BrowserLogins {
 		b.WriteString(it.ID)
 		b.WriteByte('\n')
 	}
-	for _, it := range signing {
+	for _, it := range q.Signing {
 		fmt.Fprintf(&b, "sign %s %t %d\n", it.ID, it.Waiting, it.ExpiresAt.Unix())
 	}
-	for _, it := range approvals {
+	for _, it := range q.Approvals {
 		fmt.Fprintf(&b, "approval %s %s %d\n", it.ID, it.Hash, it.ExpiresAt.Unix())
 	}
-	for _, it := range actions {
+	for _, it := range q.Actions {
 		fmt.Fprintf(&b, "action %s %d\n", it.ID, it.ExpiresAt.Unix())
 	}
+	for _, it := range q.PINUnlocks {
+		fmt.Fprintf(&b, "pin %s %s %d\n", it.ID, it.State, it.ExpiresAt.Unix())
+	}
+	fmt.Fprintf(&b, "pin_key %s\n", q.PINKey)
 	return hostauth.BodyHash(b.Bytes())[:32]
 }
 

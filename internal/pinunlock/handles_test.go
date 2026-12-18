@@ -52,9 +52,10 @@ func TestEventsAreRecorded(t *testing.T) {
 	if s := r.Seen(); !s.Confirm || s.GetPIN || s.Timeout {
 		t.Fatalf("seen %+v", s)
 	}
+	h.Answer(r.Handle(), EventGetPIN, "12345678")
 	h.Answer(r.Handle(), EventGetPIN, "")
 	h.Answer(r.Handle(), EventTimeout, "")
-	if s := r.Seen(); !s.Confirm || !s.GetPIN || !s.Timeout {
+	if s := r.Seen(); !s.Confirm || !s.GetPIN || !s.Timeout || s.Serial != "12345678" {
 		t.Fatalf("seen %+v", s)
 	}
 }

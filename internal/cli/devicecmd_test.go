@@ -26,6 +26,35 @@ func (f *fakeClient) DeviceRevoke(name string) error {
 	return f.err
 }
 
+func (f *fakeClient) DevicePINKeyRotate() (devices.PINKeyView, error) {
+	f.calls = append(f.calls, "device-rotate-pin-key")
+	return devices.PINKeyView{PINKey: "a2V5", PINKeySHA256: "bb"}, f.err
+}
+
+func TestDeviceRotatePINKeyAsks(t *testing.T) {
+	h := newHarness()
+	if got := h.run("device", "rotate-pin-key"); got != ExitError || len(h.client.calls) != 0 {
+		t.Fatalf("without terminal: %d %q", got, h.client.calls)
+	}
+	h = newHarness()
+	h.tty, h.stdin = true, "n\n"
+	if got := h.run("device", "rotate-pin-key"); got != ExitError || len(h.client.calls) != 0 {
+		t.Fatalf("declined: %d %q", got, h.client.calls)
+	}
+	h = newHarness()
+	h.tty, h.stdin = true, "y\n"
+	if got := h.run("device", "rotate-pin-key"); got != ExitOK || !reflect.DeepEqual(h.client.calls, []string{"device-rotate-pin-key"}) || !strings.Contains(h.stdout.String(), `"pin_key_sha256": "bb"`) {
+		t.Fatalf("rotate: %d %q %q", got, h.client.calls, h.stdout.String())
+	}
+	h = newHarness()
+	if got := h.run("device", "rotate-pin-key", "-yes"); got != ExitOK || !reflect.DeepEqual(h.client.calls, []string{"device-rotate-pin-key"}) {
+		t.Fatalf("-yes: %d %q", got, h.client.calls)
+	}
+	if got := newHarness().run("device", "rotate-pin-key", "extra"); got != ExitUsage {
+		t.Fatalf("extra arg: %d", got)
+	}
+}
+
 func TestDeviceAddNeedsATerminalAndPrintsAQRCode(t *testing.T) {
 	h := newHarness()
 	if got := h.run("device", "add", "phone"); got != ExitError || !strings.Contains(h.stderr.String(), "terminal") || len(h.client.calls) != 0 {

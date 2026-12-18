@@ -7,11 +7,14 @@ import (
 	"time"
 
 	"github.com/cwrau/gatekeeper-mcp/internal/devices"
+	"github.com/cwrau/gatekeeper-mcp/internal/pinremote"
 )
 
 type fakeDevices struct {
 	created, revoked []string
 	err              error
+	rotateErr        error
+	rotated          int
 }
 
 func (f *fakeDevices) CreateEnrollment(name string) (devices.Enrollment, error) {
@@ -32,6 +35,40 @@ func (f *fakeDevices) Revoke(name string) (bool, error) {
 	}
 	f.revoked = append(f.revoked, name)
 	return true, nil
+}
+
+func (f *fakeDevices) RotatePINKey() (devices.PINKeyView, error) {
+	if f.rotateErr != nil {
+		return devices.PINKeyView{}, f.rotateErr
+	}
+	f.rotated++
+	return devices.PINKeyView{PINKey: "a2V5", PINKeySHA256: "bb"}, nil
+}
+
+func TestDevicePINKeyRotate(t *testing.T) {
+	store, _ := openStore(t)
+	fd := &fakeDevices{}
+	srv := httptest.NewServer((&API{Sessions: store, Devices: fd}).Handler())
+	t.Cleanup(srv.Close)
+	c := &Client{Base: srv.URL, HTTP: srv.Client()}
+	v, err := c.DevicePINKeyRotate()
+	if err != nil || v.PINKey != "a2V5" || v.PINKeySHA256 != "bb" || fd.rotated != 1 {
+		t.Fatalf("%+v %v", v, err)
+	}
+	var ae *Error
+	fd.rotateErr = pinremote.ErrNotApplicable
+	if _, err := c.DevicePINKeyRotate(); !errors.As(err, &ae) || ae.Status != 409 {
+		t.Fatalf("not set up: %v", err)
+	}
+	fd.rotateErr = errors.New("db gone")
+	if _, err := c.DevicePINKeyRotate(); !errors.As(err, &ae) || ae.Status != 500 {
+		t.Fatalf("store error: %v", err)
+	}
+	none := httptest.NewServer((&API{Sessions: store}).Handler())
+	t.Cleanup(none.Close)
+	if _, err := (&Client{Base: none.URL, HTTP: none.Client()}).DevicePINKeyRotate(); !errors.As(err, &ae) || ae.Status != 409 {
+		t.Fatalf("without devices: %v", err)
+	}
 }
 
 func TestDeviceAdminRoutes(t *testing.T) {

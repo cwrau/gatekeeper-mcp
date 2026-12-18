@@ -92,6 +92,8 @@ func RunHelper(e HelperEnv) int {
 	}
 	ans, ok := pinunlock.RequestSign(e.Dial, e.Environ, key, payload, PhoneWait)
 	switch {
+	case ok && ans.Retry != "" && pinunlock.ValidHandle(ans.Retry):
+		return retryGPG(e, prog, bound, ans.Retry, payload)
 	case ok && ans.Error == "" && !ans.Fallback && ans.Armor != "":
 		if _, err := io.WriteString(e.Stdout, ans.Armor); err != nil {
 			return 2
@@ -107,6 +109,24 @@ func RunHelper(e HelperEnv) int {
 	}
 	flush()
 	return code
+}
+
+func retryGPG(e HelperEnv, prog string, bound time.Duration, handle string, payload []byte) int {
+	e.Environ = append(without(e.Environ, pinunlock.EnvUserData), pinunlock.EnvUserData+"="+pinunlock.UserDataPrefix+handle)
+	var errb bytes.Buffer
+	code, _ := runGPG(e, prog, bound, bytes.NewReader(payload), e.Stdout, &errb)
+	pinunlock.ReportResult(e.Dial, e.Environ, pinunlock.Result{OK: code == 0, BadPIN: code != 0 && badPIN(errb.Bytes())})
+	_, _ = e.Stderr.Write(errb.Bytes())
+	return code
+}
+
+func badPIN(status []byte) bool {
+	for l := range bytes.Lines(status) {
+		if f := strings.Fields(string(l)); len(f) >= 3 && f[0] == "[GNUPG:]" && f[1] == "SC_OP_FAILURE" && f[2] == "2" {
+			return true
+		}
+	}
+	return false
 }
 
 func phoneEligible(args []string) (string, bool) {

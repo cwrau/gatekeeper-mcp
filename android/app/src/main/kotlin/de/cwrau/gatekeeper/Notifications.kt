@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import de.cwrau.gatekeeper.api.ApprovalItem
+import de.cwrau.gatekeeper.api.PinItem
 import de.cwrau.gatekeeper.api.QueueItem
 import de.cwrau.gatekeeper.sign.SigningItem
 import de.cwrau.gatekeeper.sign.Visible
@@ -24,6 +25,7 @@ object Notifications {
     private const val CH_RESULT = "results"
     private const val CH_SIGNING = "signing"
     private const val CH_APPROVALS = "approvals"
+    private const val CH_PIN = "pin"
 
     fun channels(ctx: Context) {
         val nm = ctx.getSystemService(NotificationManager::class.java)
@@ -32,6 +34,22 @@ object Notifications {
         nm.createNotificationChannel(NotificationChannel(CH_RESULT, ctx.getString(R.string.channel_results), NotificationManager.IMPORTANCE_DEFAULT))
         nm.createNotificationChannel(NotificationChannel(CH_SIGNING, ctx.getString(R.string.channel_signing), NotificationManager.IMPORTANCE_HIGH))
         nm.createNotificationChannel(NotificationChannel(CH_APPROVALS, ctx.getString(R.string.channel_approvals), NotificationManager.IMPORTANCE_HIGH))
+        nm.createNotificationChannel(NotificationChannel(CH_PIN, ctx.getString(R.string.channel_pin), NotificationManager.IMPORTANCE_HIGH))
+    }
+
+    fun pinUnlock(ctx: Context, item: PinItem) {
+        val i = Intent(ctx, PinActivity::class.java).putExtra(PinActivity.EXTRA_ID, item.id)
+        val pi = PendingIntent.getActivity(ctx, item.id.hashCode(), i, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val n = Notification.Builder(ctx, CH_PIN)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(ctx.getString(R.string.pin_notification_title))
+            .setContentText(ctx.getString(R.string.pin_notification_text, Visible.text(item.repo, keepNewlines = false)))
+            .setContentIntent(pi)
+            .setAutoCancel(true)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setCategory(Notification.CATEGORY_REMINDER)
+            .build()
+        post(ctx, loginId(item.id), n)
     }
 
     private fun open(ctx: Context, itemId: String?): PendingIntent {

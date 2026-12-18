@@ -10,11 +10,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/cwrau/gatekeeper-mcp/internal/pgpsig"
+	"github.com/cwrau/gatekeeper-mcp/internal/pinunlock"
 )
 
 const (
@@ -24,10 +26,11 @@ const (
 )
 
 type GPG struct {
-	Program  string
-	Env      []string
-	CardKeys func() []string
-	Now      func() time.Time
+	Program      string
+	AgentProgram string
+	Env          []string
+	CardKeys     func() []string
+	Now          func() time.Time
 
 	mu    sync.Mutex
 	cache map[string]cachedKeys
@@ -165,4 +168,63 @@ func (g *GPG) Verify(ctx context.Context, armor string, payload []byte) error {
 		return errors.New("gpg did not report a valid signature by a card key")
 	}
 	return nil
+}
+
+func (g *GPG) agentProgram() string {
+	if g.AgentProgram != "" {
+		return g.AgentProgram
+	}
+	return "gpg-connect-agent"
+}
+
+func (g *GPG) PINTries(ctx context.Context, serial string) (int, error) {
+	ctx, cancel := context.WithTimeout(ctx, gpgTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, g.agentProgram(), "--no-autostart", "SCD GETATTR SERIALNO", "SCD GETATTR CHV-STATUS", "/bye") //nolint:gosec // fixed program and arguments, no shell
+	if g.Env != nil {
+		cmd.Env = g.Env
+	}
+	var out, errb limitedBuffer
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	if err := cmd.Run(); err != nil {
+		return 0, fmt.Errorf("%w: %s", err, strings.TrimSpace(errb.String()))
+	}
+	if !sameCard(out.String(), serial) {
+		return 0, errors.New("the card scdaemon reports is not the card that asked for the PIN")
+	}
+	return parseCHVStatus(out.String())
+}
+
+func sameCard(out, serial string) bool {
+	if serial == "" {
+		return false
+	}
+	for l := range strings.Lines(out) {
+		aid, ok := strings.CutPrefix(strings.TrimSpace(l), "S SERIALNO ")
+		if !ok {
+			continue
+		}
+		aid = strings.TrimSpace(aid)
+		return strings.EqualFold(aid, serial) || pinunlock.CardSerial(aid) == strings.ToUpper(serial)
+	}
+	return false
+}
+
+func parseCHVStatus(out string) (int, error) {
+	for l := range strings.Lines(out) {
+		v, ok := strings.CutPrefix(strings.TrimSpace(l), "S CHV-STATUS ")
+		if !ok {
+			continue
+		}
+		f := strings.Split(strings.TrimPrefix(v, "+"), "+")
+		if len(f) < 7 {
+			break
+		}
+		n, err := strconv.Atoi(f[4])
+		if err != nil || n < 0 || n > 15 {
+			break
+		}
+		return n, nil
+	}
+	return 0, errors.New("the card did not report its PIN tries")
 }

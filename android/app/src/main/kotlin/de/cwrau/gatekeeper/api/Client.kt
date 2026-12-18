@@ -48,6 +48,8 @@ data class Queue(
     val signing: List<SigningItem> = emptyList(),
     val approvals: List<ApprovalItem> = emptyList(),
     val actions: List<ActionItem> = emptyList(),
+    val pinUnlocks: List<PinItem> = emptyList(),
+    val pinKey: ByteArray? = null,
 )
 
 data class PushKeys(val endpoint: String, val p256dh: String, val auth: String)
@@ -281,6 +283,26 @@ class Client(
         signedCall("POST", "/device/v1/sign/$id/refuse", JSONObject().put("reason", reason.take(200)), requireKey())
     }
 
+    fun pinRequest(id: String): PinView {
+        require(PinUnlock.ID.matches(id)) { "invalid id" }
+        val v = PinView.parse(signedCall("GET", "/device/v1/pin/$id", null, requireKey()))
+        if (v.id != id) throw ForgedResponseException("answer for another PIN request")
+        return v
+    }
+
+    fun answerPin(id: String, sealed: Sealed, by: RequestSigner) {
+        require(PinUnlock.ID.matches(id)) { "invalid id" }
+        val body = JSONObject()
+            .put("enc", Base64.getEncoder().encodeToString(sealed.enc))
+            .put("ciphertext", Base64.getEncoder().encodeToString(sealed.ciphertext))
+        signedCall("POST", "/device/v1/pin/$id", body, requireKey(), by)
+    }
+
+    fun refusePin(id: String, reason: String) {
+        require(PinUnlock.ID.matches(id)) { "invalid id" }
+        signedCall("POST", "/device/v1/pin/$id/refuse", JSONObject().put("reason", reason.take(200)), requireKey())
+    }
+
     fun decide(item: ApprovalItem, approve: Boolean, reason: String, by: RequestSigner): String {
         require(Approvals.ID.matches(item.id)) { "invalid id" }
         require(approve || reason.length <= 200) { "reason too long" }
@@ -316,6 +338,8 @@ class Client(
                 SignView.parseItems(o.optJSONArray("signing")),
                 Approvals.parse(o.optJSONArray("approvals")),
                 Approvals.parseActions(o.optJSONArray("actions")),
+                PinUnlock.parseItems(o.optJSONArray("pin_unlocks")),
+                PinUnlock.parseKey(o.optString("pin_key", "")),
             )
         }
     }

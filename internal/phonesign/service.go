@@ -319,6 +319,42 @@ func (b *Batch) remainingLocked(from int) []Entry {
 	return out
 }
 
+type Description struct {
+	Ctx     Context
+	Start   int
+	Entries []Entry
+}
+
+func (s *Service) Describe(ctx context.Context, call Call) (Description, error) {
+	if len(call.Payload) > MaxPayload {
+		return Description{}, fmt.Errorf("the commit has %d bytes, the phone shows at most %d", len(call.Payload), MaxPayload)
+	}
+	c, err := ParseCommit(call.Payload)
+	if err != nil {
+		return Description{}, err
+	}
+	if b := call.Batch; b != nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if b.closed || call.Index < 0 || call.Index >= len(b.entries) {
+			return Description{}, ErrClosed
+		}
+		if err := b.entries[call.Index].Match(c, b.signed); err != nil {
+			return Description{}, fmt.Errorf("re-signed commit %d: %w", call.Index+1, err)
+		}
+		return Description{Ctx: b.ctx, Start: call.Index, Entries: b.remainingLocked(call.Index)}, nil
+	}
+	single := entryOf(c)
+	from := ""
+	if len(c.Parents) > 0 {
+		from = c.Parents[0]
+	}
+	if single.Changes, err = call.Ctx.changes(ctx, from, c.Tree); err != nil {
+		return Description{}, err
+	}
+	return Description{Ctx: call.Ctx, Entries: []Entry{single}}, nil
+}
+
 func (s *Service) Sign(ctx context.Context, call Call) (Result, error) {
 	if s.o.Reachable == nil || !s.o.Reachable() || s.o.Keys == nil {
 		return Result{}, ErrNotApplicable

@@ -3,8 +3,10 @@ package pinunlock
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -19,6 +21,34 @@ type fakeSigner struct {
 	answer  SignAnswer
 	block   chan struct{}
 	ctxErr  error
+	results []string
+}
+
+func (f *fakeSigner) Result(handle string, r Result) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.results = append(f.results, fmt.Sprintf("%s ok=%v bad=%v", handle, r.OK, r.BadPIN))
+}
+
+func TestReportResultReachesTheSigner(t *testing.T) {
+	f := &fakeSigner{}
+	_, sock := signServer(t, f)
+	h := strings.Repeat("a", handleLen)
+	if !ReportResult(nil, signEnv(sock), Result{BadPIN: true}) || !ReportResult(nil, signEnv(sock), Result{OK: true}) {
+		t.Fatal("report not sent")
+	}
+	if ReportResult(nil, []string{SocketEnv + "=" + sock}, Result{OK: true}) {
+		t.Fatal("report without our handle sent")
+	}
+	Ask(nil, sock, request{V: protoVersion, Handle: h, Event: EventResult, Result: &Result{OK: true, BadPIN: true}})
+	Ask(nil, sock, request{V: protoVersion, Handle: h, Event: EventResult})
+	Ask(nil, sock, request{V: protoVersion, Handle: h, Event: EventResult, Key: "k", Result: &Result{OK: true}})
+	Ask(nil, sock, request{V: protoVersion, Handle: h, Event: EventGetPIN, Result: &Result{OK: true}})
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if want := []string{h + " ok=false bad=true", h + " ok=true bad=false"}; !slices.Equal(f.results, want) {
+		t.Fatalf("results %q", f.results)
+	}
 }
 
 func (f *fakeSigner) Sign(ctx context.Context, handle, key string, payload []byte) SignAnswer {
