@@ -5,7 +5,9 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -67,6 +69,96 @@ func TestHelperStopsGPGAtTheBoundAndReportsATimeout(t *testing.T) {
 	if len(dialed) != 2 || dialed[0] != "/run/x/gatekeeper/pinentry.sock" || !strings.Contains(dialed[1], `"event":"timeout"`) || !strings.Contains(dialed[1], h) {
 		t.Fatalf("dialed %q", dialed)
 	}
+}
+
+func TestSessionHelperOnlyChangesSigning(t *testing.T) {
+	dir := t.TempDir()
+	script(t, dir, "gpg", `echo "args:$*"; cat; exit "${RC:-0}"`)
+	for _, c := range []struct {
+		name, rc, out string
+		args          []string
+		hint          bool
+	}{
+		{"signed", "0", "args:--pinentry-mode=cancel --status-fd=2 -bsau KEY\npayload", []string{"--status-fd=2", "-bsau", "KEY"}, false},
+		{"not signed", "2", "args:--pinentry-mode=cancel --status-fd=2 -bsau KEY\npayload", []string{"--status-fd=2", "-bsau", "KEY"}, true},
+		{"verify fails", "1", "args:--status-fd=1 --verify sig -\npayload", []string{"--status-fd=1", "--verify", "sig", "-"}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var out, errb bytes.Buffer
+			code := RunHelper(HelperEnv{
+				Args: c.args, Environ: []string{"PATH=" + dir + ":/usr/bin:/bin", "RC=" + c.rc},
+				Stdin: strings.NewReader("payload"), Stdout: &out, Stderr: &errb, Self: "/nonexistent",
+			})
+			if strconv.Itoa(code) != c.rc || out.String() != c.out || strings.Contains(errb.String(), "git_commit") != c.hint {
+				t.Fatalf("code %d out %q err %q", code, out.String(), errb.String())
+			}
+		})
+	}
+}
+
+const helperModeEnv = "GK_SIGNER_TEST_HELPER"
+
+func TestMain(m *testing.M) {
+	if os.Getenv(helperModeEnv) == "1" {
+		os.Exit(RunHelper(HelperEnv{Args: os.Args[1:], Environ: os.Environ(), Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr, Self: os.Args[0]}))
+	}
+	os.Exit(m.Run())
+}
+
+func TestAPlainCommitInASessionFailsWithoutADialog(t *testing.T) {
+	for _, p := range []string{"git", "gpg", "gpg-agent", "gpgconf"} {
+		if _, err := exec.LookPath(p); err != nil {
+			t.Skipf("%s is not installed", p)
+		}
+	}
+	home, err := os.MkdirTemp("", "gk-gpg-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(home) })
+	dialogs := filepath.Join(home, "dialogs")
+	stub := script(t, home, "pinentry-stub", "echo opened >>"+dialogs+"; exit 1")
+	if err := os.WriteFile(filepath.Join(home, "gpg-agent.conf"), []byte("pinentry-program "+stub+"\ndisable-scdaemon\nallow-loopback-pinentry\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := []string{
+		"HOME=" + home, "GNUPGHOME=" + home, "PATH=" + os.Getenv("PATH"), "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1", helperModeEnv + "=1",
+		"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=gpg.program", "GIT_CONFIG_VALUE_0=" + exe,
+	}
+	run := func(name string, args ...string) (string, error) {
+		cmd := exec.Command(name, args...)
+		cmd.Env, cmd.Dir = env, home
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+	must := func(name string, args ...string) {
+		t.Helper()
+		if out, err := run(name, args...); err != nil {
+			t.Fatalf("%s %v: %v %s", name, args, err, out)
+		}
+	}
+	t.Cleanup(func() { _, _ = run("gpgconf", "--kill", "gpg-agent") })
+	must("gpg", "--batch", "--pinentry-mode", "loopback", "--passphrase", "secret", "--quick-gen-key", "test@example.com", "ed25519", "sign", "never")
+	must("gpgconf", "--kill", "gpg-agent")
+	must("git", "init", "-q", "repo")
+	commit := []string{"-C", "repo", "-c", "user.name=T", "-c", "user.email=test@example.com", "-c", "user.signingkey=test@example.com", "commit", "-q", "-S", "--allow-empty", "-m", "x"}
+	out, err := run("git", commit...)
+	if err == nil || !strings.Contains(out, "git_commit tool of the gatekeeper MCP server") {
+		t.Fatalf("locked key: %v %s", err, out)
+	}
+	if _, err := os.Stat(dialogs); !os.IsNotExist(err) {
+		t.Fatalf("a PIN dialog was opened: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "data"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	must("gpg", "--batch", "--pinentry-mode", "loopback", "--passphrase", "secret", "-bsa", "data")
+	must("git", commit...)
+	must("git", "-C", "repo", "verify-commit", "HEAD")
 }
 
 func TestHelperRefusesToRunWithoutAProgramOrItself(t *testing.T) {

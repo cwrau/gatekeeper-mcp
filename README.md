@@ -233,7 +233,7 @@ A tool reaches the helper only through its environment. These settings make `xdg
 
 - stdio upstreams gatekeeper runs: nothing to do. With the relay on, gatekeeper adds `BROWSER` (`browser_relay.helper`, default `gatekeeper-browser-open` next to the gatekeeper binary), `XDG_CURRENT_DESKTOP`, `XDG_UTILS_OVERRIDE_DE` and `GATEKEEPER_BROWSER_SOCKET` to their environment, which has no display anyway. A definition's `env` may not set `BROWSER`, `XDG_CURRENT_DESKTOP`, `XDG_UTILS_OVERRIDE_DE` or any `GATEKEEPER_BROWSER_*` variable; such a definition is refused at registration.
 - MCP servers that run on their own (a daemon gatekeeper reaches over http, or one an agent client starts itself): set the variables in that server's environment. For a systemd user unit, link `contrib/systemd/gatekeeper-browser.conf` into the unit's drop-in directory (`~/.config/systemd/user/<unit>.service.d/`); drop-in directories match unit-name prefixes, so each unit needs its own link. For a server an agent client starts, put them in that server's `env` in the client's MCP config. Other process managers: the same variables in their syntax.
-- Agent sessions: set the variables in the environment their session manager gives them, so that a login started by a command in a session goes to the phone too. Where variables can only be set and not removed, an empty `DISPLAY=` and `WAYLAND_DISPLAY=` work the same. With a display left in place `xdg-open` (and everything that calls it, such as kubelogin) starts the desktop's browser and never looks at `BROWSER`. For Agent of Empires that is the top-level `environment` list of its `config.toml` (host sessions only, read when a session starts); the last line sends the session's [SSH logins](#ssh-logins-with-the-card) to the phone:
+- Agent sessions: set the variables in the environment their session manager gives them, so that a login started by a command in a session goes to the phone too. Where variables can only be set and not removed, an empty `DISPLAY=` and `WAYLAND_DISPLAY=` work the same. With a display left in place `xdg-open` (and everything that calls it, such as kubelogin) starts the desktop's browser and never looks at `BROWSER`. For Agent of Empires that is the top-level `environment` list of its `config.toml` (host sessions only, read when a session starts); `SSH_AUTH_SOCK` sends the session's [SSH logins](#ssh-logins-with-the-card) to the phone:
 
   ```toml
   environment = [
@@ -244,8 +244,13 @@ A tool reaches the helper only through its environment. These settings make `xdg
       "WAYLAND_DISPLAY=",
       "GATEKEEPER_BROWSER_DISPLAY=:0",
       "SSH_AUTH_SOCK=/run/user/1000/gatekeeper/ssh-agent.sock",
+      "GIT_CONFIG_COUNT=1",
+      "GIT_CONFIG_KEY_0=gpg.program",
+      "GIT_CONFIG_VALUE_0=/home/me/.local/bin/gatekeeper-sign-helper",
   ]
   ```
+
+  The three `GIT_CONFIG_*` lines keep a [plain `git commit`](#plain-commits-in-agent-sessions) from opening a PIN dialog.
 
   Programs that need the desktop (a browser with a window, a clipboard tool) then have no display in a session; give it back to those alone, for example `DISPLAY=:0` in the `env` of a browser automation MCP server. Your own terminals keep their environment.
 - Leave out servers that drive a browser as their job (browser automation) and servers in containers (they reach neither the socket nor the host's loopback). A bridge in front of a server (for example `mcp-proxy`) must pass its environment to the child.
@@ -260,6 +265,15 @@ When a signing key lives on an OpenPGP card, a commit can fail because the card 
 - After a failed signing run gatekeeper looks at what the wrapper saw for its handle: gpg-agent's "insert the card" prompt means `card_missing`, a PIN prompt means `pin_needed`. A failure without a prompt (a hook, a missing key) stays a plain failure. The call fails with the action's summary, for example `the OpenPGP card needs its PIN; the user was notified`. Both kinds share one deduplication key.
 - Without the wrapper (before it is set up, or removed) a missing PIN shows the normal pinentry on the laptop display. For openpgp signing (`gpg.format` unset or `openpgp`) gatekeeper points `gpg.openpgp.program` of its own signing runs at `gatekeeper-sign-helper` (link it like the others: `ln -s gatekeeper ~/.local/bin/gatekeeper-sign-helper`, found next to the binary or on `PATH`). The helper runs your configured program (`gpg.openpgp.program`, else `gpg.program`, else `gpg`) with the same arguments and stops it after 60 seconds, which then counts as `pin_needed`. Hooks are not bounded by it. Without the link gatekeeper logs a warning at start and gpg runs unbounded; ssh and x509 signing are never touched.
 - `gatekeeper card unlock` at the laptop makes one signature of a fixed payload with your normal pinentry, which fills the card's PIN cache. It signs with the connected card's signing key; with several cards connected, name the key with `-key FPR`.
+
+#### Plain commits in agent sessions
+
+An agent that runs `git commit` itself, not through `git_commit`, uses your normal gpg and would open a PIN dialog on the laptop. Set `gpg.program` to `gatekeeper-sign-helper` in the session's environment (`GIT_CONFIG_COUNT=1`, `GIT_CONFIG_KEY_0=gpg.program`, `GIT_CONFIG_VALUE_0=<path of gatekeeper-sign-helper>`, see [the environment override](#the-environment-override-for-mcp-servers)) and such a commit fails at once instead:
+
+- Outside gatekeeper's own signing runs the helper runs the `gpg` on `PATH`, and for a signature adds `--pinentry-mode=cancel`, so neither a PIN dialog nor an "insert the card" dialog ever opens. While the card is plugged in and its PIN is cached, the commit is signed as usual. Otherwise it fails, and the error tells the agent to use the `git_commit` tool. Nobody is notified and the phone is not asked.
+- Checking signatures (`git log --show-signature`, `git verify-commit`) is passed through unchanged. Only openpgp signing is covered.
+- A tool that sets its own `GIT_CONFIG_COUNT`, or a `-c gpg.program=...`, replaces the setting; this is a guard against accidental dialogs, not a defence.
+- Set it only in sessions, never in your git config: your own terminals would lose the PIN dialog too.
 
 #### Signing on the phone
 

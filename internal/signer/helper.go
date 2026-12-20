@@ -23,6 +23,9 @@ const (
 	GPGBound    = 60 * time.Second
 	PhoneWait   = 10 * time.Minute
 	killTimeout = 2 * time.Second
+
+	sessionHint = HelperName + ": not signed. Agent sessions never open a PIN dialog, so this fails while the card is missing or its PIN is not cached.\n" +
+		HelperName + ": use the git_commit tool of the gatekeeper MCP server instead, it asks the user on the phone. Do not turn signing off."
 )
 
 type HelperEnv struct {
@@ -60,6 +63,9 @@ func RunHelper(e HelperEnv) int {
 	bound := e.Bound
 	if bound <= 0 {
 		bound = GPGBound
+	}
+	if lookup(e.Environ, ProgramEnv) == "" {
+		return runSession(e, bound)
 	}
 	prog, err := resolveProgram(lookup(e.Environ, ProgramEnv), lookup(e.Environ, "PATH"), e.Self)
 	if err != nil {
@@ -108,6 +114,23 @@ func RunHelper(e HelperEnv) int {
 		return code
 	}
 	flush()
+	return code
+}
+
+func runSession(e HelperEnv, bound time.Duration) int {
+	prog, err := resolveProgram("gpg", lookup(e.Environ, "PATH"), e.Self)
+	if err != nil {
+		fmt.Fprintln(e.Stderr, HelperName+":", err)
+		return 2
+	}
+	_, signs := phoneEligible(e.Args)
+	if signs {
+		e.Args = append([]string{"--pinentry-mode=cancel"}, e.Args...)
+	}
+	code, _ := runGPG(e, prog, bound, e.Stdin, e.Stdout, e.Stderr)
+	if signs && code != 0 {
+		fmt.Fprintln(e.Stderr, sessionHint)
+	}
 	return code
 }
 
@@ -163,9 +186,6 @@ func runGPG(e HelperEnv, prog string, bound time.Duration, stdin io.Reader, stdo
 }
 
 func resolveProgram(name, path, self string) (string, error) {
-	if name == "" {
-		return "", errors.New(ProgramEnv + " is not set; this helper only runs under gatekeeper")
-	}
 	candidates := []string{name}
 	if !strings.Contains(name, "/") {
 		candidates = nil
