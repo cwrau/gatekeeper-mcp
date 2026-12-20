@@ -216,7 +216,7 @@ func newRig(t *testing.T) *rig {
 	h := pinunlock.NewHandles()
 	r := &rig{
 		t: t, gpg: &fakeGPG{t: t, signer: newSigner(t), handles: h, tries: 3}, phone: &fakePhone{pin: cardPIN},
-		sock: filepath.Join(dir, "gk.sock"), caller: Caller{Name: "aoe session 0123456789abcdef"}, now: time.Unix(1000, 0),
+		sock: filepath.Join(dir, "gk.sock"), caller: Caller{Name: "aoe session 0123456789abcdef", Agent: true}, now: time.Unix(1000, 0),
 	}
 	up := filepath.Join(dir, "gpg.sock")
 	go r.gpg.serve(listen(t, up))
@@ -796,19 +796,45 @@ func TestReadMessageBounds(t *testing.T) {
 	}
 }
 
+func TestYourOwnProgramsGetTheLaptopDialog(t *testing.T) {
+	r := newRig(t)
+	r.mu.Lock()
+	r.caller = Caller{Name: "app-terminal.scope"}
+	r.mu.Unlock()
+	_ = r.login()
+	if r.phone.asked() != 0 || r.gpg.dialogs != 1 || len(r.needs) != 0 {
+		t.Fatalf("asked %d dialogs %d needs %v", r.phone.asked(), r.gpg.dialogs, r.needs)
+	}
+	r.gpg.set(func() { r.gpg.unlocked = true })
+	if err := r.login(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCallerKnowsAgentsWithoutASessionUnit(t *testing.T) {
+	const own = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-terminal.scope\n"
+	if got := callerFrom([]string{"CLAUDECODE=1"}, own); got != (Caller{Name: "app-terminal.scope", Agent: true}) {
+		t.Errorf("marker: %+v", got)
+	}
+	if got := callerFrom([]string{"AOE_SESSION_ID=x"}, ""); got != (Caller{Name: unknownCaller, Agent: true}) {
+		t.Errorf("no cgroup: %+v", got)
+	}
+}
+
 func TestCallerFromCgroup(t *testing.T) {
 	const base = "0::/user.slice/user-1000.slice/user@1000.service/"
 	for in, want := range map[string]Caller{
-		base + "background.slice/background-aoe.slice/background-aoe-main.slice/background-aoe-main-0123456789abcdef.slice/aoe-session-0123456789abcdef-x-1-y.scope\n": {Name: "aoe session 0123456789abcdef"},
-		base + "background.slice/background-aoe.slice/background-aoe-main.slice/background-aoe-main-0123456789abcdef.slice/agent-host-build.service\n":                 {Name: "aoe session 0123456789abcdef"},
-		base + "app.slice/aoe-session-0123456789abcdef-x.scope\n": {Name: "aoe session 0123456789abcdef"},
-		base + "app.slice/tunnel.service\n":                       {Name: "tunnel.service", Service: true},
-		base + "app.slice/tunnel.service/sub\n":                   {Name: "tunnel.service", Service: true},
-		base + "app.slice/app-terminal.scope\n":                   {Name: "app-terminal.scope"},
-		base:                                                      {Name: unknownCaller},
-		"":                                                        {Name: unknownCaller},
+		base + "background.slice/background-aoe.slice/background-aoe-main.slice/background-aoe-main-0123456789abcdef.slice/aoe-session-0123456789abcdef-x-1-y.scope\n": {Name: "aoe session 0123456789abcdef", Agent: true},
+		base + "background.slice/background-aoe.slice/background-aoe-main.slice/background-aoe-main-0123456789abcdef.slice/agent-host-build.service\n":                 {Name: "aoe session 0123456789abcdef", Agent: true},
+		base + "app.slice/aoe-session-0123456789abcdef-x.scope\n":   {Name: "aoe session 0123456789abcdef", Agent: true},
+		base + "agent.slice/agent-0123456789abcdef-build.service\n": {Name: "aoe session 0123456789abcdef", Agent: true},
+		base + "app.slice/tunnel.service\n":                         {Name: "tunnel.service", Service: true},
+		base + "app.slice/tunnel.service/sub\n":                     {Name: "tunnel.service", Service: true},
+		base + "app.slice/app-terminal.scope\n":                     {Name: "app-terminal.scope"},
+		base:                                                        {Name: unknownCaller},
+		"":                                                          {Name: unknownCaller},
 	} {
-		if got := callerFrom(in); got != want {
+		if got := callerFrom(nil, in); got != want {
 			t.Errorf("%q: %+v, want %+v", in, got, want)
 		}
 	}

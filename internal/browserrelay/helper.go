@@ -7,16 +7,21 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
+
+	"github.com/cwrau/gatekeeper-mcp/internal/agentid"
 )
 
 const (
 	HelperName      = "gatekeeper-browser-open"
 	SocketEnv       = "GATEKEEPER_BROWSER_SOCKET"
+	RealEnv         = "GATEKEEPER_BROWSER_REAL"
 	SavedDisplay    = "GATEKEEPER_BROWSER_DISPLAY"
 	SavedWayland    = "GATEKEEPER_BROWSER_WAYLAND_DISPLAY"
 	SavedDesktop    = "GATEKEEPER_BROWSER_DESKTOP"
@@ -35,6 +40,7 @@ type HelperEnv struct {
 	Args    []string
 	Environ []string
 	Stderr  io.Writer
+	Self    string
 	Run     func(path string, args, env []string) int
 }
 
@@ -60,24 +66,31 @@ func DefaultSocket(environ []string) string {
 
 func RunHelper(e HelperEnv) int {
 	if e.Run == nil {
-		e.Run = runCommand
+		e.Run = execCommand
 	}
-	if lookup(e.Environ, LocalEnv) == "1" {
-		fmt.Fprintln(e.Stderr, HelperName+": called from gatekeeper's own local opener; refusing to loop")
-		return 1
+	if e.Self == "" {
+		e.Self, _ = os.Executable()
 	}
-	if len(e.Args) != 1 || e.Args[0] == "" {
-		fmt.Fprintln(e.Stderr, "usage: "+HelperName+" URL")
-		return 2
+	switch {
+	case lookup(e.Environ, LocalEnv) == "1":
+		if lookup(e.Environ, RealEnv) == "" {
+			fmt.Fprintln(e.Stderr, HelperName+": called from gatekeeper's own local opener; refusing to loop (set "+RealEnv+" to your browser)")
+			return 1
+		}
+		return openLocal(e, false)
+	case !routed(e.Environ):
+		return openLocal(e, false)
+	case len(e.Args) != 1 || !isWebURL(e.Args[0]):
+		return openLocal(e, true)
 	}
 	u := e.Args[0]
 	sock := DefaultSocket(e.Environ)
 	if sock == "" || len(u) > maxURL {
-		return fallback(e, u)
+		return openLocal(e, true)
 	}
 	conn, err := net.DialTimeout("unix", sock, dialTimeout)
 	if err != nil {
-		return fallback(e, u)
+		return openLocal(e, true)
 	}
 	defer func() { _ = conn.Close() }()
 	_ = conn.SetDeadline(time.Now().Add(answerTimeout))
@@ -88,7 +101,7 @@ func RunHelper(e HelperEnv) int {
 		return 1
 	}
 	if _, err := conn.Write(b.Bytes()); err != nil {
-		return fallback(e, u)
+		return openLocal(e, true)
 	}
 	line, err := bufio.NewReader(io.LimitReader(conn, 1024)).ReadSlice('\n')
 	if err != nil {
@@ -102,37 +115,83 @@ func RunHelper(e HelperEnv) int {
 	if resp.Handled {
 		return 0
 	}
-	return fallback(e, u)
+	return openLocal(e, true)
 }
 
-func fallback(e HelperEnv, u string) int {
-	disp, wl, desk := lookup(e.Environ, SavedDisplay), lookup(e.Environ, SavedWayland), lookup(e.Environ, SavedDesktop)
-	if disp == "" && wl == "" {
-		fmt.Fprintln(e.Stderr, HelperName+": gatekeeper is not reachable or did not take the URL, and no display was saved to fall back to")
+func isWebURL(s string) bool {
+	u, err := url.Parse(s)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https")
+}
+
+func routed(environ []string) bool {
+	return lookup(environ, envDesktop) == genericDesktop || agentid.Self(environ)
+}
+
+func openLocal(e HelperEnv, agent bool) int {
+	browser := lookup(e.Environ, RealEnv)
+	if browser == "" && (len(e.Args) != 1 || e.Args[0] == "") {
+		fmt.Fprintln(e.Stderr, "usage: "+HelperName+" URL")
+		return 2
+	}
+	env, display := localEnv(e.Environ)
+	if !display && (agent || browser == "") {
+		fmt.Fprintln(e.Stderr, HelperName+": gatekeeper is not reachable or did not take the URL, and there is no display to open it on")
 		return 1
 	}
-	drop := map[string]bool{envBrowser: true, envDesktop: true, envOverrideDE: true, envDisplay: true, envWayland: true, SocketEnv: true, SavedDisplay: true, SavedWayland: true, SavedDesktop: true}
+	name := browser
+	if name == "" {
+		name = "xdg-open"
+	} else {
+		env = append(env, envBrowser+"="+browser)
+	}
+	path, err := resolveBrowser(name, lookup(env, "PATH"), e.Self)
+	if err != nil {
+		fmt.Fprintln(e.Stderr, HelperName+":", err)
+		return 1
+	}
+	return e.Run(path, e.Args, append(env, LocalEnv+"=1"))
+}
+
+func localEnv(environ []string) ([]string, bool) {
+	disp, wl, desk := lookup(environ, SavedDisplay), lookup(environ, SavedWayland), lookup(environ, SavedDesktop)
+	saved := disp != "" || wl != ""
+	drop := map[string]bool{envBrowser: true, LocalEnv: true}
+	if saved {
+		for _, k := range []string{envDesktop, envOverrideDE, envDisplay, envWayland, SocketEnv, SavedDisplay, SavedWayland, SavedDesktop} {
+			drop[k] = true
+		}
+	}
 	var env []string
-	for _, kv := range e.Environ {
+	for _, kv := range environ {
 		if k, _, _ := strings.Cut(kv, "="); !drop[k] {
 			env = append(env, kv)
 		}
 	}
-	if disp != "" {
-		env = append(env, envDisplay+"="+disp)
+	if !saved {
+		return env, lookup(env, envDisplay) != "" || lookup(env, envWayland) != ""
 	}
-	if wl != "" {
-		env = append(env, envWayland+"="+wl)
+	for _, kv := range [][2]string{{envDisplay, disp}, {envWayland, wl}, {envDesktop, desk}} {
+		if kv[1] != "" {
+			env = append(env, kv[0]+"="+kv[1])
+		}
 	}
-	if desk != "" {
-		env = append(env, envDesktop+"="+desk)
+	return env, true
+}
+
+func resolveBrowser(name, path, self string) (string, error) {
+	p := name
+	if !filepath.IsAbs(name) {
+		var err error
+		if p, err = lookPath(name, path); err != nil {
+			return "", fmt.Errorf("%s: %w", name, err)
+		}
 	}
-	path, err := lookPath("xdg-open", lookup(env, "PATH"))
-	if err != nil {
-		fmt.Fprintln(e.Stderr, HelperName+": xdg-open not found for the fallback")
-		return 1
+	a, errA := os.Stat(p)
+	b, errB := os.Stat(self)
+	if errA == nil && errB == nil && os.SameFile(a, b) {
+		return "", fmt.Errorf("%s points back at this helper", RealEnv)
 	}
-	return e.Run(path, []string{u}, env)
+	return p, nil
 }
 
 func lookPath(name, path string) (string, error) {
@@ -148,17 +207,10 @@ func lookPath(name, path string) (string, error) {
 	return "", exec.ErrNotFound
 }
 
-func runCommand(path string, args, env []string) int {
-	cmd := exec.Command(path, args...)
-	cmd.Env = env
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	if err := cmd.Run(); err != nil {
-		if ee, ok := err.(*exec.ExitError); ok { //nolint:errorlint // Run returns *exec.ExitError unwrapped
-			return ee.ExitCode()
-		}
-		return 1
-	}
-	return 0
+func execCommand(path string, args, env []string) int {
+	err := syscall.Exec(path, append([]string{path}, args...), env) //nolint:gosec // the operator's configured browser or xdg-open, no shell
+	fmt.Fprintln(os.Stderr, HelperName+":", err)
+	return 1
 }
 
 func StdioEnv(helper, socket string) []string {

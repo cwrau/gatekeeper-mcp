@@ -1,0 +1,7 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Browser (agent logins through gatekeeper)
+Exec=gatekeeper-browser-open %U
+NoDisplay=true
+Terminal=false

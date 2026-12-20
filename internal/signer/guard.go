@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -409,6 +410,8 @@ func (r *runner) openpgpProgram(ctx context.Context, dir string, env, args []str
 	for _, key := range []string{"gpg.openpgp.program", "gpg.program"} {
 		v, err := r.config(ctx, dir, env, opts, key)
 		switch {
+		case err == nil && filepath.Base(v) == HelperName:
+			return "gpg", true
 		case err == nil && v != "":
 			return v, true
 		case err != nil && !errors.Is(err, errNoValue):

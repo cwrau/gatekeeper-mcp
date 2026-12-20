@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/cwrau/gatekeeper-mcp/internal/agentid"
 	"github.com/cwrau/gatekeeper-mcp/internal/pinunlock"
 )
 
@@ -37,6 +38,7 @@ type HelperEnv struct {
 	Self    string
 	Bound   time.Duration
 	Dial    func(string) (net.Conn, error)
+	Exec    func(path string, argv, env []string) error
 }
 
 func lookup(environ []string, k string) string {
@@ -65,6 +67,9 @@ func RunHelper(e HelperEnv) int {
 		bound = GPGBound
 	}
 	if lookup(e.Environ, ProgramEnv) == "" {
+		if !agentid.Self(e.Environ) {
+			return runOwn(e)
+		}
 		return runSession(e, bound)
 	}
 	prog, err := resolveProgram(lookup(e.Environ, ProgramEnv), lookup(e.Environ, "PATH"), e.Self)
@@ -115,6 +120,22 @@ func RunHelper(e HelperEnv) int {
 	}
 	flush()
 	return code
+}
+
+func runOwn(e HelperEnv) int {
+	prog, err := resolveProgram("gpg", lookup(e.Environ, "PATH"), e.Self)
+	if err == nil {
+		run := e.Exec
+		if run == nil {
+			run = syscall.Exec
+		}
+		err = run(prog, append([]string{prog}, e.Args...), e.Environ)
+	}
+	if err != nil {
+		fmt.Fprintln(e.Stderr, HelperName+":", err)
+		return 2
+	}
+	return 0
 }
 
 func runSession(e HelperEnv, bound time.Duration) int {

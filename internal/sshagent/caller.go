@@ -1,10 +1,10 @@
 package sshagent
 
 import (
-	"os"
 	"regexp"
-	"strconv"
 	"strings"
+
+	"github.com/cwrau/gatekeeper-mcp/internal/agentid"
 )
 
 const (
@@ -12,14 +12,15 @@ const (
 	unknownCaller = "unknown program"
 )
 
-var sessionUnit = regexp.MustCompile(`^(?:background-aoe-.+-([0-9a-f]{16})\.slice|aoe-session-([0-9a-f]{16})-.+\.scope)$`)
-
 var transientUnit = regexp.MustCompile(`^run-[up]?r?[0-9a-f]+(?:-i[0-9]+)?\.service$`)
 
 type Caller struct {
 	Name    string
 	Service bool
+	Agent   bool
 }
+
+func (c Caller) own() bool { return !c.Agent && !c.Service }
 
 func (c Caller) group() string {
 	if transientUnit.MatchString(c.Name) {
@@ -31,26 +32,15 @@ func (c Caller) group() string {
 	return c.Name
 }
 
-func CallerOf(pid int) Caller {
-	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cgroup")
-	if err != nil {
-		return Caller{Name: unknownCaller}
-	}
-	return callerFrom(string(b))
-}
+func CallerOf(pid int) Caller { return callerFrom(agentid.Process(pid)) }
 
-func callerFrom(cgroup string) Caller {
-	path := ""
-	for l := range strings.Lines(cgroup) {
-		if p, ok := strings.CutPrefix(strings.TrimSpace(l), "0::"); ok {
-			path = p
-		}
+func callerFrom(environ []string, cgroup string) Caller {
+	agent := agentid.Is(environ, cgroup)
+	if id := agentid.Session(cgroup); id != "" {
+		return Caller{Name: "aoe session " + id, Agent: agent}
 	}
 	unit := ""
-	for part := range strings.SplitSeq(path, "/") {
-		if m := sessionUnit.FindStringSubmatch(part); m != nil {
-			return Caller{Name: "aoe session " + m[1] + m[2]}
-		}
+	for part := range strings.SplitSeq(agentid.Path(cgroup), "/") {
 		if strings.HasPrefix(part, "user@") {
 			continue
 		}
@@ -59,7 +49,7 @@ func callerFrom(cgroup string) Caller {
 		}
 	}
 	if unit == "" {
-		return Caller{Name: unknownCaller}
+		return Caller{Name: unknownCaller, Agent: agent}
 	}
-	return Caller{Name: printable(unit, maxCaller), Service: strings.HasSuffix(unit, ".service")}
+	return Caller{Name: printable(unit, maxCaller), Service: strings.HasSuffix(unit, ".service"), Agent: agent}
 }

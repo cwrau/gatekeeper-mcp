@@ -7,10 +7,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/cwrau/gatekeeper-mcp/internal/agentid"
 )
 
 func script(t *testing.T, dir, name, body string) string {
@@ -86,13 +89,28 @@ func TestSessionHelperOnlyChangesSigning(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			var out, errb bytes.Buffer
 			code := RunHelper(HelperEnv{
-				Args: c.args, Environ: []string{"PATH=" + dir + ":/usr/bin:/bin", "RC=" + c.rc},
+				Args: c.args, Environ: []string{"PATH=" + dir + ":/usr/bin:/bin", "RC=" + c.rc, agentid.Env + "=1"},
 				Stdin: strings.NewReader("payload"), Stdout: &out, Stderr: &errb, Self: "/nonexistent",
 			})
 			if strconv.Itoa(code) != c.rc || out.String() != c.out || strings.Contains(errb.String(), "git_commit") != c.hint {
 				t.Fatalf("code %d out %q err %q", code, out.String(), errb.String())
 			}
 		})
+	}
+}
+
+func TestYourOwnGitRunsGPGUnchanged(t *testing.T) {
+	dir := t.TempDir()
+	gpg := script(t, dir, "gpg", "exit 0")
+	env := []string{"PATH=" + dir, agentid.Env + "=0", "CLAUDECODE=1"}
+	var path string
+	var argv, got []string
+	code := RunHelper(HelperEnv{
+		Args: []string{"--status-fd=2", "-bsau", "KEY"}, Environ: env, Stderr: io.Discard, Self: "/nonexistent",
+		Exec: func(p string, a, e []string) error { path, argv, got = p, a, e; return nil },
+	})
+	if code != 0 || path != gpg || !slices.Equal(argv, []string{gpg, "--status-fd=2", "-bsau", "KEY"}) || !slices.Equal(got, env) {
+		t.Fatalf("code %d path %q argv %q env %q", code, path, argv, got)
 	}
 }
 
@@ -127,7 +145,10 @@ func TestAPlainCommitInASessionFailsWithoutADialog(t *testing.T) {
 	}
 	env := []string{
 		"HOME=" + home, "GNUPGHOME=" + home, "PATH=" + os.Getenv("PATH"), "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1", helperModeEnv + "=1",
-		"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=gpg.program", "GIT_CONFIG_VALUE_0=" + exe,
+		agentid.Env + "=1",
+	}
+	if err := os.WriteFile(filepath.Join(home, ".gitconfig"), []byte("[gpg]\n\tprogram = "+exe+"\n"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 	run := func(name string, args ...string) (string, error) {
 		cmd := exec.Command(name, args...)
@@ -153,6 +174,15 @@ func TestAPlainCommitInASessionFailsWithoutADialog(t *testing.T) {
 	if _, err := os.Stat(dialogs); !os.IsNotExist(err) {
 		t.Fatalf("a PIN dialog was opened: %v", err)
 	}
+	session := env
+	env = append(slices.Clone(env), agentid.Env+"=0")
+	if out, err := run("git", commit...); err == nil || strings.Contains(out, "gatekeeper MCP server") {
+		t.Fatalf("your own commit with a cancelled dialog: %v %s", err, out)
+	}
+	if _, err := os.Stat(dialogs); err != nil {
+		t.Fatalf("your own commit opened no PIN dialog: %v", err)
+	}
+	env = session
 	if err := os.WriteFile(filepath.Join(home, "data"), []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}

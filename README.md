@@ -157,7 +157,7 @@ Off unless `browser_relay.origins` is set. It is for local tools that open a bro
 - checks the URL and, if it passes, raises a `browser_login` (or `device_code`) [human action](#human-actions), keeps a queue item for the phone app and pushes to the enrolled [devices](#devices-the-gatekeeper-app);
 - opens the URL in the machine's own browser only when the phone cannot take over: the URL did not pass the checks, the phone could not finish the login (a `redirect_uri` without an owner process), no phone was reached (no device with a push endpoint, or every push failed, which can take 10 s to show), or nobody opened the login in the app within 2 minutes. A phone counts as reached when its push server accepted the push; gatekeeper cannot tell whether the phone itself is on. After the 2 minutes the login stays in the app too, and whoever finishes first wins. A quiet repeat of a login (see [Human actions](#human-actions)) sends no push and follows the last one: it opens locally if that failed or no device can be pushed to any more, and it keeps the clock of the first login nobody opened, so a tool that retries every minute still reaches the laptop. Local opens go through `browser_relay.local_opener` (default `xdg-open`), run in gatekeeper's environment (which therefore needs the desktop's `DISPLAY` or `WAYLAND_DISPLAY`, for a systemd user unit for example through `systemctl --user import-environment`). An open because the phone did not take over is audited as `opened_locally` with the reason.
 
-The helper is the gatekeeper binary under another name: `ln -s gatekeeper ~/.local/bin/gatekeeper-browser-open`. It connects to `$GATEKEEPER_BROWSER_SOCKET`, else `$XDG_RUNTIME_DIR/gatekeeper/browser.sock` (gatekeeper's `browser_relay.socket`, default `browser.sock` next to `listen.admin_socket`; a 0600 socket in a 0700 directory that only accepts the same uid). If gatekeeper is not reachable or does not take the URL, the helper falls back to `xdg-open` with the saved display (`GATEKEEPER_BROWSER_DISPLAY`, `GATEKEEPER_BROWSER_WAYLAND_DISPLAY`, `GATEKEEPER_BROWSER_DESKTOP`), or exits 1 when none was saved; the tool then reports that it could not open a browser (kubelogin prints the URL).
+The helper is the gatekeeper binary under another name: `ln -s gatekeeper ~/.local/bin/gatekeeper-browser-open`. It connects to `$GATEKEEPER_BROWSER_SOCKET`, else `$XDG_RUNTIME_DIR/gatekeeper/browser.sock` (gatekeeper's `browser_relay.socket`, default `browser.sock` next to `listen.admin_socket`; a 0600 socket in a 0700 directory that only accepts the same uid). It acts for agents only (see [Settings for agent sessions](#settings-for-agent-sessions)) and for programs with the environment override below; for everyone else it starts the normal browser. If gatekeeper is not reachable or does not take the URL, the helper starts `GATEKEEPER_BROWSER_REAL`, else `xdg-open`, on the saved display (`GATEKEEPER_BROWSER_DISPLAY`, `GATEKEEPER_BROWSER_WAYLAND_DISPLAY`, `GATEKEEPER_BROWSER_DESKTOP`), else on the current one, and exits 1 when there is none; the tool then reports that it could not open a browser (kubelogin prints the URL).
 
 What gatekeeper checks (anything that fails is opened locally only and audited, without a notification):
 
@@ -234,28 +234,55 @@ A tool reaches the helper only through its environment. These settings make `xdg
 
 - stdio upstreams gatekeeper runs: nothing to do. With the relay on, gatekeeper adds `BROWSER` (`browser_relay.helper`, default `gatekeeper-browser-open` next to the gatekeeper binary), `XDG_CURRENT_DESKTOP`, `XDG_UTILS_OVERRIDE_DE` and `GATEKEEPER_BROWSER_SOCKET` to their environment, which has no display anyway. A definition's `env` may not set `BROWSER`, `XDG_CURRENT_DESKTOP`, `XDG_UTILS_OVERRIDE_DE` or any `GATEKEEPER_BROWSER_*` variable; such a definition is refused at registration.
 - MCP servers that run on their own (a daemon gatekeeper reaches over http, or one an agent client starts itself): set the variables in that server's environment. For a systemd user unit, link `contrib/systemd/gatekeeper-browser.conf` into the unit's drop-in directory (`~/.config/systemd/user/<unit>.service.d/`); drop-in directories match unit-name prefixes, so each unit needs its own link. For a server an agent client starts, put them in that server's `env` in the client's MCP config. Other process managers: the same variables in their syntax.
-- Agent sessions: set the variables in the environment their session manager gives them, so that a login started by a command in a session goes to the phone too. Where variables can only be set and not removed, an empty `DISPLAY=` and `WAYLAND_DISPLAY=` work the same. With a display left in place `xdg-open` (and everything that calls it, such as kubelogin) starts the desktop's browser and never looks at `BROWSER`. For Agent of Empires that is the top-level `environment` list of its `config.toml` (host sessions only, read when a session starts); `SSH_AUTH_SOCK` sends the session's [SSH logins](#ssh-logins-with-the-card) to the phone:
-
-  ```toml
-  environment = [
-      "BROWSER=/home/me/.local/bin/gatekeeper-browser-open",
-      "XDG_CURRENT_DESKTOP=X-Generic",
-      "XDG_UTILS_OVERRIDE_DE=generic",
-      "DISPLAY=",
-      "WAYLAND_DISPLAY=",
-      "GATEKEEPER_BROWSER_DISPLAY=:0",
-      "SSH_AUTH_SOCK=/run/user/1000/gatekeeper/ssh-agent.sock",
-      "GIT_CONFIG_COUNT=1",
-      "GIT_CONFIG_KEY_0=gpg.program",
-      "GIT_CONFIG_VALUE_0=/home/me/.local/bin/gatekeeper-sign-helper",
-  ]
-  ```
-
-  The three `GIT_CONFIG_*` lines keep a [plain `git commit`](#plain-commits-in-agent-sessions) from opening a PIN dialog.
-
-  Programs that need the desktop (a browser with a window, a clipboard tool) then have no display in a session; give it back to those alone, for example `DISPLAY=:0` in the `env` of a browser automation MCP server. Your own terminals keep their environment.
+- Agent sessions: nothing in the session's own environment. See [Settings for agent sessions](#settings-for-agent-sessions).
 - Leave out servers that drive a browser as their job (browser automation) and servers in containers (they reach neither the socket nor the host's loopback). A bridge in front of a server (for example `mcp-proxy`) must pass its environment to the child.
 - A server without the override behaves as before. A tool that opens a browser some other way (an absolute browser path, `gio open` directly, the desktop portal over D-Bus) is not captured, and without a display it may no longer open a browser at all: check each server's login path before adding the override.
+
+#### Settings for agent sessions
+
+Browser logins, SSH logins and plain commits of an agent session, and of the jobs it starts, can go through gatekeeper while your own terminals and services keep working as before. The settings are made once for your user. The helpers decide on each call who is calling:
+
+- An agent is a process in an Agent of Empires session or job (its systemd unit name carries the session id: `background-aoe-…-<id>.slice`, `aoe-session-<id>-….scope`, `agent-<id>-….service`), or one with a non-empty `AOE_SESSION_ID`, `AOE_ARTIFACT_DIR` or `CLAUDECODE` in its environment.
+- `GATEKEEPER_AGENT=1` in the environment makes any program count as an agent (for an MCP server's unit, say), `GATEKEEPER_AGENT=0` as your own.
+- Everything else counts as your own. A terminal opened inside a session counts as the session. The check prevents accidental dialogs; it is no defence against a program running as you.
+
+Replace `/home/me/.local/bin` with the directory the gatekeeper binary and its links are in. Install the binary and the links first: a `gpg.program` or `BROWSER` that does not exist breaks signing and links everywhere.
+
+**SSH**, at the very top of `~/.ssh/config`, so that it wins over later `IdentityAgent` lines:
+
+```
+Match exec "/home/me/.local/bin/gatekeeper ssh-route 2>/dev/null"
+    IdentityAgent /run/user/%i/gatekeeper/ssh-agent.sock
+Match all
+```
+
+`gatekeeper ssh-route` succeeds only for an agent and only when the [agent socket](#ssh-logins-with-the-card) answers. With gatekeeper stopped, or the binary gone, ssh uses your normal `SSH_AUTH_SOCK`. Do not set `SSH_AUTH_SOCK` to gatekeeper's socket for the whole user: your own ssh would then fail while gatekeeper is down. Programs with their own SSH implementation do not read this file and keep the normal agent.
+
+**Commits**, in `~/.config/git/config`:
+
+```
+[gpg]
+    program = /home/me/.local/bin/gatekeeper-sign-helper
+```
+
+For your own git the helper replaces itself with the `gpg` on `PATH`, same arguments and environment. It does not need a running gatekeeper. For an agent see [Plain commits in agent sessions](#plain-commits-in-agent-sessions).
+
+**Browser logins**, in a file in `~/.config/environment.d/` (applies from the next login on), with your own browser command as the second value:
+
+```
+BROWSER=/home/me/.local/bin/gatekeeper-browser-open
+GATEKEEPER_BROWSER_REAL=firefox
+```
+
+On a machine with a desktop `xdg-open`, and what calls it, such as kubelogin, asks the desktop's defaults before `BROWSER`. Copy `contrib/applications/gatekeeper-browser-open.desktop` to `~/.local/share/applications/`, with the whole path in `Exec=`, and set in `~/.config/mimeapps.list`:
+
+```
+[Default Applications]
+x-scheme-handler/http=gatekeeper-browser-open.desktop
+x-scheme-handler/https=gatekeeper-browser-open.desktop
+```
+
+An agent's `http(s)` URL goes to gatekeeper. Anything else an agent opens, everything you open, and an agent's URL while gatekeeper is down start `GATEKEEPER_BROWSER_REAL`. Without it the helper starts `xdg-open`, which with these defaults leads back to the helper, so it refuses. Leave `DISPLAY` and `WAYLAND_DISPLAY` alone: sessions can still open windows. Gatekeeper's own `local_opener` needs `GATEKEEPER_BROWSER_REAL` too; a service started after the next login has it.
 
 ### Card and PIN for commit signing
 
@@ -269,12 +296,12 @@ When a signing key lives on an OpenPGP card, a commit can fail because the card 
 
 #### Plain commits in agent sessions
 
-An agent that runs `git commit` itself, not through `git_commit`, uses your normal gpg and would open a PIN dialog on the laptop. Set `gpg.program` to `gatekeeper-sign-helper` in the session's environment (`GIT_CONFIG_COUNT=1`, `GIT_CONFIG_KEY_0=gpg.program`, `GIT_CONFIG_VALUE_0=<path of gatekeeper-sign-helper>`, see [the environment override](#the-environment-override-for-mcp-servers)) and such a commit fails at once instead:
+An agent that runs `git commit` itself, not through `git_commit`, uses your normal gpg and would open a PIN dialog on the laptop. With `gpg.program` set to `gatekeeper-sign-helper` in your git config (see [Settings for agent sessions](#settings-for-agent-sessions)) such a commit fails at once instead:
 
-- Outside gatekeeper's own signing runs the helper runs the `gpg` on `PATH`, and for a signature adds `--pinentry-mode=cancel`, so neither a PIN dialog nor an "insert the card" dialog ever opens. While the card is plugged in and its PIN is cached, the commit is signed as usual. Otherwise it fails, and the error tells the agent to use the `git_commit` tool. Nobody is notified and the phone is not asked.
+- For an agent the helper runs the `gpg` on `PATH`, and for a signature adds `--pinentry-mode=cancel`, so neither a PIN dialog nor an "insert the card" dialog ever opens. While the card is plugged in and its PIN is cached, the commit is signed as usual. Otherwise it fails, and the error tells the agent to use the `git_commit` tool. Nobody is notified and the phone is not asked.
 - Checking signatures (`git log --show-signature`, `git verify-commit`) is passed through unchanged. Only openpgp signing is covered.
-- A tool that sets its own `GIT_CONFIG_COUNT`, or a `-c gpg.program=...`, replaces the setting; this is a guard against accidental dialogs, not a defence.
-- Set it only in sessions, never in your git config: your own terminals would lose the PIN dialog too.
+- A repository's own `gpg.program`, or a `-c gpg.program=...`, replaces the setting; this is a guard against accidental dialogs, not a defence.
+- Your own commits are not changed: the helper hands over to `gpg`, which opens its PIN dialog. Gatekeeper's own signing runs use `gpg` when they find the helper configured as `gpg.program`.
 
 #### Signing on the phone
 
@@ -307,14 +334,14 @@ When the card is plugged into the laptop but its PIN is not cached, the PIN can 
 
 #### SSH logins with the card
 
-gpg-agent can also serve the card's authentication key to ssh. When the PIN is not cached, it opens its dialog on the laptop, whoever started the ssh. With `signing.card_keys` set, gatekeeper offers a second agent socket, `ssh-agent.sock` next to `listen.admin_socket` (0600, same uid only), for programs that run while nobody sits at the laptop: agent sessions and background services. Point them at it with `SSH_AUTH_SOCK=$XDG_RUNTIME_DIR/gatekeeper/ssh-agent.sock`. Everything that keeps the normal `SSH_AUTH_SOCK` (your own terminal) works as before.
+gpg-agent can also serve the card's authentication key to ssh. When the PIN is not cached, it opens its dialog on the laptop, whoever started the ssh. With `signing.card_keys` set, gatekeeper offers a second agent socket, `ssh-agent.sock` next to `listen.admin_socket` (0600, same uid only), for programs that run while nobody sits at the laptop: agent sessions and background services. Agent sessions and their jobs reach it through one block in your ssh config, see [Settings for agent sessions](#settings-for-agent-sessions). Point a background service at it with `SSH_AUTH_SOCK=%t/gatekeeper/ssh-agent.sock` in its unit; while gatekeeper is down its logins with the card fail without a dialog. Everything else works as before, and a program that is neither an agent nor a service gets the normal dialog on the laptop even on this socket.
 
 - The socket passes "list keys" and "sign" on to the agent in gatekeeper's own `SSH_AUTH_SOCK` at start; everything else (adding or removing keys, locking) is refused. Without such an agent, or when it points back at this socket, the socket is off and a warning is logged. The socket is created when gatekeeper starts, so setting `card_keys` for the first time needs a restart; clearing them stops the phone requests at once, and the socket goes away with the next restart. At most 32 connections per caller and 128 in total are open at once, and a connection that sends nothing for 15 minutes is closed.
 - Each signature request is tagged with a one-time handle through gpg-agent's `ssh-env@gnupg.org` extension (in gpg-agent 2.4.9). The [pinentry wrapper](#card-and-pin-for-commit-signing), which must be set up, then cancels at once instead of opening a dialog, so your own PIN prompts are never blocked by a waiting phone. With an agent that does not know the extension, requests are passed on untagged and prompts open on the laptop; services and forwarded connections are refused instead.
 - If the card needs its PIN, the phone is asked as for a commit: same sealing, same checks (at least 2 tries left, one open request per card, at least one reachable device with a confirm key), waiting up to `signing.phone_timeout`. The app shows the user and server of the login, the server's key, and what started it. Then the signature is tried again with the PIN. Logins that wait for the same card share one request.
 - The request stays open when ssh gives up first (a server closes unfinished logins, OpenSSH after 120 s by default): the PIN still unlocks the card and the next try works.
 - The server name comes from the host key ssh binds to the agent connection (`session-bind@openssh.com`, its signature is checked) and the matching names in `known_hosts`; hashed entries cannot be shown. Without a binding for this login the app says "an unknown server". What started it is read from the process's systemd unit: an aoe session, else the service or scope name. Both tell you what is going on; they are not a defence against a program running as you.
-- A service (a process in a systemd `.service` that does not belong to an aoe session) asks once: after a request that did not unlock the card (timeout, refusal, wrong PIN, or a PIN that could not be used) it fails without asking for an hour, or until one of its logins works again because the card was unlocked. Instances of one template (`sync@a`, `sync@b`) count as one service, and so do all transient `run-….service` units that systemd named. It never opens a dialog. Any other caller is asked on every attempt.
+- A service (a process in a systemd `.service` that does not belong to an aoe session) asks once: after a request that did not unlock the card (timeout, refusal, wrong PIN, or a PIN that could not be used) it fails without asking for an hour, or until one of its logins works again because the card was unlocked. Instances of one template (`sync@a`, `sync@b`) count as one service, and so do all transient `run-….service` units that systemd named. It never opens a dialog. An agent is asked on every attempt.
 - If the phone cannot be asked (no reachable device, too few tries), a session falls back to the laptop's dialog; a service raises `pin_needed` once an hour. A missing card raises `card_missing`.
 - Requests that came in through agent forwarding, or on a connection whose host binding could not be verified, never ask for the PIN and never raise an action; they only work while the card is unlocked. Signatures that are not an SSH login (`ssh-keygen -Y sign`) are not asked for on the phone.
 - An SSH unlock also unlocks commit signing on the card, unless the card wants the PIN for each signature; a commit unlock does not cover SSH.

@@ -94,6 +94,7 @@ func TestRunnerWrapsGPGForOpenPGPSigning(t *testing.T) {
 		"default":         {nil, "gpg"},
 		"gpg.program":     {map[string]string{"gpg.program": "/usr/bin/gpg2"}, "/usr/bin/gpg2"},
 		"openpgp program": {map[string]string{"gpg.program": "gpg2", "gpg.openpgp.program": "/opt/gpg"}, "/opt/gpg"},
+		"helper is set":   {map[string]string{"gpg.program": "/home/me/.local/bin/" + HelperName}, "gpg"},
 		"format openpgp":  {map[string]string{"gpg.format": "openpgp"}, "gpg"},
 	} {
 		g, _, _ := newGuard()

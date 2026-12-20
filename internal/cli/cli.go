@@ -112,6 +112,7 @@ const usageText = `usage:
   gatekeeper device rotate-pin-key [-socket S] [-yes]       (new key that phones seal the card PIN to; open PIN requests fail)
   gatekeeper card unlock [-key FPR]                         (at the laptop: one signature with your normal pinentry fills the card PIN cache; default key: the connected card's signing key)
   gatekeeper pinentry                                       (the pinentry wrapper gpg-agent runs; also as gatekeeper-pinentry)
+  gatekeeper ssh-route [-socket S]                          (for "Match exec" in ssh_config: exit 0 when an agent session runs it and the ssh agent socket answers)
   gatekeeper policy test [-config FILE] -tool T [-profile P] [-session-host H] [-sandboxed=false] [-arg k=v ...] [-fact k=v ...] [-live URL [-branch B]]
   gatekeeper policy list [-config FILE]
 
@@ -128,6 +129,9 @@ func usageErr(format string, a ...any) error {
 
 // Run executes args (without the program name) and returns the exit code.
 func Run(args []string, env Env) int {
+	if len(args) > 0 && args[0] == "ssh-route" {
+		return sshRoute(args[1:], env)
+	}
 	err := run(args, env)
 	switch {
 	case err == nil:

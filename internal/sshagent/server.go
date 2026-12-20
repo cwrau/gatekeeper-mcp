@@ -163,6 +163,9 @@ func (v *Server) answer(ctx context.Context, c Caller, binds *bindings, msg []by
 			return failure
 		}
 		l, login, forwarded := v.s.describe(c, q, *binds)
+		if c.own() {
+			return v.s.dialog(c, l, msg)
+		}
 		return v.s.sign(ctx, c, l, login, forwarded, msg)
 	case msgExtension:
 		r := reader{b: msg[1:]}

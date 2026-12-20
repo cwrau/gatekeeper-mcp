@@ -1,6 +1,7 @@
 package browserrelay
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -9,6 +10,9 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,6 +20,7 @@ import (
 	"time"
 
 	"github.com/cwrau/gatekeeper-mcp/internal/actions"
+	"github.com/cwrau/gatekeeper-mcp/internal/agentid"
 	"github.com/cwrau/gatekeeper-mcp/internal/approval"
 )
 
@@ -457,6 +462,111 @@ func TestHelperLoopGuardAndUsage(t *testing.T) {
 	}
 }
 
+func TestHelperPicksTheBrowser(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"mybrowser", "xdg-open", "self"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const u = "https://login.example.com/x"
+	base := []string{"PATH=" + dir, "BROWSER=helper", SocketEnv + "=" + filepath.Join(dir, "missing.sock")}
+	realSet, display := RealEnv+"=mybrowser", "DISPLAY=:0"
+	own, agent, generic := agentid.Env+"=0", agentid.Env+"=1", envDesktop+"="+genericDesktop
+	for name, c := range map[string]struct {
+		args, env []string
+		run       string
+		rc        int
+	}{
+		"own url":                        {[]string{u}, []string{own, realSet, display}, "mybrowser", 0},
+		"own url without a display":      {[]string{u}, []string{own, realSet}, "mybrowser", 0},
+		"own arguments":                  {[]string{"--new-window", u}, []string{own, realSet, display}, "mybrowser", 0},
+		"own nothing to open":            {nil, []string{own, realSet, display}, "mybrowser", 0},
+		"own without a real browser":     {[]string{u}, []string{own, display}, "xdg-open", 0},
+		"agent, gatekeeper down":         {[]string{u}, []string{agent, realSet, display}, "mybrowser", 0},
+		"agent, no url":                  {[]string{"/tmp/x.html"}, []string{agent, realSet, display}, "mybrowser", 0},
+		"agent, no display":              {[]string{u}, []string{agent, realSet}, "", 1},
+		"mcp service, saved display":     {[]string{u}, []string{own, generic, realSet, SavedDisplay + "=:0"}, "mybrowser", 0},
+		"mcp service, no display":        {[]string{u}, []string{own, generic, realSet}, "", 1},
+		"second hop":                     {[]string{u}, []string{agent, realSet, display, LocalEnv + "=1"}, "mybrowser", 0},
+		"second hop, no real browser":    {[]string{u}, []string{agent, display, LocalEnv + "=1"}, "", 1},
+		"real browser is the helper":     {[]string{u}, []string{own, RealEnv + "=self", display}, "", 1},
+		"real browser does not exist":    {[]string{u}, []string{own, RealEnv + "=missing", display}, "", 1},
+		"real browser with a whole path": {[]string{u}, []string{own, RealEnv + "=" + dir + "/mybrowser", display}, "mybrowser", 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ran := ""
+			var buf bytes.Buffer
+			rc := RunHelper(HelperEnv{Args: c.args, Environ: append(slices.Clone(base), c.env...), Stderr: &buf, Self: filepath.Join(dir, "self"),
+				Run: func(p string, args, env []string) int {
+					ran = filepath.Base(p)
+					if !slices.Equal(args, c.args) {
+						t.Errorf("args %q", args)
+					}
+					if lookup(env, LocalEnv) != "1" || lookup(env, "BROWSER") == "helper" {
+						t.Errorf("a browser calling back would loop: %q", env)
+					}
+					if slices.ContainsFunc(c.env, func(s string) bool { return s == display || strings.HasPrefix(s, SavedDisplay) }) && lookup(env, "DISPLAY") != ":0" {
+						t.Errorf("display lost: %q", env)
+					}
+					return 0
+				}})
+			if rc != c.rc || ran != c.run {
+				t.Fatalf("rc %d ran %q: %s", rc, ran, buf.String())
+			}
+		})
+	}
+}
+
+func TestHelperAsksGatekeeperOnlyForAgents(t *testing.T) {
+	dir, err := os.MkdirTemp("", "gk-br-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	if err := os.WriteFile(filepath.Join(dir, "mybrowser"), []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sock := filepath.Join(dir, "b.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	asked := make(chan struct{}, 8)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			asked <- struct{}{}
+			_, _ = bufio.NewReader(c).ReadSlice('\n')
+			_, _ = c.Write([]byte(`{"handled":true}` + "\n"))
+			_ = c.Close()
+		}
+	}()
+	for name, c := range map[string]struct {
+		mark, arg string
+		phone     bool
+	}{
+		"agent url":  {agentid.Env + "=1", "https://login.example.com/x", true},
+		"agent file": {agentid.Env + "=1", "file:///tmp/x", false},
+		"own url":    {agentid.Env + "=0", "https://login.example.com/x", false},
+	} {
+		ran := false
+		rc := RunHelper(HelperEnv{Args: []string{c.arg}, Stderr: io.Discard,
+			Environ: []string{"PATH=" + dir, "DISPLAY=:0", RealEnv + "=mybrowser", SocketEnv + "=" + sock, c.mark},
+			Run:     func(string, []string, []string) int { ran = true; return 0 }})
+		if rc != 0 || ran == c.phone || (len(asked) == 1) != c.phone {
+			t.Errorf("%s: rc %d ran %v asked %d", name, rc, ran, len(asked))
+		}
+		for len(asked) > 0 {
+			<-asked
+		}
+	}
+}
+
 func TestDefaultSocket(t *testing.T) {
 	if s := DefaultSocket([]string{"XDG_RUNTIME_DIR=/run/user/1"}); s != "/run/user/1/gatekeeper/browser.sock" {
 		t.Fatal(s)
@@ -604,7 +714,7 @@ func TestHelperSendsAmpersandHeavyURLUnescaped(t *testing.T) {
 	sock, got := serveCapture(t)
 	u := "https://x.example/?" + strings.Repeat("a=b&", (maxURL-40)/4)
 	var stderr bytes.Buffer
-	if rc := RunHelper(HelperEnv{Args: []string{u}, Environ: []string{SocketEnv + "=" + sock}, Stderr: &stderr}); rc != 0 {
+	if rc := RunHelper(HelperEnv{Args: []string{u}, Environ: []string{agentid.Env + "=1", SocketEnv + "=" + sock}, Stderr: &stderr}); rc != 0 {
 		t.Fatalf("rc %d: %s", rc, stderr.String())
 	}
 	if <-got != u {
@@ -615,7 +725,7 @@ func TestHelperSendsAmpersandHeavyURLUnescaped(t *testing.T) {
 func TestHelperFallsBackForOversizeURL(t *testing.T) {
 	sock, got := serveCapture(t)
 	ran := false
-	rc := RunHelper(HelperEnv{Args: []string{"https://x.example/?" + strings.Repeat("a", maxURL)}, Environ: []string{SocketEnv + "=" + sock, SavedDisplay + "=:1", "PATH=/usr/bin:/bin"}, Stderr: io.Discard,
+	rc := RunHelper(HelperEnv{Args: []string{"https://x.example/?" + strings.Repeat("a", maxURL)}, Environ: []string{agentid.Env + "=1", SocketEnv + "=" + sock, SavedDisplay + "=:1", "PATH=/usr/bin:/bin"}, Stderr: io.Discard,
 		Run: func(string, []string, []string) int { ran = true; return 0 }})
 	if rc != 0 || !ran {
 		t.Fatalf("rc %d ran %v", rc, ran)
