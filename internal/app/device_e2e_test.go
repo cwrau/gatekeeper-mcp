@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/cwrau/gatekeeper-mcp/internal/admin"
+	"github.com/cwrau/gatekeeper-mcp/internal/agentid"
 	"github.com/cwrau/gatekeeper-mcp/internal/browserrelay"
 	"github.com/cwrau/gatekeeper-mcp/internal/devices"
 	"github.com/cwrau/gatekeeper-mcp/internal/hostauth"
@@ -207,7 +208,7 @@ func TestDeviceRelayEndToEnd(t *testing.T) {
 	}()
 
 	tool := exec.Command(os.Args[0], "-test.run=^$")
-	tool.Env = append(os.Environ(), e2eModeEnv+"=tool", "BROWSER="+os.Args[0], browserrelay.SocketEnv+"="+filepath.Join(dir, "run", "browser.sock"))
+	tool.Env = append(os.Environ(), e2eModeEnv+"=tool", agentid.Env+"=1", "BROWSER="+os.Args[0], browserrelay.SocketEnv+"="+filepath.Join(dir, "run", "browser.sock"))
 	out, err := tool.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -384,7 +385,7 @@ func TestAppLoginsNotifyThroughTheDeviceInsteadOfTheNotifyCommand(t *testing.T) 
 		t.Helper()
 		var stderr bytes.Buffer
 		rc := browserrelay.RunHelper(browserrelay.HelperEnv{
-			Args: []string{u}, Environ: []string{browserrelay.SocketEnv + "=" + sock}, Stderr: &stderr,
+			Args: []string{u}, Environ: []string{agentid.Env + "=1", browserrelay.SocketEnv + "=" + sock}, Stderr: &stderr,
 			Run: func(string, []string, []string) int { t.Fatal("fallback ran"); return 1 },
 		})
 		if rc != 0 {

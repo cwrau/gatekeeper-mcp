@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cwrau/gatekeeper-mcp/internal/agentid"
 	"github.com/cwrau/gatekeeper-mcp/internal/browserrelay"
 	"github.com/cwrau/gatekeeper-mcp/internal/policy"
 )
@@ -59,7 +60,7 @@ func TestBrowserRelaySocketTakesCaptures(t *testing.T) {
 	sock := filepath.Join(dir, "run", "browser.sock")
 	var stderr bytes.Buffer
 	rc := browserrelay.RunHelper(browserrelay.HelperEnv{
-		Args: []string{"https://elsewhere.example.com/login"}, Environ: []string{browserrelay.SocketEnv + "=" + sock}, Stderr: &stderr,
+		Args: []string{"https://elsewhere.example.com/login"}, Environ: []string{agentid.Env + "=1", browserrelay.SocketEnv + "=" + sock}, Stderr: &stderr,
 		Run: func(string, []string, []string) int { t.Fatal("fallback ran"); return 1 },
 	})
 	if rc != 0 {
