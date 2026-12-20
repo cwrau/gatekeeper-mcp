@@ -99,6 +99,47 @@ class PinUnlockTest {
         assertEquals(2, PinView.parse(viewJson().put("tries_after", 2)).triesAfter)
     }
 
+    private fun sshJson(): JSONObject = JSONObject()
+        .put("id", "0123456789ab").put("kind", "ssh").put("created_at", "2026-12-17T22:10:29Z").put("expires_at", "2026-12-17T22:15:29Z")
+        .put("serial", "12345678").put("fingerprint", "SHA256:uNiVztksCsDhcc0u9e8BrWXR5CjHGl7jd5vHAzgKwcE")
+        .put("tries_left", 3).put("start", 0).put("entries", JSONArray()).put("payload", "").put("content_sha256", "ab".repeat(32))
+        .put("state", "waiting")
+        .put(
+            "ssh",
+            JSONObject().put("user", "git").put("host", "git.example.com").put("host_key", "SHA256:host")
+                .put("key", "SHA256:uNiVztksCsDhcc0u9e8BrWXR5CjHGl7jd5vHAzgKwcE").put("caller", "tunnel.service"),
+        )
+
+    @Test
+    fun parsesAnSshLogin() {
+        val v = PinView.parse(sshJson())
+        assertEquals(SshLogin("git", "git.example.com", "SHA256:host", "SHA256:uNiVztksCsDhcc0u9e8BrWXR5CjHGl7jd5vHAzgKwcE", "tunnel.service"), v.ssh)
+        assertNull(v.problem())
+        assertNull(PinView.parse(viewJson().put("kind", "commit")).ssh)
+    }
+
+    @Test
+    fun refusesAnInconsistentSshLogin() {
+        assertThrows(IllegalArgumentException::class.java) { PinView.parse(sshJson().put("kind", "other")) }
+        assertThrows(IllegalArgumentException::class.java) { PinView.parse(sshJson().put("kind", "commit")) }
+        assertThrows(IllegalArgumentException::class.java) { PinView.parse(sshJson().put("fingerprint", "SHA256:uNiVztksCsDhcc0u9e8BrWXR5CjHGl7jd5vHAzgKwcF")) }
+        assertThrows(IllegalArgumentException::class.java) { PinView.parse(sshJson().put("fingerprint", "3617E57AA4B7CD3637A93DCD80EC99A7F9B1BBF7")) }
+        assertThrows(org.json.JSONException::class.java) { PinView.parse(sshJson().apply { remove("ssh") }) }
+        val withCommit = PinView.parse(sshJson().put("payload", Base64.getEncoder().encodeToString("tree x".toByteArray())))
+        assertNotNull(withCommit.problem())
+    }
+
+    @Test
+    fun parsesSshQueueItems() {
+        val items = PinUnlock.parseItems(
+            JSONArray()
+                .put(JSONObject().put("id", "0123456789ab").put("kind", "ssh").put("target", "git@git.example.com").put("created_at", "c").put("expires_at", "e").put("state", "waiting"))
+                .put(JSONObject().put("id", "0123456789ac").put("created_at", "c").put("expires_at", "e").put("repo", "example/repo").put("state", "waiting")),
+        )
+        assertEquals(listOf("git@git.example.com", "example/repo"), items.map { it.label })
+        assertEquals(listOf(true, false), items.map { it.ssh })
+    }
+
     @Test
     fun parsesQueueFields() {
         val q = Client.parseQueue(

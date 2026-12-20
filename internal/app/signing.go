@@ -15,6 +15,7 @@ import (
 	"github.com/cwrau/gatekeeper-mcp/internal/pinremote"
 	"github.com/cwrau/gatekeeper-mcp/internal/pinunlock"
 	"github.com/cwrau/gatekeeper-mcp/internal/signer"
+	"github.com/cwrau/gatekeeper-mcp/internal/sshagent"
 )
 
 const phoneWaitBound = 9*time.Minute + 30*time.Second
@@ -40,6 +41,56 @@ func siblingExecutable(name string) string {
 
 func pinentrySocket(adminSocket string) string {
 	return filepath.Join(filepath.Dir(adminSocket), "pinentry.sock")
+}
+
+func sshAgentSocket(adminSocket string) string {
+	return filepath.Join(filepath.Dir(adminSocket), "ssh-agent.sock")
+}
+
+func knownHostsFiles() []string {
+	files := []string{"/etc/ssh/ssh_known_hosts"}
+	if home, err := os.UserHomeDir(); err == nil {
+		files = append([]string{filepath.Join(home, ".ssh", "known_hosts"), filepath.Join(home, ".ssh", "known_hosts2")}, files...)
+	}
+	return files
+}
+
+func sameFile(a, b string) bool {
+	if a == b {
+		return true
+	}
+	fa, err1 := os.Stat(a) //nolint:gosec // the path is gatekeeper's own SSH_AUTH_SOCK, never request input
+	fb, err2 := os.Stat(b)
+	return err1 == nil && err2 == nil && os.SameFile(fa, fb)
+}
+
+func (a *app) startSSHAgent(adminSocket, upstream string, al *audit.Log, pin *pinremote.Service, guard *signer.Guard) func() error {
+	none := func() error { return nil }
+	if !a.policy().Signing.PhoneEnabled() {
+		return none
+	}
+	sock := sshAgentSocket(adminSocket)
+	if !filepath.IsAbs(upstream) || sameFile(upstream, sock) {
+		slog.Warn("ssh agent socket not available: SSH_AUTH_SOCK of gatekeeper must be the path of your own ssh agent", "ssh_auth_sock", upstream)
+		return none
+	}
+	ln, err := admin.Listen(sock)
+	if err != nil {
+		slog.Error("ssh agent socket not available: programs pointed at it cannot log in with the card", "socket", sock, "error", err)
+		return none
+	}
+	srv := sshagent.NewServer(sshagent.New(sshagent.Options{
+		Upstream: upstream, Enabled: func() bool { return a.policy().Signing.PhoneEnabled() }, Handles: guard.Handles, PIN: pin, Tries: guard.Tries, Need: guard.Need,
+		Audit: deviceAudit(al, "ssh agent"), KnownHosts: knownHostsFiles(),
+	}))
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ln) }()
+	slog.Info("ssh agent socket listening", "socket", sock, "upstream", upstream)
+	return func() error {
+		err := ln.Close()
+		srv.Close()
+		return errors.Join(err, <-done)
+	}
 }
 
 type signRaiser struct {

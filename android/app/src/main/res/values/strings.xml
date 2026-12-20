@@ -139,6 +139,12 @@
     <string name="pin_where">Gatekeeper %1$s on %2$s\nRepository %3$s\nSession %4$s</string>
     <string name="pin_card">Card %1$s\nKey %2$s\nPIN tries left: %3$d</string>
     <string name="pin_warning">The card at the laptop stays unlocked for up to 10 minutes after its last use, at most 2 hours. Until then gatekeeper signs further commits without asking for the PIN again (as today, decision D7 in design.md), you will not see them in this app, and any program running as you on the laptop can use the card too (signing, decryption, SSH login).</string>
+    <string name="pin_notification_ssh">SSH login %1$s. Tap to review.</string>
+    <string name="pin_ssh_where">Gatekeeper %1$s\nSSH login as %2$s on %3$s\nStarted by %4$s</string>
+    <string name="pin_ssh_unknown_host">an unknown server</string>
+    <string name="pin_ssh_host_key">Server key %1$s</string>
+    <string name="pin_ssh_warning">The card at the laptop stays unlocked for up to 10 minutes after its last use, at most 2 hours. Until then any program running as you on the laptop can use it without asking again: SSH logins to any server, signing commits, decryption.</string>
+    <string name="pin_ssh_refused">Refused. The SSH login fails on the computer.</string>
     <string name="pin_send">Send the PIN to the laptop</string>
     <string name="pin_confirm_title">Confirm sending the card PIN</string>
     <string name="pin_confirm_subtitle">Card %1$s</string>

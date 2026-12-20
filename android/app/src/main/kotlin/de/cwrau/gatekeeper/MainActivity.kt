@@ -243,7 +243,7 @@ class MainActivity : Activity() {
             setPadding(0, dp(12), 0, dp(12))
         }
         box.addView(TextView(this).apply {
-            text = getString(R.string.pin_item, Visible.text(p.repo, keepNewlines = false), timeLeft(p.expiresAt))
+            text = getString(R.string.pin_item, Visible.text(p.label, keepNewlines = false), timeLeft(p.expiresAt))
             setTypeface(typeface, Typeface.BOLD)
         })
         box.addView(button(getString(R.string.review_pin)) {

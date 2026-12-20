@@ -45,6 +45,7 @@ const (
 
 var (
 	ErrNotApplicable = errors.New("the PIN cannot be asked for on the phone")
+	ErrBusy          = fmt.Errorf("%w: a PIN request for this card is still open", ErrNotApplicable)
 	ErrUnknown       = errors.New("unknown or finished PIN request")
 	ErrOtherDevice   = errors.New("another device answers this PIN request")
 	ErrNotConfirmed  = errors.New("the PIN must be sent with the confirmation key")
@@ -84,6 +85,8 @@ type Call struct {
 
 type View struct {
 	ID            string            `json:"id"`
+	Kind          string            `json:"kind"`
+	SSH           *SSHLogin         `json:"ssh,omitempty"`
 	CreatedAt     time.Time         `json:"created_at"`
 	ExpiresAt     time.Time         `json:"expires_at"`
 	Repo          string            `json:"repo,omitempty"`
@@ -103,6 +106,8 @@ type View struct {
 
 type Item struct {
 	ID        string    `json:"id"`
+	Kind      string    `json:"kind"`
+	Target    string    `json:"target,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
 	ExpiresAt time.Time `json:"expires_at"`
 	Repo      string    `json:"repo,omitempty"`
@@ -122,6 +127,7 @@ type request struct {
 	fpr        string
 	tries      int
 	desc       phonesign.Description
+	ssh        *SSHLogin
 	payload    []byte
 	content    [32]byte
 	device     string
@@ -217,9 +223,6 @@ func (s *Service) Unlock(ctx context.Context, call Call) ([]byte, string, error)
 	if s.o.Reachable == nil || !s.o.Reachable() || s.o.Keys == nil || s.o.Tries == nil || s.o.Describe == nil || s.o.Key == nil {
 		return nil, "", notApplicable("no device can take it")
 	}
-	if !validSerial(call.Serial) {
-		return nil, "", notApplicable("the card serial is unknown")
-	}
 	keys, err := s.o.Keys(ctx, call.KeyArg)
 	if err != nil {
 		return nil, "", notApplicable("looking up the card keys: " + err.Error())
@@ -227,13 +230,9 @@ func (s *Service) Unlock(ctx context.Context, call Call) ([]byte, string, error)
 	if len(keys) == 0 {
 		return nil, "", notApplicable("the key is not one of signing.card_keys")
 	}
-	tries, err := s.o.Tries(ctx, call.Serial)
+	tries, err := s.checkCard(ctx, call.Serial)
 	if err != nil {
-		return nil, "", notApplicable("reading the PIN tries: " + err.Error())
-	}
-	if tries < MinTries {
-		s.record(audit.Record{Decision: "refused", Error: "too few PIN tries left", Facts: map[string]string{"serial": call.Serial, "tries_left": strconv.Itoa(tries)}})
-		return nil, "", notApplicable(fmt.Sprintf("the card has %d PIN tries left; the phone asks only with at least %d", tries, MinTries))
+		return nil, "", err
 	}
 	desc, err := s.o.Describe(ctx, phonesign.Call{KeyArg: call.KeyArg, Payload: call.Payload, Ctx: call.Ctx, Batch: call.Batch, Index: call.Index})
 	if err != nil {
@@ -243,8 +242,33 @@ func (s *Service) Unlock(ctx context.Context, call Call) ([]byte, string, error)
 	if err != nil {
 		return nil, "", err
 	}
-	r, err := s.open(call, strings.ToUpper(hex.EncodeToString(keys[0].Fingerprint)), tries, desc, content)
+	name := desc.Ctx.Repo
+	if name == "" {
+		name = "commit"
+	}
+	return s.ask(ctx, &request{
+		serial: call.Serial, fpr: strings.ToUpper(hex.EncodeToString(keys[0].Fingerprint)), tries: tries,
+		desc: desc, payload: bytes.Clone(call.Payload), content: content,
+	}, name)
+}
+
+func (s *Service) checkCard(ctx context.Context, serial string) (int, error) {
+	if !validSerial(serial) {
+		return 0, notApplicable("the card serial is unknown")
+	}
+	tries, err := s.o.Tries(ctx, serial)
 	if err != nil {
+		return 0, notApplicable("reading the PIN tries: " + err.Error())
+	}
+	if tries < MinTries {
+		s.record(audit.Record{Decision: "refused", Error: "too few PIN tries left", Facts: map[string]string{"serial": serial, "tries_left": strconv.Itoa(tries)}})
+		return 0, notApplicable(fmt.Sprintf("the card has %d PIN tries left; the phone asks only with at least %d", tries, MinTries))
+	}
+	return tries, nil
+}
+
+func (s *Service) ask(ctx context.Context, r *request, name string) ([]byte, string, error) {
+	if err := s.open(r, name); err != nil {
 		return nil, "", err
 	}
 	if s.o.Wake != nil {
@@ -264,11 +288,11 @@ func (s *Service) Unlock(ctx context.Context, call Call) ([]byte, string, error)
 	return out.pin, r.id, out.err
 }
 
-func (s *Service) open(call Call, fpr string, tries int, desc phonesign.Description, content [32]byte) (*request, error) {
+func (s *Service) open(n *request, name string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.stopped {
-		return nil, ErrStopped
+		return ErrStopped
 	}
 	now := s.o.Now()
 	s.sweepLocked(now)
@@ -277,37 +301,49 @@ func (s *Service) open(call Call, fpr string, tries int, desc phonesign.Descript
 		if r.state == StateWaiting {
 			open++
 		}
-		if r.serial == call.Serial && (r.state == StateWaiting || r.state == StateDelivered) {
-			return nil, notApplicable("a PIN request for this card is still open")
+		if r.serial == n.serial && (r.state == StateWaiting || r.state == StateDelivered) {
+			return ErrBusy
 		}
 	}
 	if open >= MaxOpen {
-		return nil, notApplicable("too many PIN requests wait on the phone")
+		return notApplicable("too many PIN requests wait on the phone")
 	}
 	id, err := newID()
 	if err != nil {
-		return nil, err
+		return err
 	}
-	r := &request{
-		id: id, created: now, expires: now.Add(s.timeout()).Truncate(time.Second), serial: call.Serial, fpr: fpr, tries: tries,
-		desc: desc, payload: bytes.Clone(call.Payload), content: content, state: StateWaiting, done: make(chan outcome, 1),
-	}
+	n.id, n.created, n.expires = id, now, now.Add(s.timeout()).Truncate(time.Second)
+	n.state, n.done = StateWaiting, make(chan outcome, 1)
 	if s.o.Actions != nil {
-		name := desc.Ctx.Repo
-		if name == "" {
-			name = "a commit"
-		}
-		a, _, err := s.o.Actions.Raise(actions.Request{Kind: actions.PINUnlock, Name: name, TTL: s.timeout()})
+		a, _, err := s.o.Actions.Raise(actions.Request{Kind: actions.PINUnlock, Name: name, DedupKey: "pin_unlock:" + id, TTL: s.timeout()})
 		if err != nil {
 			slog.Warn("raising the PIN unlock action failed", "error", err)
 		} else {
-			r.actionID = a.ID
+			n.actionID = a.ID
 		}
 	}
-	s.reqs[id] = r
-	s.record(audit.Record{Decision: "requested", Facts: map[string]string{"request_id": id, "serial": call.Serial, "fingerprint": fpr, "tries_left": strconv.Itoa(tries)}})
+	s.reqs[id] = n
+	facts := map[string]string{"request_id": id, "kind": n.kind(), "serial": n.serial, "fingerprint": n.fpr, "tries_left": strconv.Itoa(n.tries)}
+	if n.ssh != nil {
+		facts["target"], facts["caller"], facts["host_key"] = n.ssh.Target(), n.ssh.Caller, n.ssh.HostKey
+	}
+	s.record(audit.Record{Decision: "requested", Facts: facts})
 	s.notifyLocked()
-	return r, nil
+	return nil
+}
+
+func (r *request) kind() string {
+	if r.ssh != nil {
+		return KindSSH
+	}
+	return KindCommit
+}
+
+func (r *request) target() string {
+	if r.ssh != nil {
+		return r.ssh.Target()
+	}
+	return ""
 }
 
 func (s *Service) sweepLocked(now time.Time) {
@@ -359,14 +395,14 @@ func (s *Service) Pending() []Item {
 		if r.state != StateWaiting {
 			exp = r.closeAt
 		}
-		out = append(out, Item{ID: r.id, CreatedAt: r.created, ExpiresAt: exp, Repo: r.desc.Ctx.Repo, State: r.state})
+		out = append(out, Item{ID: r.id, Kind: r.kind(), Target: r.target(), CreatedAt: r.created, ExpiresAt: exp, Repo: r.desc.Ctx.Repo, State: r.state})
 	}
 	return out
 }
 
 func (s *Service) viewLocked(r *request) View {
 	return View{
-		ID: r.id, CreatedAt: r.created, ExpiresAt: r.expires, Repo: r.desc.Ctx.Repo, Session: r.desc.Ctx.Session, Host: r.desc.Ctx.Host,
+		ID: r.id, Kind: r.kind(), SSH: r.ssh, CreatedAt: r.created, ExpiresAt: r.expires, Repo: r.desc.Ctx.Repo, Session: r.desc.Ctx.Session, Host: r.desc.Ctx.Host,
 		Serial: r.serial, Fingerprint: r.fpr, TriesLeft: r.tries, Start: r.desc.Start, Entries: r.desc.Entries, Payload: r.payload,
 		ContentSHA256: hex.EncodeToString(r.content[:]), State: r.state, TriesAfter: r.triesAfter, Device: r.device,
 	}

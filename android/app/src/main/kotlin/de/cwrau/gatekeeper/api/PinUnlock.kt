@@ -23,7 +23,19 @@ import java.time.OffsetDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Base64
 
-data class PinItem(val id: String, val createdAt: String, val expiresAt: String, val repo: String, val state: String)
+data class PinItem(
+    val id: String,
+    val createdAt: String,
+    val expiresAt: String,
+    val repo: String,
+    val state: String,
+    val ssh: Boolean = false,
+    val target: String = "",
+) {
+    val label: String get() = if (ssh) target else repo
+}
+
+data class SshLogin(val user: String, val host: String, val hostKey: String, val key: String, val caller: String)
 
 data class PinView(
     val id: String,
@@ -41,8 +53,10 @@ data class PinView(
     val state: String,
     val triesAfter: Int?,
     val device: String,
+    val ssh: SshLogin? = null,
 ) {
     fun problem(): String? {
+        if (ssh != null) return if (entries.isEmpty() && payload.isEmpty()) null else "an SSH login request lists commits"
         val e = entries.firstOrNull() ?: return "the request lists no commits"
         val c = try {
             CommitObject.parse(payload)
@@ -58,13 +72,24 @@ data class PinView(
     companion object {
         private val SERIAL = Regex("^[0-9A-Za-z]{1,64}$")
         private val FPR = Regex("^[0-9A-F]{40}$")
+        private val SSH_FPR = Regex("^SHA256:[0-9A-Za-z+/]{43}$")
+
+        private fun parseSsh(o: JSONObject): SshLogin? = when (o.optString("kind", PinUnlock.KIND_COMMIT)) {
+            PinUnlock.KIND_COMMIT -> null
+            PinUnlock.KIND_SSH -> o.getJSONObject("ssh").let {
+                SshLogin(it.optString("user", ""), it.optString("host", ""), it.optString("host_key", ""), it.getString("key"), it.getString("caller"))
+            }
+            else -> throw IllegalArgumentException("unknown kind of PIN request, update the app")
+        }
 
         fun parse(o: JSONObject): PinView {
             val id = o.getString("id")
             require(PinUnlock.ID.matches(id)) { "invalid request id" }
             val serial = o.getString("serial")
             val fpr = o.getString("fingerprint")
-            require(SERIAL.matches(serial) && FPR.matches(fpr)) { "invalid card" }
+            val ssh = parseSsh(o)
+            val fprOk = if (ssh == null) FPR.matches(fpr) else SSH_FPR.matches(fpr) && ssh.key == fpr
+            require(SERIAL.matches(serial) && fprOk) { "invalid card" }
             val content = PinUnlock.unhex(o.getString("content_sha256"))
             require(content.size == 32) { "invalid content hash" }
             val es = o.getJSONArray("entries")
@@ -84,6 +109,7 @@ data class PinView(
                 state = o.getString("state"),
                 triesAfter = if (o.has("tries_after")) o.getInt("tries_after") else null,
                 device = o.optString("device", ""),
+                ssh = ssh,
             )
         }
     }
@@ -95,6 +121,8 @@ object PinUnlock {
     const val INFO = "gatekeeper pin v1"
     const val PAD_LEN = 128
     const val ENC_LEN = 32
+    const val KIND_COMMIT = "commit"
+    const val KIND_SSH = "ssh"
     const val STATE_WAITING = "waiting"
     const val STATE_DELIVERED = "delivered"
     const val STATE_UNLOCKED = "unlocked"
@@ -122,7 +150,10 @@ object PinUnlock {
         if (a == null) return emptyList()
         return (0 until a.length()).map {
             val o = a.getJSONObject(it)
-            PinItem(o.getString("id"), o.getString("created_at"), o.getString("expires_at"), o.optString("repo", ""), o.getString("state"))
+            PinItem(
+                o.getString("id"), o.getString("created_at"), o.getString("expires_at"), o.optString("repo", ""), o.getString("state"),
+                o.optString("kind", KIND_COMMIT) == KIND_SSH, o.optString("target", ""),
+            )
         }.filter { ID.matches(it.id) }
     }
 

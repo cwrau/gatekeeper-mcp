@@ -287,6 +287,8 @@ func DialSocket(socket string) (net.Conn, error) {
 	return conn, nil
 }
 
+func PeerCred(c net.Conn) (pid, uid int, err error) { return peerCred(c) }
+
 func PromptSerial(desc string) string {
 	for l := range strings.SplitSeq(desc, "\n") {
 		v, ok := strings.CutPrefix(strings.TrimSpace(l), "Number:")

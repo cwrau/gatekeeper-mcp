@@ -307,6 +307,8 @@ func (r *Run) Failed() error {
 	return r.g.raise(kind)
 }
 
+func (g *Guard) Need(kind actions.Kind) error { return g.raise(kind) }
+
 func (g *Guard) raise(kind actions.Kind) error {
 	if g.Actions == nil {
 		return &actions.NeededError{Kind: kind, Summary: "the signing key needs the user"}

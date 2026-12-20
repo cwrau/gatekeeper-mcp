@@ -303,6 +303,12 @@ func RunWith(ctx context.Context, o Options) (err error) {
 		}
 	}()
 	deps.Signing = guard
+	closeSSHAgent := a.startSSHAgent(listen.AdminSocket, os.Getenv("SSH_AUTH_SOCK"), al, pin, guard)
+	defer func() {
+		if cerr := closeSSHAgent(); cerr != nil {
+			err = errors.Join(err, fmt.Errorf("close ssh agent socket: %w", cerr))
+		}
+	}()
 
 	// Before any git runs: leftovers of an earlier process are removed.
 	a.sweep()

@@ -171,7 +171,14 @@ class PinActivity : Activity() {
             return
         }
         val origin = prefs.origin?.let { runCatching { URI(it).host }.getOrNull() }.orEmpty()
-        content.addView(text(getString(R.string.pin_where, origin, Visible.text(v.host, keepNewlines = false), Visible.text(v.repo, keepNewlines = false), Visible.text(v.session, keepNewlines = false))))
+        val ssh = v.ssh
+        if (ssh == null) {
+            content.addView(text(getString(R.string.pin_where, origin, Visible.text(v.host, keepNewlines = false), Visible.text(v.repo, keepNewlines = false), Visible.text(v.session, keepNewlines = false))))
+        } else {
+            val host = if (ssh.host.isEmpty()) getString(R.string.pin_ssh_unknown_host) else Visible.text(ssh.host, keepNewlines = false)
+            content.addView(text(getString(R.string.pin_ssh_where, origin, Visible.text(ssh.user, keepNewlines = false), host, Visible.text(ssh.caller, keepNewlines = false)), bold = true))
+            content.addView(text(getString(R.string.pin_ssh_host_key, if (ssh.hostKey.isEmpty()) "-" else Visible.text(ssh.hostKey, keepNewlines = false)), mono = true))
+        }
         content.addView(text(getString(R.string.pin_card, v.serial, v.fingerprint, v.triesLeft), mono = true))
         val expired = isExpired(v)
         shownExpired = expired
@@ -179,8 +186,8 @@ class PinActivity : Activity() {
         if (!finished) {
             content.addView(text(remaining(v), bold = true).also { countdown = it })
         }
-        content.addView(text(getString(R.string.pin_warning), bold = true))
-        content.addView(text(resources.getQuantityString(R.plurals.sign_count, v.entries.size, v.entries.size), bold = true))
+        content.addView(text(getString(if (ssh == null) R.string.pin_warning else R.string.pin_ssh_warning), bold = true))
+        if (ssh == null) content.addView(text(resources.getQuantityString(R.plurals.sign_count, v.entries.size, v.entries.size), bold = true))
         for ((i, e) in v.entries.withIndex()) content.addView(EntryViews.entry(this, v.start + i, e))
         blocked?.let { content.addView(text(it, bold = true)) }
         if (finished) {
@@ -315,7 +322,7 @@ class PinActivity : Activity() {
         worker.execute {
             val msg = try {
                 client.refusePin(v.id, "refused on the phone")
-                getString(R.string.pin_refused)
+                getString(if (v.ssh == null) R.string.pin_refused else R.string.pin_ssh_refused)
             } catch (e: Exception) {
                 getString(R.string.pin_error, e.message ?: e.javaClass.simpleName)
             }
