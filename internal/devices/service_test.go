@@ -748,6 +748,87 @@ func (g *gonePush) Send(context.Context, PushTarget, []byte) error {
 	return fmt.Errorf("%w (410)", ErrPushGone)
 }
 
+type pushFunc func(context.Context, PushTarget) error
+
+func (f pushFunc) Send(ctx context.Context, p PushTarget, _ []byte) error { return f(ctx, p) }
+
+func TestPushTellsWhetherAPhoneWasReached(t *testing.T) {
+	h := newHarness(t)
+	if h.svc.Push(context.Background()) {
+		t.Fatal("reached without a device")
+	}
+	bad := map[string]bool{}
+	for _, name := range []string{"one", "two"} {
+		d := h.enroll(name)
+		_, target := newUA(t)
+		target.Endpoint = "https://push.example.com/" + name
+		req := PushRequest{Endpoint: target.Endpoint, P256DH: base64.RawURLEncoding.EncodeToString(target.P256DH), Auth: base64.RawURLEncoding.EncodeToString(target.Auth)}
+		if r := d.call(http.MethodPost, "/device/v1/push", req); r.status != http.StatusOK {
+			t.Fatalf("%d %s", r.status, r.body)
+		}
+	}
+	h.svc.o.Push = pushFunc(func(_ context.Context, p PushTarget) error {
+		if bad[p.Endpoint] {
+			return errors.New("refused")
+		}
+		return nil
+	})
+	if !h.svc.Push(context.Background()) {
+		t.Fatal("not reached")
+	}
+	bad["https://push.example.com/one"] = true
+	if !h.svc.Push(context.Background()) {
+		t.Fatal("one of two phones is enough")
+	}
+	bad["https://push.example.com/two"] = true
+	if h.svc.Push(context.Background()) {
+		t.Fatal("reached although every push failed")
+	}
+	h.svc.Stop()
+	clear(bad)
+	if h.svc.Push(context.Background()) {
+		t.Fatal("pushed after the stop")
+	}
+}
+
+func TestPushEndsWithItsContextAndTheService(t *testing.T) {
+	for _, stop := range []string{"context", "service"} {
+		t.Run(stop, func(t *testing.T) {
+			h := newHarness(t)
+			d := h.enroll("phone")
+			_, target := newUA(t)
+			req := PushRequest{Endpoint: target.Endpoint, P256DH: base64.RawURLEncoding.EncodeToString(target.P256DH), Auth: base64.RawURLEncoding.EncodeToString(target.Auth)}
+			if r := d.call(http.MethodPost, "/device/v1/push", req); r.status != http.StatusOK {
+				t.Fatalf("%d %s", r.status, r.body)
+			}
+			entered := make(chan struct{})
+			h.svc.o.Push = pushFunc(func(ctx context.Context, _ PushTarget) error {
+				close(entered)
+				<-ctx.Done()
+				return ctx.Err()
+			})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			got := make(chan bool, 1)
+			go func() { got <- h.svc.Push(ctx) }()
+			<-entered
+			if stop == "context" {
+				cancel()
+			} else {
+				go h.svc.Stop()
+			}
+			select {
+			case ok := <-got:
+				if ok {
+					t.Fatal("reached")
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the push did not end")
+			}
+		})
+	}
+}
+
 func TestAGonePushEndpointIsDropped(t *testing.T) {
 	h := newHarness(t)
 	gone := &gonePush{ch: make(chan struct{}, 4)}

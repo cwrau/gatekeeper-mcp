@@ -14,6 +14,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cwrau/gatekeeper-mcp/internal/audit"
@@ -370,6 +371,36 @@ func (s *Service) Wake(push bool) {
 	}
 }
 
+func (s *Service) Push(ctx context.Context) bool {
+	s.mu.Lock()
+	if s.stopped || s.o.Push == nil {
+		s.mu.Unlock()
+		return false
+	}
+	s.bg.Add(1)
+	s.mu.Unlock()
+	defer s.bg.Done()
+	all, err := s.o.Store.Devices()
+	if err != nil {
+		slog.Warn("device push skipped: devices could not be read", "error", err)
+		return false
+	}
+	var wg sync.WaitGroup
+	var reached atomic.Bool
+	for _, d := range all {
+		if d.Revoked() || d.Push.Endpoint == "" {
+			continue
+		}
+		wg.Go(func() {
+			if s.sendPush(ctx, d.Name) {
+				reached.Store(true)
+			}
+		})
+	}
+	wg.Wait()
+	return reached.Load()
+}
+
 func (s *Service) pushTo(name string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -388,7 +419,7 @@ func (s *Service) pushTo(name string) {
 func (s *Service) pushLoop(name string) {
 	defer s.bg.Done()
 	for {
-		s.sendPush(name)
+		s.sendPush(s.ctx, name)
 		s.mu.Lock()
 		again := s.pushing[name]
 		if !again || s.stopped {
@@ -401,18 +432,21 @@ func (s *Service) pushLoop(name string) {
 	}
 }
 
-func (s *Service) sendPush(name string) {
+func (s *Service) sendPush(ctx context.Context, name string) bool {
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	defer context.AfterFunc(s.ctx, stop)()
 	select {
 	case s.sem <- struct{}{}:
-	case <-s.ctx.Done():
-		return
+	case <-ctx.Done():
+		return false
 	}
 	defer func() { <-s.sem }()
 	d, ok := s.o.Store.Device(name)
 	if !ok || d.Revoked() || d.Push.Endpoint == "" {
-		return
+		return false
 	}
-	ctx, cancel := context.WithTimeout(s.ctx, pushTimeout)
+	ctx, cancel := context.WithTimeout(ctx, pushTimeout)
 	defer cancel()
 	t := PushTarget{Endpoint: d.Push.Endpoint, P256DH: d.Push.P256DH, Auth: d.Push.Auth}
 	err := s.o.Push.Send(ctx, t, []byte(pushPayload))
@@ -421,7 +455,7 @@ func (s *Service) sendPush(name string) {
 		dropped, derr := s.o.Store.DropDevicePush(d.Name, t.Endpoint)
 		if derr != nil {
 			slog.Warn("device push endpoint is gone but could not be dropped", "device", d.Name, "error", derr)
-			return
+			return false
 		}
 		slog.Warn("device push endpoint is gone, dropped it", "device", d.Name, "dropped", dropped)
 		if dropped {
@@ -430,6 +464,7 @@ func (s *Service) sendPush(name string) {
 	case err != nil:
 		slog.Warn("device push failed", "device", d.Name, "error", err)
 	}
+	return err == nil
 }
 
 func (s *Service) waitChan() <-chan struct{} {

@@ -70,36 +70,32 @@ func (s stubRaiser) Raise(actions.Request) (actions.Action, bool, error) { retur
 
 func (stubRaiser) Close(string, actions.Outcome) bool { return true }
 
-func TestWakeRaiserPushesOnlyForNotifiedActions(t *testing.T) {
+func TestWakeRaiserRefreshesTheQueueForNewActions(t *testing.T) {
 	for _, c := range []struct {
 		name    string
 		a       actions.Action
 		created bool
-		want    []bool
 	}{
-		{"new", actions.Action{ID: "a"}, true, []bool{true}},
-		{"quiet follow-up", actions.Action{ID: "a", Quiet: true}, true, []bool{false}},
-		{"deduplicated", actions.Action{ID: "a"}, false, nil},
+		{"new", actions.Action{ID: "a"}, true},
+		{"quiet follow-up", actions.Action{ID: "a", Quiet: true}, true},
+		{"deduplicated", actions.Action{ID: "a"}, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			woke := make(chan bool, 4)
-			w := wakeRaiser{Raiser: stubRaiser{a: c.a, created: c.created}, wake: func(push bool) { woke <- push }}
+			woke := make(chan struct{}, 4)
+			w := wakeRaiser{Raiser: stubRaiser{a: c.a, created: c.created}, wake: func() { woke <- struct{}{} }}
 			if _, _, err := w.Raise(actions.Request{}); err != nil {
 				t.Fatal(err)
 			}
-			for _, want := range c.want {
+			if c.created {
 				select {
-				case got := <-woke:
-					if got != want {
-						t.Fatalf("push %v, want %v", got, want)
-					}
+				case <-woke:
 				case <-time.After(2 * time.Second):
 					t.Fatal("no wake")
 				}
 			}
 			select {
-			case got := <-woke:
-				t.Fatalf("extra wake %v", got)
+			case <-woke:
+				t.Fatal("extra wake")
 			case <-time.After(20 * time.Millisecond):
 			}
 		})

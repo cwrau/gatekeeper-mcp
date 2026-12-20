@@ -541,6 +541,7 @@ func TestDetail(t *testing.T) {
 	u := newUnit(t)
 	u.relay.Capture(1, issuer+"/device?user_code=WXYZ")
 	u.relay.Capture(1, authURLFor(u.tool.port))
+	u.waitOpen(t, 2)
 	for _, it := range u.relay.Queue() {
 		link, note := u.relay.Detail(it.ID)
 		switch it.Kind {
@@ -623,6 +624,192 @@ func TestHelperFallsBackForOversizeURL(t *testing.T) {
 	case <-got:
 		t.Fatal("oversize URL sent to gatekeeper")
 	default:
+	}
+}
+
+type fakePhone struct {
+	mu        sync.Mutex
+	reachable bool
+	accepts   bool
+	pushes    int
+	gate      chan struct{}
+}
+
+func (p *fakePhone) PushReachable() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.reachable
+}
+
+func (p *fakePhone) Push(ctx context.Context) bool {
+	p.mu.Lock()
+	p.pushes++
+	gate := p.gate
+	p.mu.Unlock()
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return false
+		}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.accepts
+}
+
+func (p *fakePhone) set(reachable, accepts bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.reachable, p.accepts = reachable, accepts
+}
+
+func (p *fakePhone) count() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.pushes
+}
+
+func withPhone(u *unit, reachable, accepts bool) *fakePhone {
+	p := &fakePhone{reachable: reachable, accepts: accepts}
+	u.relay.o.Phone = p
+	return p
+}
+
+func (u *unit) settle() { time.Sleep(50 * time.Millisecond) }
+
+func TestALoginThePhoneGotIsNotOpenedOnTheLaptop(t *testing.T) {
+	for name, raw := range map[string]func(*unit) string{
+		"loopback start": func(u *unit) string { return u.start() },
+		"direct":         func(u *unit) string { return authURLFor(u.tool.port) },
+		"device code":    func(*unit) string { return issuer + "/device?user_code=WXYZ" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			u := newUnit(t)
+			p := withPhone(u, true, true)
+			u.relay.Capture(1, raw(u))
+			u.settle()
+			if got := u.opener.calls(); len(got) != 0 || p.count() != 1 {
+				t.Fatalf("opened %v pushes %d", got, p.count())
+			}
+			it := u.relay.Queue()[0]
+			if _, note := u.relay.Detail(it.ID); it.Relay && note != notePhone {
+				t.Fatalf("note %q", note)
+			}
+		})
+	}
+}
+
+func TestALoginNoPhoneGotIsOpenedOnTheLaptopOnce(t *testing.T) {
+	u := newUnit(t)
+	withPhone(u, true, false)
+	u.relay.Capture(1, u.start())
+	if got := u.waitOpen(t, 1); got[0] != "open-it "+u.start() {
+		t.Fatalf("opened %v", got)
+	}
+	u.settle()
+	if got := u.opener.calls(); len(got) != 1 {
+		t.Fatalf("opened %v", got)
+	}
+	if _, note := u.relay.Detail(u.relay.Queue()[0].ID); note != noteRelay {
+		t.Fatalf("note %q", note)
+	}
+	if d := u.audit.decisions(); len(d) != 2 || d[1] != "opened_locally:no phone was reached" {
+		t.Fatalf("audit %v", d)
+	}
+}
+
+func TestALoginThePhoneCannotFinishIsOpenedOnTheLaptopOnce(t *testing.T) {
+	for name, accepts := range map[string]bool{"push accepted": true, "push failed": false} {
+		t.Run(name, func(t *testing.T) {
+			u := newUnit(t)
+			p := withPhone(u, true, accepts)
+			u.procs.ownerErr = ErrNoOwner
+			u.relay.Capture(1, authURLFor(u.tool.port))
+			u.waitOpen(t, 1)
+			u.settle()
+			if got := u.opener.calls(); len(got) != 1 || p.count() != 1 {
+				t.Fatalf("opened %v pushes %d", got, p.count())
+			}
+		})
+	}
+}
+
+func TestARepeatedLoginFollowsTheLastPush(t *testing.T) {
+	for _, c := range []struct {
+		name                string
+		first, reachable    bool
+		wantFirst, wantBoth int
+	}{
+		{"the phone got the first", true, true, 0, 0},
+		{"the phone is gone meanwhile", true, false, 0, 1},
+		{"the first push failed", false, true, 1, 2},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			u := newUnit(t)
+			p := withPhone(u, true, c.first)
+			u.relay.Capture(1, authURLFor(u.tool.port))
+			u.waitOpen(t, c.wantFirst)
+			u.settle()
+			if got := u.opener.calls(); len(got) != c.wantFirst {
+				t.Fatalf("first: opened %v", got)
+			}
+			p.set(c.reachable, true)
+			u.relay.Capture(1, authURLFor(u.tool.port))
+			u.waitOpen(t, c.wantBoth)
+			u.settle()
+			if got := u.opener.calls(); len(got) != c.wantBoth || p.count() != 1 {
+				t.Fatalf("second: opened %v pushes %d", got, p.count())
+			}
+		})
+	}
+}
+
+func TestAFailedPushOpensTheNewestLoginOfItsKey(t *testing.T) {
+	u := newUnit(t)
+	p := withPhone(u, true, false)
+	p.gate = make(chan struct{})
+	u.relay.Capture(1, authURLFor(u.tool.port))
+	u.relay.Capture(1, u.start())
+	u.settle()
+	close(p.gate)
+	if got := u.waitOpen(t, 1); got[0] != "open-it "+u.start() {
+		t.Fatalf("opened %v", got)
+	}
+	u.settle()
+	if got := u.opener.calls(); len(got) != 1 {
+		t.Fatalf("opened %v", got)
+	}
+}
+
+func TestAFailedPushDoesNotOpenAFinishedLogin(t *testing.T) {
+	u := newUnit(t)
+	p := withPhone(u, true, false)
+	p.gate = make(chan struct{})
+	u.relay.Capture(1, authURLFor(u.tool.port))
+	u.procs.exit()
+	<-u.log.done
+	close(p.gate)
+	u.settle()
+	if got := u.opener.calls(); len(got) != 0 {
+		t.Fatalf("opened %v", got)
+	}
+}
+
+func TestStopEndsAWaitingPush(t *testing.T) {
+	u := newUnit(t)
+	p := withPhone(u, true, true)
+	p.gate = make(chan struct{})
+	u.relay.Capture(1, authURLFor(u.tool.port))
+	done := make(chan struct{})
+	go func() { u.relay.Stop(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stop waits for the push")
+	}
+	if got := u.opener.calls(); len(got) != 0 {
+		t.Fatalf("opened %v", got)
 	}
 }
 

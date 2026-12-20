@@ -47,6 +47,11 @@ type Auditor interface {
 	Write(audit.Record) error
 }
 
+type Phone interface {
+	PushReachable() bool
+	Push(ctx context.Context) bool
+}
+
 type Settings struct {
 	Origins []string
 	Opener  []string
@@ -70,6 +75,7 @@ type Options struct {
 	Actions  Raiser
 	Audit    Auditor
 	Procs    Procs
+	Phone    Phone
 	Open     func(ctx context.Context, argv []string, url string) error
 	Now      func() time.Time
 }
@@ -78,7 +84,10 @@ type item struct {
 	Item
 	owner    Owner
 	key      string
+	raw      string
 	notified string
+	quiet    bool
+	local    bool
 	used     bool
 	relayed  bool
 	gone     chan struct{}
@@ -96,6 +105,7 @@ type Relay struct {
 	mu      sync.Mutex
 	items   map[string]*item
 	byKey   map[string]string
+	lost    bool
 	stopped bool
 }
 
@@ -150,12 +160,65 @@ func (r *Relay) Capture(helperPID int, raw string) bool {
 		r.record("refused", "not an http(s) URL", nil)
 		return false
 	}
-	r.capture(helperPID, raw)
-	r.openLocal(raw)
+	c := r.capture(helperPID, raw)
+	if c.local || c.key == "" {
+		r.openLocal(raw)
+	}
+	if c.key != "" {
+		r.tellPhone(c.key, c.quiet)
+	}
 	return true
 }
 
-func (r *Relay) capture(helperPID int, raw string) {
+type captured struct {
+	key          string
+	quiet, local bool
+}
+
+func (r *Relay) tellPhone(key string, quiet bool) {
+	r.mu.Lock()
+	if r.stopped {
+		r.mu.Unlock()
+		return
+	}
+	lost := r.lost
+	r.wg.Add(1)
+	r.mu.Unlock()
+	go func() {
+		defer r.wg.Done()
+		reached := r.o.Phone != nil
+		switch {
+		case reached && quiet:
+			reached = !lost && r.o.Phone.PushReachable()
+		case reached:
+			reached = r.o.Phone.Push(r.ctx)
+		}
+		if !quiet {
+			r.mu.Lock()
+			r.lost = !reached
+			r.mu.Unlock()
+		}
+		if !reached {
+			r.openItem(key)
+		}
+	}()
+}
+
+func (r *Relay) openItem(key string) {
+	r.mu.Lock()
+	it := r.items[r.byKey[key]]
+	if it == nil || it.used || it.local || r.stopped {
+		r.mu.Unlock()
+		return
+	}
+	it.local = true
+	raw, facts := it.raw, map[string]string{"tool": it.Tool, "origin_host": it.OriginHost, "action_id": it.ID}
+	r.mu.Unlock()
+	r.record("opened_locally", "no phone was reached", facts)
+	r.openLocal(raw)
+}
+
+func (r *Relay) capture(helperPID int, raw string) captured {
 	s := r.o.Settings()
 	owner, oerr := r.o.Procs.Owner(helperPID)
 	tool := unknownTool
@@ -167,31 +230,31 @@ func (r *Relay) capture(helperPID int, raw string) {
 	if start, ok := parseLoopback(raw); ok {
 		if oerr != nil {
 			r.record("refused", "loopback start URL without a tool process", facts)
-			return
+			return captured{}
 		}
 		addr, err := r.o.Procs.Listening(owner, start.port)
 		if err != nil {
 			r.record("refused", "loopback start URL on a port the tool does not hold", facts)
-			return
+			return captured{}
 		}
 		loc, err := resolveStart(r.ctx, addr, raw)
 		if err != nil {
 			r.record("refused", "the tool's start URL gave no login redirect", facts)
-			return
+			return captured{}
 		}
 		loginURL = loc
 	}
 	login, err := ParseLogin(loginURL, s.Origins)
 	if err != nil {
 		r.record("refused", err.Error(), facts)
-		return
+		return captured{}
 	}
 	facts["origin_host"] = login.Host
 	relay := login.Mode == ModeRelay && oerr == nil
 	if login.Mode == ModeRelay && oerr == nil {
 		if _, err := r.o.Procs.Listening(owner, login.CallbackPort); err != nil {
 			r.record("refused", "redirect_uri port is not held by the tool", facts)
-			return
+			return captured{}
 		}
 	}
 	req := actions.Request{Kind: actions.BrowserLogin, Name: tool, Host: login.Host, DedupKey: "browser:" + login.Origin + "|" + login.ClientID, Replace: true}
@@ -199,13 +262,14 @@ func (r *Relay) capture(helperPID int, raw string) {
 	if login.Mode == ModeOpenOnly {
 		req.Kind, req.DedupKey, kind = actions.DeviceCode, "device:"+login.Origin, string(actions.DeviceCode)
 	}
-	it := &item{Kind: kind, Tool: tool, OriginHost: login.Host, LoginURL: login.URL, Relay: relay, key: req.DedupKey}
+	local := !relay && login.Mode != ModeOpenOnly
+	it := &item{Kind: kind, Tool: tool, OriginHost: login.Host, LoginURL: login.URL, Relay: relay, key: req.DedupKey, raw: raw, local: local}
 	if relay {
 		it.CallbackPort, it.CallbackPath, it.State, it.owner = login.CallbackPort, login.CallbackPath, login.State, owner
 	}
 	if reason := r.register(req, it, oerr == nil, owner); reason != "" {
 		r.record("refused", reason, facts)
-		return
+		return captured{}
 	}
 	facts["action_id"] = it.ID
 	facts["notified"] = it.notified
@@ -214,6 +278,7 @@ func (r *Relay) capture(helperPID int, raw string) {
 		decision = "open_only"
 	}
 	r.record(decision, "", facts)
+	return captured{key: it.key, quiet: it.quiet, local: local}
 }
 
 func (r *Relay) register(req actions.Request, it *item, watch bool, owner Owner) string {
@@ -241,7 +306,7 @@ func (r *Relay) register(req actions.Request, it *item, watch bool, owner Owner)
 		r.dropLocked(old)
 	}
 	id := a.ID
-	it.ID, it.ExpiresAt, it.notified, it.gone = id, a.ExpiresAt, a.Notified, make(chan struct{})
+	it.ID, it.ExpiresAt, it.notified, it.quiet, it.gone = id, a.ExpiresAt, a.Notified, a.Quiet, make(chan struct{})
 	if watch {
 		gone := it.gone
 		r.wg.Go(func() {
@@ -476,6 +541,7 @@ func (r *Relay) Stop() {
 const (
 	noteDeviceCode = "Open the login page on any device and confirm the login there. The waiting tool picks it up by itself."
 	noteRelay      = "The login is open in the laptop's browser. Finish it there before it expires; finishing it from another device needs the gatekeeper app."
+	notePhone      = "The login waits in the gatekeeper app on the phone. Finish it there before it expires."
 	noteOpenOnly   = "The login is open in the laptop's browser and can only be finished there."
 )
 
@@ -486,8 +552,17 @@ func (r *Relay) Detail(id string) (string, string) {
 		return "", ""
 	case it.Kind == string(actions.DeviceCode):
 		return it.LoginURL, noteDeviceCode
-	case it.Relay:
+	case it.Relay && r.openedLocally(id):
 		return "", noteRelay
+	case it.Relay:
+		return "", notePhone
 	}
 	return "", noteOpenOnly
+}
+
+func (r *Relay) openedLocally(id string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	it, ok := r.items[id]
+	return ok && it.local
 }

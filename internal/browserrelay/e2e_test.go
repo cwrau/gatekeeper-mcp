@@ -322,6 +322,9 @@ func runRelayE2E(t *testing.T, direct bool, wrap ...string) {
 		t.Fatalf("tool said %q", out.Text())
 	}
 	opened := e.opener.calls()
+	for limit := time.Now().Add(waitLimit); len(opened) == 0 && time.Now().Before(limit); opened = e.opener.calls() {
+		time.Sleep(10 * time.Millisecond)
+	}
 	if len(opened) != 1 {
 		t.Fatalf("local opens: %v", opened)
 	}

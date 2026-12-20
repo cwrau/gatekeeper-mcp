@@ -77,7 +77,8 @@ func (a *app) startBrowserRelay(cfg *policy.Config, al *audit.Log) (*relayRunner
 			c := a.policy()
 			return browserrelay.Settings{Origins: slices.Clone(c.BrowserRelay.Origins), Opener: slices.Clone(c.BrowserRelay.LocalOpener)}
 		},
-		Actions: wakeRaiser{Raiser: a.actions, wake: a.devices.Wake}, Audit: al, Procs: browserrelay.LinuxProcs{Depth: portOwnerDepth}, Open: a.o.BrowserOpen,
+		Actions: wakeRaiser{Raiser: a.actions, wake: func() { a.devices.Wake(false) }}, Audit: al, Phone: a.devices,
+		Procs: browserrelay.LinuxProcs{Depth: portOwnerDepth}, Open: a.o.BrowserOpen,
 	})
 	r := &relayRunner{relay: a.relay, server: browserrelay.NewServer(a.relay), done: make(chan error, 1)}
 	go func() { r.done <- r.server.Serve(ln) }()
@@ -103,13 +104,13 @@ func (a *app) actionDetail(id string) (string, string) {
 
 type wakeRaiser struct {
 	browserrelay.Raiser
-	wake func(push bool)
+	wake func()
 }
 
 func (w wakeRaiser) Raise(req actions.Request) (actions.Action, bool, error) {
 	a, created, err := w.Raiser.Raise(req)
 	if err == nil && created {
-		go w.wake(!a.Quiet)
+		go w.wake()
 	}
 	return a, created, err
 }
@@ -117,7 +118,7 @@ func (w wakeRaiser) Raise(req actions.Request) (actions.Action, bool, error) {
 func (w wakeRaiser) Close(id string, o actions.Outcome) bool {
 	ok := w.Raiser.Close(id, o)
 	if ok {
-		go w.wake(false)
+		go w.wake()
 	}
 	return ok
 }
