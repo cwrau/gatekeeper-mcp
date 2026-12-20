@@ -126,6 +126,22 @@ class ClientTest {
     }
 
     @Test
+    fun loginOpenedIsReported() {
+        val c = Client(origin, "phone", signer, gk.serverPub, gk)
+        var called = 0
+        gk.reply = { method, path, body ->
+            called++
+            assertEquals("POST", method)
+            assertEquals("/device/v1/login/0123456789ab/opened", path)
+            assertEquals(0, JSONObject(String(body!!)).length())
+            200 to """{"status":"opened"}"""
+        }
+        c.loginOpened("0123456789ab")
+        assertEquals(1, called)
+        assertThrows(IllegalArgumentException::class.java) { c.loginOpened("../x") }
+    }
+
+    @Test
     fun forgedOrUnsignedAnswersAreRefused() {
         val c = Client(origin, "phone", signer, gk.serverPub, gk)
         gk.reply = { _, _, _ -> 200 to """{"version":"${"b".repeat(32)}","browser_logins":[]}""" }

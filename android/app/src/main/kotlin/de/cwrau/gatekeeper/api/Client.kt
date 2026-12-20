@@ -255,6 +255,11 @@ class Client(
         return signedCall("POST", "/device/v1/relay/$id", JSONObject().put("callback_url", callbackUrl), requireKey()).getInt("status")
     }
 
+    fun loginOpened(id: String) {
+        require(Regex("^[0-9a-f]{12}$").matches(id)) { "invalid id" }
+        signedCall("POST", "/device/v1/login/$id/opened", JSONObject(), requireKey())
+    }
+
     fun updatePush(p: PushKeys) {
         signedCall("POST", "/device/v1/push", pushJson(p), requireKey())
     }

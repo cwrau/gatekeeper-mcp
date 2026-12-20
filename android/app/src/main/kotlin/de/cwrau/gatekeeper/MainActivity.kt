@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.Bundle
 import android.text.InputFilter
 import android.text.InputType
+import android.util.Log
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
@@ -217,7 +218,7 @@ class MainActivity : Activity() {
         if (item.relay) {
             box.addView(button(getString(R.string.log_in)) { logIn(item) }.apply { isEnabled = pendingLogin == null })
         } else {
-            box.addView(button(getString(R.string.open_login)) { openUrl(item.loginUrl) })
+            box.addView(button(getString(R.string.open_login)) { openLogin(item) })
         }
         content.addView(box)
     }
@@ -417,7 +418,7 @@ class MainActivity : Activity() {
         when (s.phase) {
             Phase.LISTENING -> if (tabOpenedFor != p.id) {
                 tabOpenedFor = p.id
-                openUrl(p.loginUrl)
+                openLogin(p)
             }
             Phase.PORT_BUSY, Phase.DONE, Phase.FAILED, Phase.EXPIRED -> {
                 pendingLogin = null
@@ -425,6 +426,20 @@ class MainActivity : Activity() {
             }
             else -> {}
         }
+    }
+
+    private fun openLogin(item: QueueItem) {
+        val client = prefs.client()
+        if (client != null) {
+            Thread({
+                try {
+                    client.loginOpened(item.id)
+                } catch (e: Exception) {
+                    Log.w("gatekeeper", "telling gatekeeper about the opened login failed: ${e.javaClass.simpleName}")
+                }
+            }, "gk-opened").start()
+        }
+        openUrl(item.loginUrl)
     }
 
     private fun openUrl(url: String) {

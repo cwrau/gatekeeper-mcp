@@ -194,6 +194,10 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.authed(w, r, http.MethodPost, func(w http.ResponseWriter, r *http.Request, d session.Device, st *devState, body []byte) {
 			s.serveRelay(w, r, d, st, body, rest[len("relay/"):])
 		})
+	case strings.HasPrefix(rest, "login/") && strings.HasSuffix(rest, "/opened") && post && validItemID(strings.TrimSuffix(rest[len("login/"):], "/opened")):
+		s.authed(w, r, http.MethodPost, func(w http.ResponseWriter, r *http.Request, d session.Device, _ *devState, body []byte) {
+			s.serveOpened(w, r, d, body, strings.TrimSuffix(rest[len("login/"):], "/opened"))
+		})
 	case strings.HasPrefix(rest, "sign/") && strings.HasSuffix(rest, "/refuse") && post && validItemID(strings.TrimSuffix(rest[len("sign/"):], "/refuse")):
 		s.authed(w, r, http.MethodPost, func(w http.ResponseWriter, r *http.Request, d session.Device, _ *devState, body []byte) {
 			s.serveSignRefuse(w, r, d, body, strings.TrimSuffix(rest[len("sign/"):], "/refuse"))
@@ -607,6 +611,27 @@ func (s *Service) servePush(w http.ResponseWriter, r *http.Request, d session.De
 	}
 	s.record(audit.Record{Tool: "device_push", Decision: "updated", Channel: ChannelPrefix + d.Name})
 	s.writeSigned(w, r, http.StatusOK, map[string]string{"status": "updated"})
+}
+
+func (s *Service) serveOpened(w http.ResponseWriter, r *http.Request, d session.Device, body []byte, id string) {
+	if err := decodeStrict(body, &struct{}{}); err != nil {
+		s.fail(w, r, http.StatusBadRequest, "invalid request")
+		return
+	}
+	err := browserrelay.ErrUnknown
+	if rl := s.relay(); rl != nil {
+		err = rl.Opened(id)
+	}
+	if err != nil {
+		code := http.StatusNotFound
+		if errors.Is(err, browserrelay.ErrExpired) {
+			code = http.StatusGone
+		}
+		s.fail(w, r, code, err.Error())
+		return
+	}
+	s.record(audit.Record{Tool: "device_login", Decision: "opened", Channel: ChannelPrefix + d.Name, Facts: map[string]string{"action_id": id}})
+	s.writeSigned(w, r, http.StatusOK, map[string]string{"status": "opened"})
 }
 
 func (s *Service) serveRelay(w http.ResponseWriter, r *http.Request, d session.Device, st *devState, body []byte, id string) {

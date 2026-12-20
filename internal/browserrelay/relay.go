@@ -23,6 +23,8 @@ const (
 	resolveTimeout = 5 * time.Second
 	deliverTimeout = 10 * time.Second
 	openTimeout    = 30 * time.Second
+	laptopAfter    = 2 * time.Minute
+	askedFor       = time.Hour
 	maxBodyDrain   = 64 << 10
 	maxOpens       = 8
 	unknownTool    = "unknown-tool"
@@ -78,6 +80,8 @@ type Options struct {
 	Phone    Phone
 	Open     func(ctx context.Context, argv []string, url string) error
 	Now      func() time.Time
+
+	LaptopAfter time.Duration
 }
 
 type item struct {
@@ -88,6 +92,8 @@ type item struct {
 	notified string
 	quiet    bool
 	local    bool
+	opened   bool
+	late     *time.Timer
 	used     bool
 	relayed  bool
 	gone     chan struct{}
@@ -105,6 +111,7 @@ type Relay struct {
 	mu      sync.Mutex
 	items   map[string]*item
 	byKey   map[string]string
+	asked   map[string]time.Time
 	lost    bool
 	stopped bool
 }
@@ -116,8 +123,11 @@ func New(o Options) *Relay {
 	if o.Now == nil {
 		o.Now = time.Now
 	}
+	if o.LaptopAfter <= 0 {
+		o.LaptopAfter = laptopAfter
+	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Relay{o: o, ctx: ctx, cancel: cancel, opens: make(chan struct{}, maxOpens), items: map[string]*item{}, byKey: map[string]string{}}
+	return &Relay{o: o, ctx: ctx, cancel: cancel, opens: make(chan struct{}, maxOpens), items: map[string]*item{}, byKey: map[string]string{}, asked: map[string]time.Time{}}
 }
 
 func RunOpener(ctx context.Context, argv []string, u string) error {
@@ -199,22 +209,70 @@ func (r *Relay) tellPhone(key string, quiet bool) {
 			r.mu.Unlock()
 		}
 		if !reached {
-			r.openItem(key)
+			r.openItem(key, "", "no phone was reached")
+			return
 		}
+		r.awaitPhone(key, quiet)
 	}()
 }
 
-func (r *Relay) openItem(key string) {
+func (r *Relay) awaitPhone(key string, quiet bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	it := r.items[r.byKey[key]]
+	if it == nil || it.local || it.opened || it.late != nil || r.stopped {
+		return
+	}
+	now := r.o.Now()
+	for k, at := range r.asked {
+		if now.Sub(at) > askedFor {
+			delete(r.asked, k)
+		}
+	}
+	at, ok := r.asked[key]
+	if !ok || !quiet {
+		at = now
+		r.asked[key] = now
+	}
+	id := it.ID
+	it.late = time.AfterFunc(max(0, r.o.LaptopAfter-now.Sub(at)), func() { r.openItem(key, id, "nobody opened the login on the phone in time") })
+}
+
+func (r *Relay) Opened(id string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	it, ok := r.items[id]
+	switch {
+	case !ok:
+		return ErrUnknown
+	case !r.o.Now().Before(it.ExpiresAt):
+		return ErrExpired
+	}
+	r.reactedLocked(it)
+	return nil
+}
+
+func (r *Relay) reactedLocked(it *item) {
+	it.opened = true
+	delete(r.asked, it.key)
+	if it.late != nil {
+		it.late.Stop()
+	}
+}
+
+func (r *Relay) openItem(key, id, reason string) {
 	r.mu.Lock()
 	it := r.items[r.byKey[key]]
-	if it == nil || it.used || it.local || r.stopped {
+	if it == nil || (id != "" && it.ID != id) || it.used || it.opened || it.local || r.stopped {
 		r.mu.Unlock()
 		return
 	}
 	it.local = true
 	raw, facts := it.raw, map[string]string{"tool": it.Tool, "origin_host": it.OriginHost, "action_id": it.ID}
+	r.wg.Add(1)
 	r.mu.Unlock()
-	r.record("opened_locally", "no phone was reached", facts)
+	defer r.wg.Done()
+	r.record("opened_locally", reason, facts)
 	r.openLocal(raw)
 }
 
@@ -356,6 +414,9 @@ func (r *Relay) dropLocked(id string) {
 		delete(r.byKey, it.key)
 	}
 	it.stop()
+	if it.late != nil {
+		it.late.Stop()
+	}
 	close(it.gone)
 	if it.unwatch != nil {
 		r.wg.Go(it.unwatch)
@@ -495,6 +556,7 @@ func (r *Relay) Deliver(ctx context.Context, id, callback string) (int, error) {
 		return 0, ErrMismatch
 	}
 	it.used = true
+	r.reactedLocked(it)
 	owner, port := it.owner, it.CallbackPort
 	r.mu.Unlock()
 	addr, err := r.o.Procs.Listening(owner, port)

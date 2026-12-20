@@ -765,6 +765,98 @@ func TestARepeatedLoginFollowsTheLastPush(t *testing.T) {
 	}
 }
 
+func TestALoginNobodyOpensOnThePhoneOpensOnTheLaptop(t *testing.T) {
+	for name, raw := range map[string]func(*unit) string{
+		"login":       func(u *unit) string { return authURLFor(u.tool.port) },
+		"device code": func(*unit) string { return issuer + "/device?user_code=WXYZ" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			u := newUnit(t)
+			withPhone(u, true, true)
+			u.relay.o.LaptopAfter = 150 * time.Millisecond
+			u.relay.Capture(1, raw(u))
+			u.settle()
+			if got := u.opener.calls(); len(got) != 0 {
+				t.Fatalf("opened too early: %v", got)
+			}
+			u.waitOpen(t, 1)
+			u.settle()
+			if got := u.opener.calls(); len(got) != 1 || len(u.relay.Queue()) != 1 {
+				t.Fatalf("opened %v queue %v", got, u.relay.Queue())
+			}
+			if d := u.audit.decisions(); d[len(d)-1] != "opened_locally:nobody opened the login on the phone in time" {
+				t.Fatalf("audit %v", d)
+			}
+		})
+	}
+}
+
+func TestAReactionOnThePhoneKeepsTheLaptopClosed(t *testing.T) {
+	for name, react := range map[string]func(*unit, string) error{
+		"opened": func(u *unit, id string) error { return u.relay.Opened(id) },
+		"delivered": func(u *unit, id string) error {
+			_, err := u.relay.Deliver(context.Background(), id, "http://localhost:"+strconv.Itoa(u.tool.port)+"/?code=c&state=st4te")
+			return err
+		},
+		"tool exited": func(u *unit, _ string) error { u.procs.exit(); <-u.log.done; return nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			u := newUnit(t)
+			withPhone(u, true, true)
+			u.relay.o.LaptopAfter = 150 * time.Millisecond
+			u.relay.Capture(1, authURLFor(u.tool.port))
+			u.settle()
+			if err := react(u, u.relay.Queue()[0].ID); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(250 * time.Millisecond)
+			if got := u.opener.calls(); len(got) != 0 {
+				t.Fatalf("opened %v", got)
+			}
+		})
+	}
+}
+
+func TestARepeatedLoginKeepsTheClockOfTheFirst(t *testing.T) {
+	u := newUnit(t)
+	withPhone(u, true, true)
+	u.relay.Capture(1, authURLFor(u.tool.port))
+	u.settle()
+	u.advance(laptopAfter + time.Second)
+	u.relay.Capture(1, authURLFor(u.tool.port))
+	u.waitOpen(t, 1)
+}
+
+func TestARepeatAfterAReactionStartsANewClock(t *testing.T) {
+	u := newUnit(t)
+	withPhone(u, true, true)
+	u.relay.Capture(1, authURLFor(u.tool.port))
+	u.settle()
+	if err := u.relay.Opened(u.relay.Queue()[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	u.advance(laptopAfter + time.Second)
+	u.relay.Capture(1, authURLFor(u.tool.port))
+	u.settle()
+	if got := u.opener.calls(); len(got) != 0 {
+		t.Fatalf("opened %v", got)
+	}
+}
+
+func TestOpenedChecksTheLogin(t *testing.T) {
+	u := newUnit(t)
+	withPhone(u, true, true)
+	if err := u.relay.Opened("0123456789ab"); !errors.Is(err, ErrUnknown) {
+		t.Fatalf("unknown: %v", err)
+	}
+	u.relay.Capture(1, authURLFor(u.tool.port))
+	id := u.relay.Queue()[0].ID
+	u.advance(11 * time.Minute)
+	if err := u.relay.Opened(id); !errors.Is(err, ErrExpired) {
+		t.Fatalf("expired: %v", err)
+	}
+}
+
 func TestAFailedPushOpensTheNewestLoginOfItsKey(t *testing.T) {
 	u := newUnit(t)
 	p := withPhone(u, true, false)
@@ -778,6 +870,21 @@ func TestAFailedPushOpensTheNewestLoginOfItsKey(t *testing.T) {
 	}
 	u.settle()
 	if got := u.opener.calls(); len(got) != 1 {
+		t.Fatalf("opened %v", got)
+	}
+}
+
+func TestAFailedPushDoesNotOpenALoginThePhoneAlreadyOpened(t *testing.T) {
+	u := newUnit(t)
+	p := withPhone(u, true, false)
+	p.gate = make(chan struct{})
+	u.relay.Capture(1, authURLFor(u.tool.port))
+	if err := u.relay.Opened(u.relay.Queue()[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	close(p.gate)
+	u.settle()
+	if got := u.opener.calls(); len(got) != 0 {
 		t.Fatalf("opened %v", got)
 	}
 }

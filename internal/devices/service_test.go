@@ -32,6 +32,47 @@ type fakeRelay struct {
 	mu      sync.Mutex
 	items   []browserrelay.Item
 	deliver func(ctx context.Context, id, cb string) (int, error)
+	opened  func(id string) error
+}
+
+func (f *fakeRelay) Opened(id string) error {
+	if f.opened == nil {
+		return browserrelay.ErrUnknown
+	}
+	return f.opened(id)
+}
+
+func TestOpenedRoute(t *testing.T) {
+	h := newHarness(t)
+	d := h.enroll("phone")
+	var got []string
+	h.relay.opened = func(id string) error {
+		got = append(got, id)
+		switch id {
+		case "000000000001":
+			return browserrelay.ErrUnknown
+		case "000000000002":
+			return browserrelay.ErrExpired
+		}
+		return nil
+	}
+	for path, want := range map[string]int{
+		"0123456789ab/opened": http.StatusOK, "000000000001/opened": http.StatusNotFound, "000000000002/opened": http.StatusGone,
+		"XYZ/opened": http.StatusNotFound, "0123456789ab": http.StatusNotFound,
+	} {
+		if r := d.call(http.MethodPost, "/device/v1/login/"+path, map[string]string{}); r.status != want {
+			t.Errorf("%s: %d, want %d", path, r.status, want)
+		}
+	}
+	if r := d.call(http.MethodPost, "/device/v1/login/0123456789ab/opened", map[string]int{"extra": 1}); r.status != http.StatusBadRequest {
+		t.Fatalf("unknown field: %d", r.status)
+	}
+	if len(got) != 3 || !h.audit.has("device_login", "opened") {
+		t.Fatalf("relay saw %v", got)
+	}
+	if r := h.send("phone", newKey(t), time.Now, http.MethodPost, "/device/v1/login/0123456789ab/opened", []byte("{}")); r.status != http.StatusUnauthorized || len(got) != 3 {
+		t.Fatalf("wrong key: %d, relay saw %v", r.status, got)
+	}
 }
 
 func (f *fakeRelay) Queue() []browserrelay.Item {

@@ -59,6 +59,7 @@ type Store interface {
 type Relay interface {
 	Queue() []browserrelay.Item
 	Deliver(ctx context.Context, id, callback string) (int, error)
+	Opened(id string) error
 }
 
 type Pusher interface {
