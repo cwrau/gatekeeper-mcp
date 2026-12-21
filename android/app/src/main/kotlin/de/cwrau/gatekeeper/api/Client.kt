@@ -52,7 +52,10 @@ data class Queue(
     val pinKey: ByteArray? = null,
 ) {
     val shownActions: List<ActionItem>
-        get() = actions.filterNot { a -> a.kind == "browser_login" && items.any { it.relay && it.id == a.id } }
+        get() = actions.filterNot { a -> a.kind == "phone_sign" || a.kind == "pin_unlock" || items.any { it.id == a.id } }
+
+    val nothingWaiting: Boolean
+        get() = items.isEmpty() && signing.isEmpty() && approvals.isEmpty() && shownActions.isEmpty() && pinUnlocks.none { it.state == PinUnlock.STATE_WAITING }
 }
 
 data class PushKeys(val endpoint: String, val p256dh: String, val auth: String)

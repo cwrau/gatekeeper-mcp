@@ -182,7 +182,7 @@ class MainActivity : Activity() {
         val q = queue
         if (q == null) {
             content.addView(text(getString(R.string.loading)))
-        } else if (q.items.isEmpty() && q.signing.isEmpty() && q.approvals.isEmpty() && q.actions.isEmpty() && q.pinUnlocks.none { it.state == PinUnlock.STATE_WAITING }) {
+        } else if (q.nothingWaiting) {
             content.addView(text(getString(R.string.nothing_waiting)))
         } else {
             for (p in q.pinUnlocks) if (p.state == PinUnlock.STATE_WAITING) renderPin(p)
