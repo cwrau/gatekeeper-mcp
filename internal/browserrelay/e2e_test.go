@@ -159,11 +159,13 @@ func (a *fakeAudit) decisions() []string {
 type fakeOpener struct {
 	mu   sync.Mutex
 	urls []string
+	ids  []string
 }
 
-func (o *fakeOpener) open(_ context.Context, argv []string, u string) error {
+func (o *fakeOpener) open(_ context.Context, argv []string, u, identity string) error {
 	o.mu.Lock()
 	o.urls = append(o.urls, strings.Join(argv, " ")+" "+u)
+	o.ids = append(o.ids, identity)
 	o.mu.Unlock()
 	return nil
 }
@@ -415,4 +417,10 @@ func TestE2EHelperFallsBackWhenGatekeeperIsDown(t *testing.T) {
 	if string(b) != "https://example.com/x :7 unset GNOME\n" {
 		t.Fatalf("fallback ran with %q", b)
 	}
+}
+
+func (o *fakeOpener) identities() []string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return append([]string(nil), o.ids...)
 }

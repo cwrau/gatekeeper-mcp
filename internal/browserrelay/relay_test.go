@@ -1079,3 +1079,59 @@ func TestItemIsQueuedBeforeTheActionIsVisible(t *testing.T) {
 		t.Fatalf("queue held %d items when the action was raised", n)
 	}
 }
+
+func TestLocalOpensCarryTheRequestingTool(t *testing.T) {
+	cases := map[string]struct {
+		owner Owner
+		err   error
+		raw   func(*unit) string
+		want  string
+	}{
+		"relayed login": {Owner{PID: 4242, Name: "kubectl-oidc_login"}, nil, (*unit).start, "kubectl-oidc_login"},
+		"refused origin": {Owner{PID: 4242, Name: "kubelogin"}, nil, func(u *unit) string {
+			return strings.Replace(authURLFor(u.tool.port), "issuer.example.com", "evil.example.com", 1)
+		}, "kubelogin"},
+		"no tool process": {Owner{}, ErrNoOwner, func(*unit) string { return "https://elsewhere.example.com/page" }, ""},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			u := newUnit(t)
+			u.procs.owner, u.procs.ownerErr = c.owner, c.err
+			u.relay.Capture(1, c.raw(u))
+			u.waitOpen(t, 1)
+			if got := u.opener.identities(); len(got) != 1 || got[0] != c.want {
+				t.Fatalf("identity %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+func TestLaptopFallbackOfARelayedLoginCarriesTheRequestingTool(t *testing.T) {
+	u := newUnit(t)
+	withPhone(u, true, true)
+	u.relay.o.LaptopAfter = 150 * time.Millisecond
+	u.relay.Capture(1, u.start())
+	u.waitOpen(t, 1)
+	if got := u.opener.identities(); got[0] != "kubectl-oidc_login" {
+		t.Fatalf("identity %q", got)
+	}
+}
+
+func TestRunOpenerSetsIdentityAndDropsAStaleOne(t *testing.T) {
+	dir := t.TempDir()
+	out := filepath.Join(dir, "env")
+	script := filepath.Join(dir, "opener")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf '%s|%s|%s' \"$BROWSER_IDENTITY\" \"$GATEKEEPER_BROWSER_LOCAL\" \"$BROWSER\" >"+out+"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BROWSER_IDENTITY", "inherited")
+	t.Setenv("BROWSER", "helper")
+	for id, want := range map[string]string{"kubelogin": "kubelogin|1|", "": "|1|"} {
+		if err := RunOpener(context.Background(), []string{script}, "https://x.example.com", id); err != nil {
+			t.Fatal(err)
+		}
+		if b, _ := os.ReadFile(out); string(b) != want {
+			t.Fatalf("identity %q: env %q, want %q", id, b, want)
+		}
+	}
+}

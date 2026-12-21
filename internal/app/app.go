@@ -95,7 +95,7 @@ type Options struct {
 	// ShutdownTimeout is the grace period running actions get at shutdown
 	// before they are canceled (zero: 10 s).
 	ShutdownTimeout time.Duration
-	BrowserOpen     func(ctx context.Context, argv []string, url string) error
+	BrowserOpen     func(ctx context.Context, argv []string, url, identity string) error
 	DevicePush      devices.Pusher
 }
 

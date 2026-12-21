@@ -52,7 +52,7 @@ func TestBrowserRelaySocketTakesCaptures(t *testing.T) {
 	writeHelper(t, dir)
 	opened := make(chan string, 4)
 	startApp(t, dir, func(o *Options) {
-		o.BrowserOpen = func(_ context.Context, argv []string, u string) error {
+		o.BrowserOpen = func(_ context.Context, argv []string, u, _ string) error {
 			opened <- strings.Join(argv, " ") + " " + u
 			return nil
 		}

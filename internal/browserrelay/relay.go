@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -29,6 +30,7 @@ const (
 	maxOpens       = 8
 	unknownTool    = "unknown-tool"
 	LocalEnv       = "GATEKEEPER_BROWSER_LOCAL"
+	IdentityEnv    = "BROWSER_IDENTITY"
 )
 
 var (
@@ -78,7 +80,7 @@ type Options struct {
 	Audit    Auditor
 	Procs    Procs
 	Phone    Phone
-	Open     func(ctx context.Context, argv []string, url string) error
+	Open     func(ctx context.Context, argv []string, url, identity string) error
 	Now      func() time.Time
 
 	LaptopAfter time.Duration
@@ -130,14 +132,17 @@ func New(o Options) *Relay {
 	return &Relay{o: o, ctx: ctx, cancel: cancel, opens: make(chan struct{}, maxOpens), items: map[string]*item{}, byKey: map[string]string{}, asked: map[string]time.Time{}}
 }
 
-func RunOpener(ctx context.Context, argv []string, u string) error {
+func RunOpener(ctx context.Context, argv []string, u, identity string) error {
 	if len(argv) == 0 {
 		return errors.New("no local opener configured")
 	}
 	cmd := exec.CommandContext(ctx, argv[0], append(argv[1:len(argv):len(argv)], u)...) //nolint:gosec // the opener is the operator's configured command and the URL passed OpenableURL
 	env := []string{LocalEnv + "=1"}
+	if identity != "" {
+		env = append(env, IdentityEnv+"="+identity)
+	}
 	for _, kv := range os.Environ() {
-		if len(kv) >= len("BROWSER=") && kv[:len("BROWSER=")] == "BROWSER=" {
+		if strings.HasPrefix(kv, "BROWSER=") || strings.HasPrefix(kv, IdentityEnv+"=") {
 			continue
 		}
 		env = append(env, kv)
@@ -170,9 +175,14 @@ func (r *Relay) Capture(helperPID int, raw string) bool {
 		r.record("refused", "not an http(s) URL", nil)
 		return false
 	}
-	c := r.capture(helperPID, raw)
+	owner, oerr := r.o.Procs.Owner(helperPID)
+	tool := unknownTool
+	if oerr == nil {
+		tool = owner.Name
+	}
+	c := r.capture(owner, oerr, tool, raw)
 	if c.local || c.key == "" {
-		r.openLocal(raw)
+		r.openLocal(raw, tool)
 	}
 	if c.key != "" {
 		r.tellPhone(c.key, c.quiet)
@@ -268,21 +278,16 @@ func (r *Relay) openItem(key, id, reason string) {
 		return
 	}
 	it.local = true
-	raw, facts := it.raw, map[string]string{"tool": it.Tool, "origin_host": it.OriginHost, "action_id": it.ID}
+	raw, tool, facts := it.raw, it.Tool, map[string]string{"tool": it.Tool, "origin_host": it.OriginHost, "action_id": it.ID}
 	r.wg.Add(1)
 	r.mu.Unlock()
 	defer r.wg.Done()
 	r.record("opened_locally", reason, facts)
-	r.openLocal(raw)
+	r.openLocal(raw, tool)
 }
 
-func (r *Relay) capture(helperPID int, raw string) captured {
+func (r *Relay) capture(owner Owner, oerr error, tool, raw string) captured {
 	s := r.o.Settings()
-	owner, oerr := r.o.Procs.Owner(helperPID)
-	tool := unknownTool
-	if oerr == nil {
-		tool = owner.Name
-	}
 	facts := map[string]string{"tool": tool}
 	loginURL := raw
 	if start, ok := parseLoopback(raw); ok {
@@ -423,7 +428,11 @@ func (r *Relay) dropLocked(id string) {
 	}
 }
 
-func (r *Relay) openLocal(raw string) {
+func (r *Relay) openLocal(raw, tool string) {
+	identity := tool
+	if identity == unknownTool {
+		identity = ""
+	}
 	s := r.o.Settings()
 	select {
 	case r.opens <- struct{}{}:
@@ -444,7 +453,7 @@ func (r *Relay) openLocal(raw string) {
 		defer func() { <-r.opens }()
 		ctx, cancel := context.WithTimeout(r.ctx, openTimeout)
 		defer cancel()
-		if err := r.o.Open(ctx, s.Opener, raw); err != nil {
+		if err := r.o.Open(ctx, s.Opener, raw, identity); err != nil {
 			slog.Warn("local browser open failed", "error", err)
 		}
 	}()

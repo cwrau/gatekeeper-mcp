@@ -178,7 +178,7 @@ func TestDeviceRelayEndToEnd(t *testing.T) {
 	writeHelper(t, dir)
 	push := &recPush{ch: make(chan struct{}, 8)}
 	addrs, _ := startApp(t, dir, func(o *Options) {
-		o.BrowserOpen = func(context.Context, []string, string) error { return nil }
+		o.BrowserOpen = func(context.Context, []string, string, string) error { return nil }
 		o.DevicePush = push
 	})
 	ac := admin.NewUnixClient(addrs.AdminSocket)
@@ -330,7 +330,7 @@ func TestDeviceLongPollOutlivesTheReadTimeout(t *testing.T) {
 	writeFile(t, filepath.Join(dir, "c.yaml"), cfg)
 	writeHelper(t, dir)
 	addrs, _ := startApp(t, dir, func(o *Options) {
-		o.BrowserOpen = func(context.Context, []string, string) error { return nil }
+		o.BrowserOpen = func(context.Context, []string, string, string) error { return nil }
 	})
 	d := enrollSimDevice(t, addrs, admin.NewUnixClient(addrs.AdminSocket), "phone", nil)
 	_, body := d.signed(http.MethodGet, "/device/v1/queue", nil)
@@ -376,7 +376,7 @@ func TestAppLoginsNotifyThroughTheDeviceInsteadOfTheNotifyCommand(t *testing.T) 
 	push := &recPush{ch: make(chan struct{}, 8)}
 	n := &recNotifier{}
 	addrs, _ := startApp(t, dir, func(o *Options) {
-		o.BrowserOpen = func(context.Context, []string, string) error { return nil }
+		o.BrowserOpen = func(context.Context, []string, string, string) error { return nil }
 		o.DevicePush = push
 		o.Notifier = n
 	})

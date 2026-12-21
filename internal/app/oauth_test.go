@@ -18,7 +18,7 @@ func TestOAuthRoutesAreWired(t *testing.T) {
 	writeFile(t, filepath.Join(dir, "c.yaml"), cfg)
 	writeHelper(t, dir)
 	addrs, _ := startApp(t, dir, func(o *Options) {
-		o.BrowserOpen = func(context.Context, []string, string) error { return nil }
+		o.BrowserOpen = func(context.Context, []string, string, string) error { return nil }
 	})
 	req, err := http.NewRequest(http.MethodGet, "http://"+addrs.Web+"/oauth/client.json", nil)
 	if err != nil {
