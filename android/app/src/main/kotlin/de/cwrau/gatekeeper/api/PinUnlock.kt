@@ -54,6 +54,7 @@ data class PinView(
     val triesAfter: Int?,
     val device: String,
     val ssh: SshLogin? = null,
+    val aoe: AoeSession? = null,
 ) {
     fun problem(): String? {
         if (ssh != null) return if (entries.isEmpty() && payload.isEmpty()) null else "an SSH login request lists commits"
@@ -110,6 +111,7 @@ data class PinView(
                 triesAfter = if (o.has("tries_after")) o.getInt("tries_after") else null,
                 device = o.optString("device", ""),
                 ssh = ssh,
+                aoe = AoeSession.parse(o),
             )
         }
     }

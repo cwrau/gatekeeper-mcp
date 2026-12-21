@@ -21,6 +21,7 @@ import (
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
 
+	"github.com/cwrau/gatekeeper-mcp/internal/aoe"
 	"github.com/cwrau/gatekeeper-mcp/internal/approval"
 	"github.com/cwrau/gatekeeper-mcp/internal/oauth"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
@@ -69,6 +70,7 @@ type Config struct {
 	ActionClosed   func(id string) (outcome, next string, ok bool)
 	Devices        http.Handler
 	OAuth          OAuthFlow
+	AoE            *aoe.Sessions
 }
 
 type OAuthFlow interface {

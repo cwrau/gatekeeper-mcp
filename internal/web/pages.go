@@ -31,6 +31,7 @@ func init() {
 	template.Must(pages.New("approval").Parse(head + `<h1>{{.Tool}}</h1>
 <p>Approval {{.ID}}</p>
 <p>Session {{.Session}}{{if .Label}} ({{.Label}}){{end}}</p>
+{{if .AoEName}}<p>Agent session {{if .AoEURL}}<a href="{{.AoEURL}}" rel="noreferrer noopener">{{.AoEName}}</a>{{else}}{{.AoEName}}{{end}}</p>{{end}}
 <p>Tier {{.Tier}}{{if .Rule}}, rule {{.Rule}}{{end}}</p>
 <p>Expires <time datetime="{{.Expires}}">{{.Expires}}</time></p>
 <table>{{range .Facts}}<tr><th>{{.K}} ({{.Len}} chars)</th><td>{{.V}}</td></tr>{{end}}</table>
@@ -177,6 +178,9 @@ func (s *Server) serveInbox(w http.ResponseWriter, r *http.Request) {
 		if label == "" {
 			label = v.SessionID
 		}
+		if as := s.cfg.AoE.Find(v.SessionLabel); as != nil {
+			label = as.Name()
+		}
 		items = append(items, inboxItem{
 			ID: v.ID, Tool: approval.InlineHTML(v.Desc.Tool), Tier: v.Tier, Session: approval.InlineHTML(label),
 			Expires: v.ExpiresAt.UTC().Format(time.RFC3339),
@@ -200,7 +204,13 @@ func (s *Server) serveApproval(w http.ResponseWriter, r *http.Request, id string
 		notFound(w)
 		return
 	}
+	var aoeName template.HTML
+	var aoeURL string
+	if as := s.cfg.AoE.Find(v.SessionLabel); as != nil {
+		aoeName, aoeURL = approval.InlineHTML(as.Name()), as.URL
+	}
 	render(w, "approval", map[string]any{
+		"AoEName": aoeName, "AoEURL": aoeURL,
 		"Title": "Approve action", "Tool": approval.InlineHTML(v.Desc.Tool), "ID": v.ID,
 		"Session": approval.InlineHTML(v.SessionID), "Label": approval.InlineHTML(v.SessionLabel),
 		"Tier": v.Tier, "Rule": approval.InlineHTML(v.Rule), "Expires": v.ExpiresAt.UTC().Format(time.RFC3339),

@@ -546,6 +546,7 @@ func (a *API) Handler() http.Handler {
 		{"DELETE", "/hosts/{name}/scratch", a.pruneHostScratch},
 		{"PUT", "/hosts/{name}/upstreams", a.setHostUpstreams},
 		{"GET", "/hosts/{name}/upstreams", a.listHostUpstreams},
+		{"PUT", "/aoe/titles", a.setAoETitles},
 		{"GET", "/pending", a.pending},
 		{"GET", "/pending/events", a.events},
 		{"GET", "/actions", a.actions},

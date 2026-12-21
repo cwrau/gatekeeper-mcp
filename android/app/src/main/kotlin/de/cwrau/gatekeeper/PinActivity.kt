@@ -10,13 +10,10 @@ import android.os.CancellationSignal
 import android.os.Handler
 import android.os.Looper
 import android.security.keystore.KeyPermanentlyInvalidatedException
-import android.text.InputType
-import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.Button
-import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -25,6 +22,7 @@ import de.cwrau.gatekeeper.api.PinUnlock
 import de.cwrau.gatekeeper.api.PinView
 import de.cwrau.gatekeeper.sign.Pin
 import de.cwrau.gatekeeper.sign.Visible
+import java.io.IOException
 import java.net.URI
 import java.time.Duration
 import java.time.Instant
@@ -41,9 +39,9 @@ class PinActivity : Activity() {
     private var view: PinView? = null
     private var pinKey: ByteArray? = null
     private var blocked: String? = null
-    private var pinField: EditText? = null
-    private var running = false
-    private var finished = false
+    private var pinField: PinField? = null
+    private lateinit var scroll: ScrollView
+    private val step = Step()
     @Volatile private var alive = true
 
     private var countdown: TextView? = null
@@ -51,11 +49,10 @@ class PinActivity : Activity() {
 
     private val tick = object : Runnable {
         override fun run() {
-            if (!alive || finished) return
+            if (!alive || step.done) return
             val v = view
-            if (v != null) {
-                val expired = isExpired(v)
-                if (expired != shownExpired && !running) render() else countdown?.text = remaining(v)
+            if (v != null && step.form) {
+                if (isExpired(v) != shownExpired) render() else countdown?.text = remaining(v)
             }
             ticker.postDelayed(this, 1000)
         }
@@ -72,7 +69,7 @@ class PinActivity : Activity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         prefs = Prefs(this)
-        val scroll = ScrollView(this)
+        scroll = ScrollView(this)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             val pad = dp(16)
@@ -105,7 +102,7 @@ class PinActivity : Activity() {
     override fun onDestroy() {
         alive = false
         ticker.removeCallbacks(tick)
-        pinField?.text?.clear()
+        pinField?.wipe()
         worker.shutdownNow()
         super.onDestroy()
     }
@@ -173,48 +170,50 @@ class PinActivity : Activity() {
         val origin = prefs.origin?.let { runCatching { URI(it).host }.getOrNull() }.orEmpty()
         val ssh = v.ssh
         if (ssh == null) {
-            content.addView(text(getString(R.string.pin_where, origin, Visible.text(v.host, keepNewlines = false), Visible.text(v.repo, keepNewlines = false), Visible.text(v.session, keepNewlines = false))))
+            val host = Visible.text(v.host, keepNewlines = false)
+            val repo = Visible.text(v.repo, keepNewlines = false)
+            content.addView(text(if (v.aoe != null) getString(R.string.pin_where_aoe, origin, host, repo) else getString(R.string.pin_where, origin, host, repo, Visible.text(v.session, keepNewlines = false))))
         } else {
             val host = if (ssh.host.isEmpty()) getString(R.string.pin_ssh_unknown_host) else Visible.text(ssh.host, keepNewlines = false)
-            content.addView(text(getString(R.string.pin_ssh_where, origin, Visible.text(ssh.user, keepNewlines = false), host, Visible.text(ssh.caller, keepNewlines = false)), bold = true))
+            val user = Visible.text(ssh.user, keepNewlines = false)
+            content.addView(text(if (v.aoe != null) getString(R.string.pin_ssh_where_aoe, origin, user, host) else getString(R.string.pin_ssh_where, origin, user, host, Visible.text(ssh.caller, keepNewlines = false)), bold = true))
+        }
+        v.aoe?.let { content.addView(SessionLink.view(this, it)) }
+        if (!step.details) {
+            countdown = null
+            if (step.close) content.addView(button(getString(R.string.close), true) { finish() })
+            return
+        }
+        if (ssh != null) {
             content.addView(text(getString(R.string.pin_ssh_host_key, if (ssh.hostKey.isEmpty()) "-" else Visible.text(ssh.hostKey, keepNewlines = false)), mono = true))
         }
         content.addView(text(getString(R.string.pin_card, v.serial, v.fingerprint, v.triesLeft), mono = true))
         val expired = isExpired(v)
         shownExpired = expired
         countdown = null
-        if (!finished) {
+        if (step.form) {
             content.addView(text(remaining(v), bold = true).also { countdown = it })
         }
         content.addView(text(getString(if (ssh == null) R.string.pin_warning else R.string.pin_ssh_warning), bold = true))
         if (ssh == null) content.addView(text(resources.getQuantityString(R.plurals.sign_count, v.entries.size, v.entries.size), bold = true))
         for ((i, e) in v.entries.withIndex()) content.addView(EntryViews.entry(this, v.start + i, e))
         blocked?.let { content.addView(text(it, bold = true)) }
-        if (finished) {
+        if (step.close) {
             content.addView(button(getString(R.string.close), true) { finish() })
             return
         }
-        val field = pinField ?: EditText(this).apply {
-            hint = getString(R.string.card_pin)
-            contentDescription = getString(R.string.card_pin)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
-            isSingleLine = true
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        }.also { pinField = it }
-        (field.parent as? ViewGroup)?.removeView(field)
-        field.isEnabled = !running
+        val field = pinField ?: PinField(this).also { pinField = it }
         content.addView(field)
-        content.addView(button(getString(R.string.pin_send), blocked == null && !running && !expired) {
-            val chars = Pin.chars(field.text)
-            field.text.clear()
+        content.addView(button(getString(R.string.pin_send), blocked == null && !expired) {
+            if (!step.form) return@button
+            val chars = field.take()
             if (chars.isEmpty()) {
                 status.text = getString(R.string.card_pin_empty)
             } else {
                 confirmAndSend(v, chars)
             }
         })
-        content.addView(button(getString(R.string.sign_refuse), !running) { refuse(v) })
+        content.addView(button(getString(R.string.sign_refuse), true) { refuse(v) })
     }
 
     private fun confirmAndSend(v: PinView, chars: CharArray) {
@@ -237,8 +236,7 @@ class PinActivity : Activity() {
             status.text = getString(R.string.pin_needs_confirm_key)
             return
         }
-        running = true
-        render()
+        begin(R.string.confirming)
         val prompt = BiometricPrompt.Builder(this)
             .setTitle(getString(R.string.pin_confirm_title))
             .setSubtitle(getString(R.string.pin_confirm_subtitle, v.serial))
@@ -280,7 +278,7 @@ class PinActivity : Activity() {
                     padded.fill(0)
                 }
                 client.answerPin(v.id, sealed, by)
-                runOnUiThread { status.text = getString(R.string.pin_delivered) }
+                runOnUiThread { delivered(v.id) }
                 outcome(client, v.id)
             } catch (e: ApiException) {
                 when (e.status) {
@@ -303,7 +301,13 @@ class PinActivity : Activity() {
                 client.pinRequest(reqId)
             } catch (e: ApiException) {
                 if (e.status == 404) return getString(R.string.pin_result_unknown) to true
-                throw e
+                null
+            } catch (_: IOException) {
+                null
+            }
+            if (v == null) {
+                Thread.sleep(POLL_MS)
+                continue
             }
             when (v.state) {
                 PinUnlock.STATE_UNLOCKED -> return getString(R.string.pin_unlocked) to true
@@ -317,8 +321,9 @@ class PinActivity : Activity() {
 
     private fun refuse(v: PinView) {
         val client = prefs.client() ?: return
-        running = true
-        render()
+        if (!step.form) return
+        pinField?.wipe()
+        begin(R.string.sending_refusal)
         worker.execute {
             val msg = try {
                 client.refusePin(v.id, "refused on the phone")
@@ -330,12 +335,26 @@ class PinActivity : Activity() {
         }
     }
 
+    private fun begin(msg: Int) {
+        step.begin()
+        status.text = getString(msg)
+        render()
+        Screens.toStatus(scroll)
+    }
+
+    private fun delivered(reqId: String) {
+        step.sent()
+        status.text = getString(R.string.pin_delivered)
+        Notifications.cancelLogin(this, reqId)
+        render()
+    }
+
     private fun done(msg: String, end: Boolean) {
-        running = false
-        finished = end
+        step.finish(end)
         status.text = msg
         if (end) id?.let { Notifications.cancelLogin(this, it) }
         render()
+        Screens.toStatus(scroll)
     }
 
     companion object {

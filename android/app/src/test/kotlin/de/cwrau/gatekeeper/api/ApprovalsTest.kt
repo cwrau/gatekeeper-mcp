@@ -38,6 +38,16 @@ class ApprovalsTest {
     }
 
     @Test
+    fun namesTheAgentSessionByItsTitle() {
+        val plain = Client.parseQueue(JSONObject(queueJson)).approvals.single()
+        assertEquals("work", plain.sessionName)
+        val named = queueJson.replace("\"session_label\":\"work\"", "\"session_label\":\"aoe:0f826efecdbc4eb4\",\"aoe_session\":{\"id\":\"0f826efecdbc4eb4\",\"title\":\"Fix the build\",\"url\":\"https://aoe.example.com/session/0f826efecdbc4eb4\"}")
+        val a = Client.parseQueue(JSONObject(named)).approvals.single()
+        assertEquals("Fix the build", a.sessionName)
+        assertEquals("https://aoe.example.com/session/0f826efecdbc4eb4", a.aoe?.url)
+    }
+
+    @Test
     fun refusesBadIds() {
         assertThrows(IllegalArgumentException::class.java) { Client.parseQueue(JSONObject(queueJson.replace("0123456789ab", "../x"))) }
         assertThrows(IllegalArgumentException::class.java) { Client.parseQueue(JSONObject(queueJson.replace(hash, "zz"))) }

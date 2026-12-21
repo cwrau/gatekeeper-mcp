@@ -58,6 +58,11 @@
     <string name="approval_title">Approve action</string>
     <string name="approval_id">Approval %1$s</string>
     <string name="approval_session">Session %1$s</string>
+    <string name="aoe_session">Agent session</string>
+    <string name="no_browser">No app on this phone can open the link.</string>
+    <string name="confirming">Confirm with your fingerprint or screen lock…</string>
+    <string name="sending_decision">Sending your decision…</string>
+    <string name="sending_refusal">Sending the refusal…</string>
     <string name="approval_tier">Tier %1$d</string>
     <string name="approval_rule">, rule %1$s</string>
     <string name="approval_times">Requested %1$s\nExpires %2$s</string>
@@ -81,6 +86,7 @@
     <string name="review_and_sign">Review and sign</string>
     <string name="sign_title">Sign with your card</string>
     <string name="sign_where">Repository %1$s\nSession %2$s on %3$s</string>
+    <string name="sign_where_aoe">Repository %1$s\nHost %2$s</string>
     <string name="sign_when">Signed as of %1$s, request expires %2$s</string>
     <plurals name="sign_count">
         <item quantity="one">%1$d commit to sign</item>
@@ -117,6 +123,8 @@
     <string name="card_error">Could not read the card: %1$s</string>
     <string name="card_plug_in">Plug the card into the phone and allow the USB access.</string>
     <string name="card_pin">Card PIN</string>
+    <string name="card_pin_show">Show the PIN</string>
+    <string name="card_pin_hide">Hide the PIN</string>
     <string name="card_pin_empty">Enter the card PIN first.</string>
     <string name="sign_refuse">Refuse</string>
     <string name="sign_refused">Refused. The commit fails on the computer.</string>
@@ -137,6 +145,8 @@
     <string name="pin_item">Card PIN for %1$s. %2$s</string>
     <string name="review_pin">Review</string>
     <string name="pin_where">Gatekeeper %1$s on %2$s\nRepository %3$s\nSession %4$s</string>
+    <string name="pin_where_aoe">Gatekeeper %1$s on %2$s\nRepository %3$s</string>
+    <string name="pin_ssh_where_aoe">Gatekeeper %1$s\nSSH login as %2$s on %3$s</string>
     <string name="pin_card">Card %1$s\nKey %2$s\nPIN tries left: %3$d</string>
     <string name="pin_warning">The card at the laptop stays unlocked for up to 10 minutes after its last use, at most 2 hours. Until then gatekeeper signs further commits without asking for the PIN again (as today, decision D7 in design.md), you will not see them in this app, and any program running as you on the laptop can use the card too (signing, decryption, SSH login).</string>
     <string name="pin_notification_ssh">SSH login %1$s. Tap to review.</string>

@@ -111,7 +111,7 @@ object Notifications {
         val n = Notification.Builder(ctx, CH_APPROVALS)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(ctx.getString(R.string.approval_notification_title, Visible.text(item.tool, keepNewlines = false)))
-            .setContentText(ctx.getString(R.string.approval_notification_text, Visible.text(item.sessionLabel.ifEmpty { item.session }, keepNewlines = false), item.tier))
+            .setContentText(ctx.getString(R.string.approval_notification_text, item.sessionName, item.tier))
             .setContentIntent(pi)
             .setAutoCancel(true)
             .setVisibility(Notification.VISIBILITY_PRIVATE)

@@ -119,6 +119,14 @@ class PinUnlockTest {
     }
 
     @Test
+    fun namesTheAgentSession() {
+        val s = JSONObject().put("id", "0f826efecdbc4eb4").put("title", "Fix the build")
+        assertEquals("Fix the build", PinView.parse(viewJson().put("aoe_session", s)).aoe?.name)
+        assertEquals("Fix the build", PinView.parse(sshJson().put("aoe_session", s)).aoe?.name)
+        assertNull(PinView.parse(sshJson()).aoe)
+    }
+
+    @Test
     fun refusesAnInconsistentSshLogin() {
         assertThrows(IllegalArgumentException::class.java) { PinView.parse(sshJson().put("kind", "other")) }
         assertThrows(IllegalArgumentException::class.java) { PinView.parse(sshJson().put("kind", "commit")) }

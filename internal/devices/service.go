@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/cwrau/gatekeeper-mcp/internal/aoe"
 	"github.com/cwrau/gatekeeper-mcp/internal/audit"
 	"github.com/cwrau/gatekeeper-mcp/internal/browserrelay"
 	"github.com/cwrau/gatekeeper-mcp/internal/hostauth"
@@ -82,6 +83,7 @@ type Options struct {
 	Phone          PhoneRequests
 	Approvals      Approvals
 	PIN            PINRequests
+	AoE            *aoe.Sessions
 }
 
 type Enrollment struct {

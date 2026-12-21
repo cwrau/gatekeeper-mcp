@@ -1,5 +1,6 @@
 package de.cwrau.gatekeeper.api
 
+import de.cwrau.gatekeeper.sign.Visible
 import org.json.JSONArray
 
 data class Fact(val key: String, val value: String)
@@ -15,7 +16,10 @@ data class ApprovalItem(
     val expiresAt: String,
     val facts: List<Fact>,
     val hash: String,
-)
+    val aoe: AoeSession? = null,
+) {
+    val sessionName: String get() = aoe?.name ?: Visible.text(sessionLabel.ifEmpty { session }, keepNewlines = false)
+}
 
 data class ActionItem(val id: String, val kind: String, val summary: String, val expiresAt: String)
 
@@ -39,6 +43,7 @@ object Approvals {
                 expiresAt = o.getString("expires_at"),
                 facts = (0 until fs.length()).map { fs.getJSONObject(it).let { f -> Fact(f.getString("key"), f.getString("value")) } },
                 hash = o.getString("hash"),
+                aoe = AoeSession.parse(o),
             )
             require(ID.matches(item.id) && HASH.matches(item.hash)) { "invalid approval" }
             item

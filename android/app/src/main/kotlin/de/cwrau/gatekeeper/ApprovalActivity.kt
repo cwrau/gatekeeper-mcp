@@ -32,14 +32,14 @@ class ApprovalActivity : Activity() {
     private var id: String? = null
     private var item: ApprovalItem? = null
     private var reason: EditText? = null
-    private var running = false
-    private var finished = false
+    private lateinit var scroll: ScrollView
+    private val step = Step()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         prefs = Prefs(this)
-        val scroll = ScrollView(this)
+        scroll = ScrollView(this)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             val pad = dp(16)
@@ -122,8 +122,14 @@ class ApprovalActivity : Activity() {
         }
         content.addView(text(Visible.text(a.tool, keepNewlines = false), bold = true))
         content.addView(text(getString(R.string.approval_id, a.id)))
-        val label = if (a.sessionLabel.isEmpty()) "" else " (" + Visible.text(a.sessionLabel, keepNewlines = false) + ")"
-        content.addView(text(getString(R.string.approval_session, Visible.text(a.session, keepNewlines = false) + label)))
+        val aoe = a.aoe
+        if (aoe != null) {
+            content.addView(SessionLink.view(this, aoe))
+        } else {
+            val label = if (a.sessionLabel.isEmpty()) "" else " (" + Visible.text(a.sessionLabel, keepNewlines = false) + ")"
+            content.addView(text(getString(R.string.approval_session, Visible.text(a.session, keepNewlines = false) + label)))
+        }
+        if (!step.details) return
         val rule = if (a.rule.isEmpty()) "" else getString(R.string.approval_rule, Visible.text(a.rule, keepNewlines = false))
         content.addView(text(getString(R.string.approval_tier, a.tier) + rule))
         content.addView(text(getString(R.string.approval_times, a.requestedAt, a.expiresAt)))
@@ -132,7 +138,7 @@ class ApprovalActivity : Activity() {
             content.addView(text(getString(R.string.approval_fact, Visible.text(f.key, keepNewlines = false), runes), bold = true))
             content.addView(text(Visible.text(f.value), mono = true))
         }
-        if (finished) {
+        if (step.close) {
             content.addView(button(getString(R.string.close), true) { finish() })
             return
         }
@@ -145,13 +151,13 @@ class ApprovalActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }.also { reason = it }
         (field.parent as? ViewGroup)?.removeView(field)
-        field.isEnabled = !running
-        content.addView(button(getString(R.string.approve), !running) { confirm(a, true) })
+        content.addView(button(getString(R.string.approve), true) { confirm(a, true) })
         content.addView(field)
-        content.addView(button(getString(R.string.deny), !running) { confirm(a, false) })
+        content.addView(button(getString(R.string.deny), true) { confirm(a, false) })
     }
 
     private fun confirm(a: ApprovalItem, approve: Boolean) {
+        if (!step.form) return
         val sig = try {
             ConfirmKey.signature()
         } catch (_: KeyPermanentlyInvalidatedException) {
@@ -163,8 +169,10 @@ class ApprovalActivity : Activity() {
             return
         }
         val why = if (approve) "" else reason?.text?.toString().orEmpty()
-        running = true
+        step.begin()
+        status.text = getString(R.string.confirming)
         render()
+        Screens.toStatus(scroll)
         val prompt = BiometricPrompt.Builder(this)
             .setTitle(getString(if (approve) R.string.approval_confirm_approve else R.string.approval_confirm_deny))
             .setSubtitle(Visible.text(a.tool, keepNewlines = false))
@@ -192,6 +200,7 @@ class ApprovalActivity : Activity() {
             done(getString(R.string.not_enrolled), false)
             return
         }
+        status.text = getString(R.string.sending_decision)
         worker.execute {
             val (msg, end) = try {
                 val st = client.decide(a, approve, why, by)
@@ -210,11 +219,11 @@ class ApprovalActivity : Activity() {
     }
 
     private fun done(msg: String, end: Boolean) {
-        running = false
-        finished = end
+        step.finish(end)
         status.text = msg
         if (end) item?.id?.let { Notifications.cancelLogin(this, it) }
         render()
+        Screens.toStatus(scroll)
     }
 
     companion object {

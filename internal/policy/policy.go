@@ -89,6 +89,7 @@ type Config struct {
 		Hosts       string `yaml:"hosts"`
 	} `yaml:"listen"`
 	Web         WebSettings           `yaml:"web"`
+	AoE         AoESettings           `yaml:"aoe"`
 	RemoteHosts map[string]RemoteHost `yaml:"remote_hosts"`
 	Approval    struct {
 		Timeout           time.Duration `yaml:"timeout"`
@@ -575,6 +576,9 @@ func (c *Config) validate() error {
 		}
 	}
 	if err := c.validateWeb(); err != nil {
+		return err
+	}
+	if err := c.validateAoE(); err != nil {
 		return err
 	}
 	if err := c.normalizeBrowserRelay(); err != nil {

@@ -1,5 +1,6 @@
 package de.cwrau.gatekeeper.sign
 
+import de.cwrau.gatekeeper.api.AoeSession
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Base64
@@ -34,6 +35,7 @@ data class SignView(
     val accepted: Boolean,
     val signed: Int,
     val device: String,
+    val aoe: AoeSession? = null,
 ) {
     fun key(publicKey: ByteArray): CardKey? = keys.firstOrNull { it.publicKey.contentEquals(publicKey) }
 
@@ -99,6 +101,7 @@ data class SignView(
                 accepted = o.getBoolean("accepted"),
                 signed = o.getInt("signed"),
                 device = o.optString("device", ""),
+                aoe = AoeSession.parse(o),
             )
         }
     }

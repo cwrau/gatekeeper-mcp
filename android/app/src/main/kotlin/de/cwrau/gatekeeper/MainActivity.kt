@@ -259,10 +259,10 @@ class MainActivity : Activity() {
             setPadding(0, dp(12), 0, dp(12))
         }
         box.addView(TextView(this).apply {
-            val session = a.sessionLabel.ifEmpty { a.session }
-            text = getString(R.string.approval_item, Visible.text(a.tool, keepNewlines = false), Visible.text(session, keepNewlines = false), timeLeft(a.expiresAt))
+            text = getString(R.string.approval_item, Visible.text(a.tool, keepNewlines = false), a.sessionName, timeLeft(a.expiresAt))
             setTypeface(typeface, Typeface.BOLD)
         })
+        a.aoe?.let { box.addView(SessionLink.view(this, it)) }
         box.addView(button(getString(R.string.review_approval)) {
             startActivity(Intent(this, ApprovalActivity::class.java).putExtra(ApprovalActivity.EXTRA_ID, a.id))
         })

@@ -272,7 +272,7 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	pin := a.newPINUnlock(al, card, phone)
 	a.devices = devices.New(devices.Options{
 		Store: a.sessions, Relay: a.deviceRelay, Origin: cfg.Web.Origin, Audit: al, Push: push,
-		ClientIPHeader: cfg.Approval.ClientIPHeader, Phone: phone, Approvals: a.mgr, PIN: pin,
+		ClientIPHeader: cfg.Approval.ClientIPHeader, Phone: phone, Approvals: a.mgr, PIN: pin, AoE: a.aoeSessions(cfg),
 	})
 	defer a.devices.Stop()
 	defer phone.Stop()
@@ -321,7 +321,7 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	webCfg := web.Config{
 		Origin: cfg.Web.Origin, SessionIdle: cfg.Web.SessionIdle, SessionMax: cfg.Web.SessionMax,
 		ClientIPHeader: cfg.Approval.ClientIPHeader, RateLimit: int(cfg.Approval.RateLimit), ActionDetail: a.actionDetail,
-		ActionClosed: a.actionClosed, Devices: a.devices,
+		ActionClosed: a.actionClosed, Devices: a.devices, AoE: a.aoeSessions(cfg),
 	}
 	if a.oauth != nil {
 		webCfg.OAuth = a.oauth

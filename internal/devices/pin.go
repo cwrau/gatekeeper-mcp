@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"sort"
 
+	"github.com/cwrau/gatekeeper-mcp/internal/aoe"
 	"github.com/cwrau/gatekeeper-mcp/internal/pinremote"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
 )
@@ -40,6 +41,12 @@ func (s *Service) RotatePINKey() (PINKeyView, error) {
 		return PINKeyView{}, err
 	}
 	return PINKeyView{PINKey: base64.StdEncoding.EncodeToString(k), PINKeySHA256: KeyFingerprint(k)}, nil
+}
+
+type PINView struct {
+	pinremote.View
+
+	AoESession *aoe.Session `json:"aoe_session,omitempty"`
 }
 
 type PINAnswerRequest struct {
@@ -105,7 +112,11 @@ func (s *Service) servePINGet(w http.ResponseWriter, r *http.Request, d session.
 		s.fail(w, r, pinStatus(err), err.Error())
 		return
 	}
-	s.writeSigned(w, r, http.StatusOK, v)
+	name := v.Session
+	if v.SSH != nil {
+		name = v.SSH.Caller
+	}
+	s.writeSigned(w, r, http.StatusOK, PINView{View: v, AoESession: s.o.AoE.Find(name)})
 }
 
 func (s *Service) servePINAnswer(w http.ResponseWriter, r *http.Request, c caller, id string) {

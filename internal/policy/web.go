@@ -68,7 +68,7 @@ func (c *Config) validateWeb() error {
 		}
 		return nil
 	}
-	origin, err := canonicalOrigin(w.Origin)
+	origin, err := canonicalOrigin("web.origin", w.Origin)
 	if err != nil {
 		return err
 	}
@@ -79,8 +79,8 @@ func (c *Config) validateWeb() error {
 	return nil
 }
 
-func canonicalOrigin(raw string) (string, error) {
-	bad := fmt.Errorf("web.origin must be https://HOST[:PORT] with a DNS host name and nothing else, got %q", raw)
+func canonicalOrigin(key, raw string) (string, error) {
+	bad := fmt.Errorf("%s must be https://HOST[:PORT] with a DNS host name and nothing else, got %q", key, raw)
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery ||
 		u.Fragment != "" || (u.Path != "" && u.Path != "/") || u.Opaque != "" {

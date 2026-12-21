@@ -122,7 +122,7 @@ func (s *Service) writeSigned(w http.ResponseWriter, r *http.Request, status int
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.Header().Set(HeaderRespSig, SignResponse(key, r, status, BodyHash(body)))
 	w.WriteHeader(status)
-	_, _ = w.Write(body) //nolint:gosec // json.Marshal output served as application/json with nosniff
+	_, _ = w.Write(body)
 }
 
 func (s *Service) fail(w http.ResponseWriter, r *http.Request, status int, msg string) {

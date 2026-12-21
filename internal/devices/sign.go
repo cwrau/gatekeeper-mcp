@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/cwrau/gatekeeper-mcp/internal/aoe"
 	"github.com/cwrau/gatekeeper-mcp/internal/pgpsig"
 	"github.com/cwrau/gatekeeper-mcp/internal/phonesign"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
@@ -28,6 +29,12 @@ type SignAnswerRequest struct {
 	Key         string `json:"key"`
 	Signature   string `json:"signature"`
 	CardCounter int    `json:"card_counter"`
+}
+
+type SignView struct {
+	phonesign.View
+
+	AoESession *aoe.Session `json:"aoe_session,omitempty"`
 }
 
 type RefuseRequest struct {
@@ -79,7 +86,7 @@ func (s *Service) serveSignGet(w http.ResponseWriter, r *http.Request, d session
 		s.fail(w, r, http.StatusConflict, phonesign.ErrOtherDevice.Error())
 		return
 	}
-	s.writeSigned(w, r, http.StatusOK, v)
+	s.writeSigned(w, r, http.StatusOK, SignView{View: v, AoESession: s.o.AoE.Find(v.Session)})
 }
 
 func validFingerprint(s string) bool {

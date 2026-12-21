@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/cwrau/gatekeeper-mcp/internal/aoe"
 	"github.com/cwrau/gatekeeper-mcp/internal/approval"
 	"github.com/cwrau/gatekeeper-mcp/internal/audit"
 )
@@ -36,6 +37,8 @@ type ApprovalItem struct {
 	ExpiresAt    time.Time `json:"expires_at"`
 	Facts        []Fact    `json:"facts"`
 	Hash         string    `json:"hash"`
+
+	AoESession *aoe.Session `json:"aoe_session,omitempty"`
 }
 
 type ActionItem struct {
@@ -72,7 +75,9 @@ func (s *Service) approvals() ([]ApprovalItem, []ActionItem) {
 		return ap, ac
 	}
 	for _, v := range s.o.Approvals.PendingViews() {
-		ap = append(ap, approvalItem(v))
+		it := approvalItem(v)
+		it.AoESession = s.o.AoE.Find(v.SessionLabel)
+		ap = append(ap, it)
 	}
 	sort.Slice(ap, func(i, j int) bool {
 		if !ap[i].RequestedAt.Equal(ap[j].RequestedAt) {

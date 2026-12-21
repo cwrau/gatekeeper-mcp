@@ -8,13 +8,10 @@ import android.os.Build
 import android.os.Bundle
 import android.os.CancellationSignal
 import android.security.keystore.KeyPermanentlyInvalidatedException
-import android.text.InputType
-import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.Button
-import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -29,7 +26,6 @@ import de.cwrau.gatekeeper.sign.Batch
 import de.cwrau.gatekeeper.sign.CardRefusedException
 import de.cwrau.gatekeeper.sign.ClientSignApi
 import de.cwrau.gatekeeper.sign.CommitObject
-import de.cwrau.gatekeeper.sign.Pin
 import de.cwrau.gatekeeper.sign.SignEngine
 import de.cwrau.gatekeeper.sign.SignView
 import de.cwrau.gatekeeper.sign.Visible
@@ -51,15 +47,16 @@ class SignActivity : Activity() {
     private var committer: String? = null
     private var device: UsbYubiKeyDevice? = null
     private var cardText: String? = null
-    private var running = false
-    private var finished = false
+    private var pinField: PinField? = null
+    private lateinit var scroll: ScrollView
+    private val step = Step()
     @Volatile private var alive = true
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         prefs = Prefs(this)
-        val scroll = ScrollView(this)
+        scroll = ScrollView(this)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             val pad = dp(16)
@@ -93,6 +90,7 @@ class SignActivity : Activity() {
     override fun onDestroy() {
         alive = false
         yubikit.stopUsbDiscovery()
+        pinField?.wipe()
         worker.shutdownNow()
         super.onDestroy()
     }
@@ -184,13 +182,26 @@ class SignActivity : Activity() {
     }
 
     private fun render() {
+        val typing = pinField?.hasFocus() == true
         content.removeAllViews()
         val v = view
         if (v == null) {
             if (status.text.isNullOrEmpty()) status.text = getString(R.string.loading)
             return
         }
-        content.addView(text(getString(R.string.sign_where, Visible.text(v.repo), Visible.text(v.session), Visible.text(v.host))))
+        val repo = Visible.text(v.repo, keepNewlines = false)
+        val host = Visible.text(v.host, keepNewlines = false)
+        val aoe = v.aoe
+        if (aoe != null) {
+            content.addView(text(getString(R.string.sign_where_aoe, repo, host)))
+            content.addView(SessionLink.view(this, aoe))
+        } else {
+            content.addView(text(getString(R.string.sign_where, repo, Visible.text(v.session, keepNewlines = false), host)))
+        }
+        if (!step.details) {
+            content.addView(text(cardText ?: getString(R.string.card_plug_in), bold = true))
+            return
+        }
         content.addView(text(getString(R.string.sign_when, time(v.signedAt), v.expiresAt)))
         committer?.let { content.addView(text(getString(R.string.sign_committer, Visible.text(it, keepNewlines = false)))) }
         content.addView(text(resources.getQuantityString(R.plurals.sign_count, v.entries.size, v.entries.size), bold = true))
@@ -200,31 +211,38 @@ class SignActivity : Activity() {
             content.addView(text(problem, bold = true))
         }
         content.addView(text(cardText ?: getString(R.string.card_plug_in), bold = true))
-        if (finished) {
+        if (step.close) {
             content.addView(button(getString(R.string.close), true) { finish() })
             return
         }
-        val pin = EditText(this).apply {
-            hint = getString(R.string.card_pin)
-            contentDescription = getString(R.string.card_pin)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
-            isSingleLine = true
-            isEnabled = !running
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        }
-        content.addView(pin)
-        val canSign = problem == null && device != null && !running
+        val field = pinField ?: PinField(this).also { pinField = it }
+        content.addView(field)
+        if (typing) field.focusInput()
+        val canSign = problem == null && device != null
         content.addView(button(resources.getQuantityString(R.plurals.sign_button, v.entries.size, v.entries.size), canSign) {
-            val chars = Pin.chars(pin.text)
-            pin.text.clear()
+            if (!step.form) return@button
+            val chars = field.take()
             if (chars.isEmpty()) {
                 status.text = getString(R.string.card_pin_empty)
             } else {
                 confirmAndSign(v, chars)
             }
         })
-        content.addView(button(getString(R.string.sign_refuse), !running) { refuse(v) })
+        content.addView(button(getString(R.string.sign_refuse), true) { refuse(v) })
+    }
+
+    private fun begin(msg: Int) {
+        step.begin()
+        status.text = getString(msg)
+        render()
+        Screens.toStatus(scroll)
+    }
+
+    private fun done(msg: String, end: Boolean) {
+        step.finish(end)
+        status.text = msg
+        render()
+        Screens.toStatus(scroll)
     }
 
     private fun time(unix: Long): String =
@@ -242,8 +260,7 @@ class SignActivity : Activity() {
             status.text = getString(R.string.sign_needs_confirm_key)
             return
         }
-        running = true
-        render()
+        begin(R.string.confirming)
         val prompt = BiometricPrompt.Builder(this)
             .setTitle(getString(R.string.sign_confirm_title))
             .setSubtitle(resources.getQuantityString(R.plurals.sign_count, v.entries.size, v.entries.size))
@@ -267,9 +284,7 @@ class SignActivity : Activity() {
 
     private fun stop(pin: CharArray, msg: String) {
         pin.fill('\u0000')
-        running = false
-        status.text = msg
-        render()
+        done(msg, false)
     }
 
     private fun sign(v: SignView, pin: CharArray, confirm: AuthorizedSigner) {
@@ -303,19 +318,15 @@ class SignActivity : Activity() {
             } finally {
                 pin.fill('\u0000')
             }
-            runOnUiThread {
-                running = false
-                finished = true
-                status.text = msg
-                render()
-            }
+            runOnUiThread { done(msg, true) }
         }
     }
 
     private fun refuse(v: SignView) {
         val client = prefs.client() ?: return
-        running = true
-        render()
+        if (!step.form) return
+        pinField?.wipe()
+        begin(R.string.sending_refusal)
         worker.execute {
             val msg = try {
                 client.refuseSign(v.id, "refused on the phone")
@@ -323,12 +334,7 @@ class SignActivity : Activity() {
             } catch (e: Exception) {
                 getString(R.string.sign_error, e.message ?: e.javaClass.simpleName)
             }
-            runOnUiThread {
-                running = false
-                finished = true
-                status.text = msg
-                render()
-            }
+            runOnUiThread { done(msg, true) }
         }
     }
 

@@ -370,6 +370,20 @@ approval:
 - Limits: every request except `/healthz` and the secret links counts against `approval.rate_limit` per client per minute (the secret links have their own budget of the same size); the login and enrollment ceremonies additionally against 10 per client per minute. The client is `approval.client_ip_header`, which the tunnel must set and overwrite. Form bodies are capped at 4 KiB, ceremony bodies at 64 KiB. At most 16 web sessions, 64 login ceremonies and 4 enrollment links exist at once.
 - Pages are served with `Cache-Control: no-store`, `X-Frame-Options: DENY`, `Referrer-Policy: same-origin` (a form POST then carries the real `Origin`; with `no-referrer` browsers send `Origin: null`), a `Content-Security-Policy` that allows no script except `/static/webauthn.js` on the login and enrollment pages, and HSTS.
 
+### Agent of Empires sessions
+
+A request that comes from an [Agent of Empires](https://github.com/agent-of-empires/agent-of-empires) (aoe) session is shown with the session's title and a link to it, in the app and on the approval page:
+
+```yaml
+aoe:
+  origin: https://aoe.example.com   # optional; the links are <origin>/session/<id>, without it there is no link
+```
+
+- A request belongs to an aoe session when its gatekeeper session is labelled `aoe:<id>` (`<id>` is 16 lowercase hex characters) or when an SSH login was started inside one. Sessions of remote hosts carry the host in their label and are never linked.
+- The titles come from a tool that knows them (an aoe plugin) through the admin API: `PUT /aoe/titles` with `{"<id>": "<title>"}` replaces all known titles, at most 1000 in a body of up to 64 KiB, and answers `{"titles": <count>}`. Send it when the plugin starts and whenever a session is created, renamed or removed. A session without a title is shown by its id.
+- A title is untrusted text: characters that do not print are removed, runs of whitespace become one space, and it is cut to 128 characters. It is shown next to the session and never decides anything.
+- Device API: the entries of `approvals`, `GET /device/v1/sign/<id>` and `GET /device/v1/pin/<id>` have `"aoe_session": {"id", "title"?, "url"?}` when the request belongs to one. It is not part of the approval's `hash` or of a PIN request's `content_sha256`.
+
 ### Admin API for approvals
 
 A UI can show pending approvals through the admin socket, with the same peer check as every other admin route. It cannot decide them. A tier 2 approval is `{id, session_id, session_label, tool, facts, tier, rule, requested_at, expires_at, url?}`. `session_label` is the session's label at request time, so an entry of a revoked session still maps back to its owner, `rule` is the name of the policy rule that required the approval, and `url` is `<web.origin>/p/<id>`, the login-protected page that decides it (absent without `web.origin`). It never carries the secret link.
