@@ -50,7 +50,10 @@ data class Queue(
     val actions: List<ActionItem> = emptyList(),
     val pinUnlocks: List<PinItem> = emptyList(),
     val pinKey: ByteArray? = null,
-)
+) {
+    val shownActions: List<ActionItem>
+        get() = actions.filterNot { a -> a.kind == "browser_login" && items.any { it.relay && it.id == a.id } }
+}
 
 data class PushKeys(val endpoint: String, val p256dh: String, val auth: String)
 

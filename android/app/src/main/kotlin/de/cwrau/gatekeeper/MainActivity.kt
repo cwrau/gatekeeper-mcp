@@ -189,7 +189,7 @@ class MainActivity : Activity() {
             for (a in q.approvals) renderApproval(a)
             for (s in q.signing) renderSigning(s)
             for (item in q.items) renderItem(item)
-            for (a in q.actions) renderAction(a)
+            for (a in q.shownActions) renderAction(a)
         }
         content.addView(button(getString(if (prefs.push == null) R.string.push_setup else R.string.push_change)) { setupPush(true) })
         content.addView(button(getString(R.string.forget)) {
