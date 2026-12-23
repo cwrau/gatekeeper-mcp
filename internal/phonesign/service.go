@@ -362,14 +362,14 @@ func (s *Service) Describe(ctx context.Context, call Call) (Description, error) 
 
 func (s *Service) Sign(ctx context.Context, call Call) (Result, error) {
 	if s.o.Reachable == nil || !s.o.Reachable() || s.o.Keys == nil {
-		return Result{}, ErrNotApplicable
+		return Result{}, fmt.Errorf("%w: no device can take it", ErrNotApplicable)
 	}
 	keys, err := s.o.Keys(ctx, call.KeyArg)
 	if err != nil {
 		return Result{}, fmt.Errorf("looking up the card keys: %w", err)
 	}
 	if len(keys) == 0 {
-		return Result{}, ErrNotApplicable
+		return Result{}, fmt.Errorf("%w: the key is not one of signing.card_keys", ErrNotApplicable)
 	}
 	if len(call.Payload) > MaxPayload {
 		return Result{}, fmt.Errorf("the commit has %d bytes, the phone shows at most %d", len(call.Payload), MaxPayload)

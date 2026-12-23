@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net"
 	"time"
@@ -59,6 +60,11 @@ func (s *Server) servePrompt(conn net.Conn, peer int, req request) {
 			s.prompts.Add(-1)
 			p.Skipped(prompt)
 		}
+		reason := "no prompter is set up"
+		if p != nil {
+			reason = fmt.Sprintf("%d PIN requests are already waiting", maxPrompts)
+		}
+		slog.Info("the PIN was not asked for on the phone", "reason", reason)
 		_, _ = conn.Write([]byte("{}\n"))
 		return
 	}

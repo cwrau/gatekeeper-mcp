@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -118,15 +119,19 @@ func (p *Prompter) describe(ctx context.Context, req pinunlock.Prompt) (pinremot
 	}
 	wrapper, ok := p.Look(req.Peer)
 	if !ok || !wrapper.Wrapper {
-		return none, errors.New("the request is not from this gatekeeper's pinentry wrapper")
+		return none, fmt.Errorf("process %d (%s) is not this gatekeeper's pinentry wrapper", req.Peer, p.name(req.Peer))
 	}
-	if pid, err := p.AgentPID(ctx); err != nil || pid != wrapper.Parent {
-		return none, errors.New("the pinentry wrapper was not started by the running gpg-agent")
+	pid, err := p.AgentPID(ctx)
+	if err != nil {
+		return none, fmt.Errorf("asking gpg-agent for its process: %w", err)
+	}
+	if pid != wrapper.Parent {
+		return none, fmt.Errorf("the pinentry wrapper was not started by the running gpg-agent: its parent is process %d (%s), gpg-agent says it is %d", wrapper.Parent, p.name(wrapper.Parent), pid)
 	}
 	owner, ok := p.Look(req.Owner)
 	switch {
 	case ok && !slices.Contains(cardPrograms, owner.Name):
-		return none, errors.New("only gpg and ssh are asked for on the phone")
+		return none, fmt.Errorf("%s is asked for on the phone only for gpg and ssh", owner.Name)
 	case !ok:
 		return none, errors.New("the program that needs the card is unknown")
 	case req.Owner == p.Self:
@@ -157,6 +162,13 @@ func (p *Prompter) verified(id, serial string, pin []byte) bool {
 		p.Verified(id)
 	}
 	return ok
+}
+
+func (p *Prompter) name(pid int) string {
+	if v, ok := p.Look(pid); ok {
+		return clean(v.Name, maxProgram)
+	}
+	return "unknown"
 }
 
 func (p *Prompter) report(id string, req pinunlock.Prompt, turn int, again []byte) {
@@ -213,14 +225,17 @@ func AgentPID(ctx context.Context) (int, error) {
 	defer cancel()
 	out, err := exec.CommandContext(ctx, "gpg-connect-agent", "--no-autostart", "GETINFO pid", "/bye").Output()
 	if err != nil {
-		return 0, err
+		if exit, ok := errors.AsType[*exec.ExitError](err); ok {
+			return 0, fmt.Errorf("gpg-connect-agent: %w: %s", err, clean(strings.TrimSpace(string(exit.Stderr)), maxCommand))
+		}
+		return 0, fmt.Errorf("gpg-connect-agent: %w", err)
 	}
 	for l := range strings.SplitSeq(string(out), "\n") {
 		if v, ok := strings.CutPrefix(l, "D "); ok {
 			return strconv.Atoi(strings.TrimSpace(v))
 		}
 	}
-	return 0, errors.New("gpg-agent did not name its process")
+	return 0, fmt.Errorf("gpg-connect-agent: gpg-agent did not name its process: %s", clean(strings.TrimSpace(string(out)), maxCommand))
 }
 
 func Look(pid int) (Process, bool) {

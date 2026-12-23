@@ -307,7 +307,7 @@ func (s *Service) triesLeft(serial string) int {
 
 func (s *Service) unlock(call pinremote.SSHCall, msg []byte) ([]byte, error) {
 	if s.o.PIN == nil || (s.o.Enabled != nil && !s.o.Enabled()) {
-		return nil, pinremote.ErrNotApplicable
+		return nil, fmt.Errorf("%w: phone signing is off", pinremote.ErrNotApplicable)
 	}
 	pin, id, err := s.o.PIN.UnlockSSH(s.ctx, call)
 	defer clear(pin)

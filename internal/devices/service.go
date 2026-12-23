@@ -469,7 +469,13 @@ func (s *Service) sendPush(ctx context.Context, name string) bool {
 			s.record(audit.Record{Tool: "device_push", Decision: "endpoint_gone", Facts: map[string]string{"device": d.Name}})
 		}
 	case err != nil:
-		slog.Warn("device push failed", "device", d.Name, "error", err)
+		reason := err
+		if ue, ok := errors.AsType[*url.Error](err); ok {
+			reason = ue.Err
+		}
+		slog.Warn("device push failed", "device", d.Name, "error", reason)
+	default:
+		slog.Info("device push sent", "device", d.Name)
 	}
 	return err == nil
 }

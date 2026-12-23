@@ -542,6 +542,10 @@ func TestAServiceThatHungUpStillGoesQuiet(t *testing.T) {
 func TestDisabledAtRuntimeDoesNotAskThePhone(t *testing.T) {
 	r := newRig(t)
 	r.svc.o.Enabled = func() bool { return false }
+	if _, err := r.svc.unlock(pinremote.SSHCall{}, nil); !errors.Is(err, pinremote.ErrNotApplicable) || !strings.Contains(err.Error(), "phone signing is off") {
+		t.Fatalf("%v", err)
+	}
+	r.svc.o.Enabled = func() bool { return false }
 	_ = r.login()
 	if r.phone.asked() != 0 || r.gpg.dialogs != 0 {
 		t.Fatalf("asked %d dialogs %d", r.phone.asked(), r.gpg.dialogs)

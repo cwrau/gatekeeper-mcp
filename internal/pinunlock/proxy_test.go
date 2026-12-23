@@ -2,8 +2,10 @@ package pinunlock
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
@@ -337,11 +339,18 @@ func TestPromptsOverTheLimitAreCounted(t *testing.T) {
 	p := newPrompter("", true)
 	s := NewServer(NewHandles())
 	s.SetPrompter(p, time.Minute)
+	var logs bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	defer slog.SetDefault(old)
 	s.prompts.Store(maxPrompts)
 	client, server := net.Pipe()
 	go s.servePrompt(server, 1, request{Serial: "33261821", PID: 1, Tries: 3})
 	if l, err := bufio.NewReader(client).ReadString('\n'); err != nil || l != "{}\n" || p.skipped != 1 || len(p.asked()) != 0 {
 		t.Fatalf("%q %v, skipped %d", l, err, p.skipped)
+	}
+	if !strings.Contains(logs.String(), "2 PIN requests are already waiting") {
+		t.Fatalf("log %q", logs.String())
 	}
 }
 

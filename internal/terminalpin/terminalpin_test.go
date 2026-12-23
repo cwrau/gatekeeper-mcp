@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 	"time"
 
@@ -310,5 +311,45 @@ func TestAgentPIDNamesTheRunningGPGAgent(t *testing.T) {
 	}
 	if v, ok := Look(pid); !ok || v.Name != "gpg-agent" {
 		t.Fatalf("%d %+v", pid, v)
+	}
+}
+
+func TestASkippedPhoneNamesTheRealReason(t *testing.T) {
+	for want, change := range map[string]func(*rig){
+		"asking gpg-agent for its process: exit status 2: no agent": func(r *rig) {
+			r.p.AgentPID = func(context.Context) (int, error) { return 0, errors.New("exit status 2: no agent") }
+		},
+		"parent is process 10 (gpg-agent), gpg-agent says it is 11": func(r *rig) {
+			r.p.AgentPID = func(context.Context) (int, error) { return 11, nil }
+		},
+		"parent is process 10 (unknown), gpg-agent says it is 11": func(r *rig) {
+			delete(r.procs, 10)
+			r.p.AgentPID = func(context.Context) (int, error) { return 11, nil }
+		},
+		"process 100 (evil) is not this gatekeeper's pinentry wrapper": func(r *rig) {
+			r.procs[100] = Process{Name: "evil", Parent: 10}
+		},
+		"gpg-connect-agent is asked for on the phone only for gpg and ssh": func(r *rig) {
+			r.procs[200] = Process{Name: "gpg-connect-agent"}
+		},
+	} {
+		r := newRig()
+		r.procs[10] = Process{Name: "gpg-agent"}
+		change(r)
+		if _, _, err := r.prompt(200); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%v, want %q", err, want)
+		}
+	}
+}
+
+func TestAgentPIDKeepsWhatGPGSaid(t *testing.T) {
+	if _, err := exec.LookPath("gpg-connect-agent"); err != nil {
+		t.Skip("gpg-connect-agent is not installed")
+	}
+	home := t.TempDir()
+	t.Setenv("GNUPGHOME", home)
+	_, err := AgentPID(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "gpg-connect-agent") {
+		t.Fatalf("%v", err)
 	}
 }

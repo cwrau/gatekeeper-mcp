@@ -614,3 +614,17 @@ func TestARaisedRequestIsAuditedWithItsKindCallerAndDirectory(t *testing.T) {
 		})
 	}
 }
+
+func TestANotApplicableSignatureSaysWhy(t *testing.T) {
+	f := newFixture(t)
+	f.s.o.Reachable = func() bool { return false }
+	_, err := f.s.Sign(context.Background(), Call{KeyArg: "card", Payload: payload(treeA, nil, "", "m\n")})
+	if !errors.Is(err, ErrNotApplicable) || !strings.Contains(err.Error(), "no device can take it") {
+		t.Fatalf("%v", err)
+	}
+	f.s.o.Reachable = func() bool { return true }
+	_, err = f.s.Sign(context.Background(), Call{KeyArg: "soft", Payload: payload(treeA, nil, "", "m\n")})
+	if !errors.Is(err, ErrNotApplicable) || !strings.Contains(err.Error(), "not one of signing.card_keys") {
+		t.Fatalf("%v", err)
+	}
+}

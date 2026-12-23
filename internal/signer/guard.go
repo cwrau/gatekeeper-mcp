@@ -291,6 +291,7 @@ func (g *Guard) phoneSign(ctx context.Context, r *Run, key string, payload []byt
 	defer r.mu.Unlock()
 	switch {
 	case errors.Is(err, phonesign.ErrNotApplicable):
+		slog.Info("the signature cannot be made on the phone", "reason", err)
 		return fallback
 	case err != nil:
 		r.phoneErr = err
