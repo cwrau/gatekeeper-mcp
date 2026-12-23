@@ -205,6 +205,13 @@ class PinUnlockTest {
         assertEquals(TerminalPrompt("git", "git commit", "/home/u/example", "app.scope"), v.terminal)
         assertNull(v.ssh)
         assertNull(v.problem())
+        assertEquals(false, v.canRemember)
+        assertEquals(false, v.mayKeep)
+        val able = PinView.parse(terminalJson().put("can_verify", true))
+        assertEquals(true, able.canRemember)
+        assertEquals(false, able.mayKeep)
+        assertEquals(true, PinView.parse(terminalJson().put("pin_verified", true)).mayKeep)
+        assertEquals(true, PinView.parse(viewJson()).let { it.canRemember && it.mayKeep })
         assertThrows(IllegalArgumentException::class.java) { PinView.parse(terminalJson().put("fingerprint", "3617E57AA4B7CD3637A93DCD80EC99A7F9B1BBF7")) }
         assertThrows(org.json.JSONException::class.java) { PinView.parse(terminalJson().apply { remove("terminal") }) }
         assertNotNull(PinView.parse(terminalJson().put("payload", Base64.getEncoder().encodeToString("tree x".toByteArray()))).problem())

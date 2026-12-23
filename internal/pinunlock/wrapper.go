@@ -69,6 +69,7 @@ func OurHandle(environ []string) (string, bool) {
 
 func RunWrapper(e WrapperEnv) int {
 	handle, ours := OurHandle(e.Environ)
+	handle, cautious := strings.CutSuffix(handle, cautiousSuffix)
 	if !ours {
 		path, err := realPinentry(e.Environ, e.Self)
 		if err == nil {
@@ -82,7 +83,7 @@ func RunWrapper(e WrapperEnv) int {
 	} else if !ValidHandle(handle) {
 		handle = ""
 	}
-	s := &session{e: e, handle: handle, socket: DefaultSocket(e.Environ)}
+	s := &session{e: e, handle: handle, socket: DefaultSocket(e.Environ), cautious: cautious}
 	if err := s.serve(); err != nil {
 		return 1
 	}
@@ -124,6 +125,8 @@ type session struct {
 	handle string
 	socket string
 	desc   string
+
+	cautious bool
 }
 
 func (s *session) reply(lines ...string) error {
@@ -218,6 +221,9 @@ func (s *session) getInfo(what string) error {
 }
 
 func (s *session) getPIN() error {
+	if s.cautious && !fullTries(s.desc) {
+		return s.reply(errCanceled)
+	}
 	pin := s.ask(EventGetPIN)
 	if pin == nil {
 		return s.reply(errCanceled)

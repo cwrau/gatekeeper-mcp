@@ -42,10 +42,10 @@ func (f *fakePINs) Get(id, device string) (pinremote.View, error) {
 	return f.view, nil
 }
 
-func (f *fakePINs) Submit(id, device string, confirmed bool, enc, ct []byte) error {
+func (f *fakePINs) Submit(id, device string, confirmed bool, enc, ct []byte, verify bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.answers = append(f.answers, id+"/"+device+"/"+map[bool]string{true: "confirmed", false: "device"}[confirmed]+"/"+base64.StdEncoding.EncodeToString(enc[:2])+"/"+base64.StdEncoding.EncodeToString(ct[:2]))
+	f.answers = append(f.answers, id+"/"+device+"/"+map[bool]string{true: "confirmed", false: "device"}[confirmed]+"/"+base64.StdEncoding.EncodeToString(enc[:2])+"/"+base64.StdEncoding.EncodeToString(ct[:2])+map[bool]string{true: "/verify"}[verify])
 	return f.err
 }
 
@@ -201,10 +201,12 @@ func TestSubmitSealedPIN(t *testing.T) {
 		t.Fatalf("device key: %d %s", res.status, res.body)
 	}
 	confirm := &device{name: "phone", key: ck, h: h}
-	if res := confirm.call(http.MethodPost, "/device/v1/pin/aaaaaaaaaaaa", pinAnswer()); res.status != http.StatusOK {
+	toSave := pinAnswer()
+	toSave.Verify = true
+	if res := confirm.call(http.MethodPost, "/device/v1/pin/aaaaaaaaaaaa", toSave); res.status != http.StatusOK {
 		t.Fatalf("confirm key: %d %s", res.status, res.body)
 	}
-	if len(f.answers) != 2 || f.answers[0] != "aaaaaaaaaaaa/phone/device/AQE=/AgI=" || f.answers[1] != "aaaaaaaaaaaa/phone/confirmed/AQE=/AgI=" {
+	if len(f.answers) != 2 || f.answers[0] != "aaaaaaaaaaaa/phone/device/AQE=/AgI=" || f.answers[1] != "aaaaaaaaaaaa/phone/confirmed/AQE=/AgI=/verify" {
 		t.Fatalf("answers %q", f.answers)
 	}
 	good := pinAnswer()

@@ -13,6 +13,7 @@ import (
 const (
 	EnvUserData    = "PINENTRY_USER_DATA"
 	UserDataPrefix = "gatekeeper:"
+	cautiousSuffix = ":cautious"
 	MaxPINTTL      = 60 * time.Second
 	maxPIN         = 127
 	maxRuns        = 64
@@ -95,6 +96,8 @@ func (h *Handles) Begin() (*Run, error) {
 func (r *Run) Handle() string { return r.handle }
 
 func (r *Run) Env() string { return EnvUserData + "=" + UserDataPrefix + r.handle }
+
+func (r *Run) CautiousEnv() string { return r.Env() + cautiousSuffix }
 
 func (r *Run) Offer(pin []byte, serial string, ttl time.Duration) error {
 	switch {

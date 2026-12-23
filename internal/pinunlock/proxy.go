@@ -18,6 +18,11 @@ const (
 	minPhoneTries = 2
 	userPINPrompt = "PIN"
 	triesLine     = "Remaining attempts:"
+	openPGPPrompt = "Please unlock the card"
+	counterLine   = "Counter:"
+	NoSignCounter = -1
+
+	TriesShownBelow = 3
 )
 
 type pinentryChild struct {
@@ -180,7 +185,11 @@ func (p *proxy) command(line []byte) (done bool) {
 	}
 	if verb == "GETPIN" {
 		if tries, ok := p.phoneTries(); ok {
-			return p.race(line, tries)
+			req := request{V: protoVersion, Event: EventPrompt, PID: p.owner, Serial: PromptSerial(p.desc), Tries: tries, Signs: p.signatures()}
+			if tries >= minPhoneTries {
+				return p.race(line, req)
+			}
+			go func() { clear(Ask(p.e.Dial, p.socket, req)) }()
 		}
 	}
 	return p.forward(line) || verb == "BYE"
@@ -227,7 +236,7 @@ func (p *proxy) note(verb, arg string, line []byte) {
 }
 
 func (p *proxy) phoneTries() (int, bool) {
-	if p.prompt != userPINPrompt || p.repeat || p.owner <= 0 || PromptSerial(p.desc) == "" {
+	if p.prompt != userPINPrompt || p.repeat || p.owner <= 0 || PromptSerial(p.desc) == "" || !strings.Contains(p.desc, openPGPPrompt) {
 		return 0, false
 	}
 	for _, never := range []string{"Admin", "New PIN", "Repeat this"} {
@@ -245,7 +254,23 @@ func (p *proxy) phoneTries() (int, bool) {
 			tries = n
 		}
 	}
-	return tries, tries >= minPhoneTries
+	return tries, tries > 0
+}
+
+func fullTries(desc string) bool {
+	return strings.Contains(desc, openPGPPrompt) && !strings.Contains(desc, triesLine)
+}
+
+func (p *proxy) signatures() int {
+	for l := range strings.SplitSeq(p.desc, "\n") {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(l), counterLine); ok {
+			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+				return n
+			}
+			return NoSignCounter
+		}
+	}
+	return 0
 }
 
 func (p *proxy) forward(line []byte) (done bool) {
@@ -282,17 +307,16 @@ func (p *proxy) answerInquiry() bool {
 	return false
 }
 
-func (p *proxy) race(line []byte, tries int) (done bool) {
+func (p *proxy) race(line []byte, req request) (done bool) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	phone := make(chan []byte, 1)
-	req := request{V: protoVersion, Event: EventPrompt, PID: p.owner, Serial: PromptSerial(p.desc), Tries: tries}
+	phone := make(chan *phoneAnswer, 1)
 	go func() { phone <- askPrompt(ctx, p.e.Dial, p.socket, req) }()
 	pending := phone
 	defer func() {
 		if pending != nil {
 			cancel()
-			clear(<-pending)
+			(<-pending).end(ackDropped)
 		}
 	}()
 	if !p.child.send(line) {
@@ -329,18 +353,23 @@ func (p *proxy) race(line []byte, tries int) (done bool) {
 				}
 				return false
 			}
-		case pin := <-pending:
+		case answer := <-pending:
 			pending = nil
-			if pin == nil {
+			if answer == nil {
 				continue
 			}
-			defer clear(pin)
 			p.child.kill()
 			p.child = nil
-			if err := writeData(p.e.Stdout, pin); err != nil {
+			err := writeData(p.e.Stdout, answer.pin)
+			if err == nil {
+				_, err = io.WriteString(p.e.Stdout, "OK\n")
+			}
+			if err != nil {
+				clear(answer.pin)
+				_ = answer.conn.Close()
 				return true
 			}
-			p.replyText("OK")
+			answer.end(ackUsed)
 			return false
 		case _, ok := <-p.parent:
 			if !ok {

@@ -150,23 +150,23 @@ func TestUnlockDeliversThePINOnceAndReportsTheResult(t *testing.T) {
 		t.Fatalf("view %+v %v", v, err)
 	}
 	enc, ct := h.seal(v, "phone", "pä$wörd€")
-	if err := h.s.Submit(id, "phone", false, enc, ct); !errors.Is(err, ErrNotConfirmed) {
+	if err := h.s.Submit(id, "phone", false, enc, ct, false); !errors.Is(err, ErrNotConfirmed) {
 		t.Fatalf("unconfirmed: %v", err)
 	}
-	if err := h.s.Submit(id, "phone", true, enc, ct); err != nil {
+	if err := h.s.Submit(id, "phone", true, enc, ct, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := h.s.Get(id, "tablet"); !errors.Is(err, ErrOtherDevice) {
 		t.Fatalf("other device: %v", err)
 	}
-	if err := h.s.Submit(id, "tablet", true, enc, ct); !errors.Is(err, ErrOtherDevice) {
+	if err := h.s.Submit(id, "tablet", true, enc, ct, false); !errors.Is(err, ErrOtherDevice) {
 		t.Fatalf("other device: %v", err)
 	}
 	r := <-out
 	if r.err != nil || string(r.pin) != "pä$wörd€" || r.id != id {
 		t.Fatalf("unlock %+v", r)
 	}
-	if err := h.s.Submit(id, "phone", true, enc, ct); !errors.Is(err, ErrAnswered) {
+	if err := h.s.Submit(id, "phone", true, enc, ct, false); !errors.Is(err, ErrAnswered) {
 		t.Fatalf("second answer: %v", err)
 	}
 	h.s.Report(id, StateWaiting, true, 1)
@@ -193,7 +193,7 @@ func TestASealForOtherContentFailsAndConsumesTheRequest(t *testing.T) {
 	v, _ := h.s.Get(id, "phone")
 	v.ExpiresAt = v.ExpiresAt.Add(time.Second)
 	enc, ct := h.seal(v, "phone", "123456")
-	if err := h.s.Submit(id, "phone", true, enc, ct); !errors.Is(err, ErrBadSeal) {
+	if err := h.s.Submit(id, "phone", true, enc, ct, false); !errors.Is(err, ErrBadSeal) {
 		t.Fatalf("submit %v", err)
 	}
 	if r := <-out; !errors.Is(r.err, ErrBadSeal) || r.pin != nil {
@@ -202,7 +202,7 @@ func TestASealForOtherContentFailsAndConsumesTheRequest(t *testing.T) {
 	v, _ = h.s.Get(id, "phone")
 	good := v
 	enc, ct = h.seal(good, "phone", "123456")
-	if err := h.s.Submit(id, "phone", true, enc, ct); !errors.Is(err, ErrAnswered) {
+	if err := h.s.Submit(id, "phone", true, enc, ct, false); !errors.Is(err, ErrAnswered) {
 		t.Fatalf("retry after a bad seal: %v", err)
 	}
 }
@@ -229,7 +229,7 @@ func TestRotateKeyChangesThePublicKeyAndWakesDevices(t *testing.T) {
 	default:
 		t.Fatal("rotation did not wake the device queue")
 	}
-	if err := h.s.Submit(id, "phone", true, old, oldCT); !errors.Is(err, ErrBadSeal) {
+	if err := h.s.Submit(id, "phone", true, old, oldCT, false); !errors.Is(err, ErrBadSeal) {
 		t.Fatalf("PIN sealed to the old key: %v", err)
 	}
 	<-out
@@ -284,7 +284,7 @@ func TestOneOpenRequestPerCard(t *testing.T) {
 	}
 	v, _ := h.s.Get(id, "phone")
 	enc, ct := h.seal(v, "phone", "123456")
-	if err := h.s.Submit(id, "phone", true, enc, ct); err != nil {
+	if err := h.s.Submit(id, "phone", true, enc, ct, false); err != nil {
 		t.Fatal(err)
 	}
 	<-out

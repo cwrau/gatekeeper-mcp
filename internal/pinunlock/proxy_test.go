@@ -23,7 +23,8 @@ type fakePrompter struct {
 	canceled chan struct{}
 	reported chan struct{}
 	late     bool
-	handed   bool
+	handed   Handover
+	skipped  int
 }
 
 func newPrompter(pin string, block bool) *fakePrompter {
@@ -34,7 +35,13 @@ func newPrompter(pin string, block bool) *fakePrompter {
 	return f
 }
 
-func (f *fakePrompter) Prompt(ctx context.Context, p Prompt) ([]byte, func(bool), error) {
+func (f *fakePrompter) Skipped(Prompt) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.skipped++
+}
+
+func (f *fakePrompter) Prompt(ctx context.Context, p Prompt) ([]byte, func(Handover), error) {
 	f.mu.Lock()
 	f.calls = append(f.calls, p)
 	f.mu.Unlock()
@@ -48,7 +55,7 @@ func (f *fakePrompter) Prompt(ctx context.Context, p Prompt) ([]byte, func(bool)
 	if f.pin == nil {
 		return nil, nil, context.DeadlineExceeded
 	}
-	return slices.Clone(f.pin), func(ok bool) { f.handed = ok; close(f.reported) }, nil
+	return slices.Clone(f.pin), func(h Handover) { f.handed = h; close(f.reported) }, nil
 }
 
 func (f *fakePrompter) asked() []Prompt {
@@ -228,11 +235,11 @@ func TestPhoneAnswerWinsAndClosesTheLaptopDialog(t *testing.T) {
 		t.Fatalf("answer %q", ok)
 	}
 	waitFor(t, p.reported, "the delivery was not followed up")
-	if !p.handed {
-		t.Fatal("the PIN counts as not handed over")
+	if p.handed != HandoverUsed {
+		t.Fatalf("hand-over %d", p.handed)
 	}
-	if c := p.asked()[0]; c.Tries != 2 {
-		t.Fatalf("tries %d", c.Tries)
+	if c := p.asked()[0]; c.Tries != 2 || c.Signs != 280 {
+		t.Fatalf("prompt %+v", c)
 	}
 	if a := r.send(t, "BYE"); !strings.HasPrefix(a, "OK") {
 		t.Fatalf("bye %q", a)
@@ -265,8 +272,84 @@ func TestAPhonePINAfterTheLaptopDialogEndedCountsAsNotHandedOver(t *testing.T) {
 	}
 	_ = r.in.Close()
 	waitFor(t, p.reported, "the late PIN was not followed up")
-	if p.handed {
-		t.Fatal("the PIN counts as handed over")
+	if p.handed != HandoverDropped {
+		t.Fatalf("hand-over %d", p.handed)
+	}
+}
+
+func TestOnlyTheWrappersWordCountsAsAHandover(t *testing.T) {
+	for word, want := range map[string]Handover{"+": HandoverUsed, "-": HandoverDropped, "x": HandoverUnknown, "": HandoverUnknown} {
+		p := newPrompter("123456", false)
+		r := newProxyRig(t, "answer", p, true)
+		conn, err := net.Dial("unix", filepath.Join(r.dir, "p.sock"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.WriteString(conn, `{"v":1,"event":"prompt","serial":"33261821","pid":4321,"tries":3}`+"\n")
+		if l, err := bufio.NewReader(conn).ReadString('\n'); err != nil || !strings.Contains(l, "pin") {
+			t.Fatalf("%q %v", l, err)
+		}
+		_, _ = io.WriteString(conn, word)
+		_ = conn.Close()
+		waitFor(t, p.reported, "the hand-over was not followed up")
+		if p.handed != want {
+			t.Errorf("%q: hand-over %d", word, p.handed)
+		}
+	}
+}
+
+func TestAPINTheWrapperNoLongerNeedsIsDropped(t *testing.T) {
+	client, server := net.Pipe()
+	got := make(chan byte, 1)
+	go func() {
+		b := make([]byte, 1)
+		_, _ = server.Read(b)
+		got <- b[0]
+	}()
+	pin := []byte("123456")
+	(&phoneAnswer{pin: pin, conn: client}).end(ackDropped)
+	if b := <-got; b != ackDropped || !slices.Equal(pin, make([]byte, 6)) {
+		t.Fatalf("%q %q", b, pin)
+	}
+}
+
+func TestAPromptWithOneTryLeftIsOnlyAnnounced(t *testing.T) {
+	p := newPrompter("", false)
+	r := newProxyRig(t, "answer", p, true)
+	r.setup(t, userPINDesc+"%0A%0ARemaining attempts: 1", "PIN")
+	if d := r.send(t, "GETPIN"); d != "D 111111" {
+		t.Fatalf("answer %q", d)
+	}
+	deadline := time.After(5 * time.Second)
+	for len(p.asked()) == 0 {
+		select {
+		case <-deadline:
+			t.Fatal("the prompt was not announced")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	if c := p.asked()[0]; c.Tries != 1 || c.Serial != "33261821" {
+		t.Fatalf("prompt %+v", c)
+	}
+}
+
+func TestPromptsOverTheLimitAreCounted(t *testing.T) {
+	p := newPrompter("", true)
+	s := NewServer(NewHandles())
+	s.SetPrompter(p, time.Minute)
+	s.prompts.Store(maxPrompts)
+	client, server := net.Pipe()
+	go s.servePrompt(server, 1, request{Serial: "33261821", PID: 1, Tries: 3})
+	if l, err := bufio.NewReader(client).ReadString('\n'); err != nil || l != "{}\n" || p.skipped != 1 || len(p.asked()) != 0 {
+		t.Fatalf("%q %v, skipped %d", l, err, p.skipped)
+	}
+}
+
+func TestTheSignatureCounterOfThePromptIsRead(t *testing.T) {
+	for desc, want := range map[string]int{"Number: 1\nCounter: 280": 280, "Number: 1": 0, "Counter: 0": NoSignCounter, "Counter: x": NoSignCounter} {
+		if got := (&proxy{desc: desc}).signatures(); got != want {
+			t.Errorf("%q: %d", desc, got)
+		}
 	}
 }
 
@@ -297,11 +380,11 @@ func TestOnlyTheCardUserPINAsksThePhone(t *testing.T) {
 		"puk":           {userPINDesc, "PUK"},
 		"reset code":    {userPINDesc, "Reset Code"},
 		"passphrase":    {"SETDESC Please enter the passphrase", "Passphrase:"},
+		"piv":           {"SETDESC Please enter the PIN of your PIV card%0A%0ANumber: 33 261 821%0AHolder: Some One", "PIN"},
 		"no card":       {"SETDESC Please enter the PIN", "PIN"},
 		"new pin":       {userPINDesc + "%0ANew PIN", "PIN"},
 		"repeat":        {userPINDesc + "%0ARepeat this PIN", "PIN"},
 		"admin in desc": {userPINDesc + "%0APlease enter the Admin PIN", "PIN"},
-		"one try left":  {userPINDesc + "%0A%0ARemaining attempts: 1", "PIN"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			p := newPrompter("123456", false)

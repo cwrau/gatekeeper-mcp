@@ -45,7 +45,7 @@ func TestTerminalUnlockDeliversThePINBoundToTheCommand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v.Kind != KindTerminal || v.Terminal == nil || *v.Terminal != terminalPrompt() || v.Fingerprint != "" || v.SSH != nil || v.Repo != "/home/u/example" {
+	if v.Kind != KindTerminal || !v.CanVerify || v.PINVerified || v.Terminal == nil || *v.Terminal != terminalPrompt() || v.Fingerprint != "" || v.SSH != nil || v.Repo != "/home/u/example" {
 		t.Fatalf("view %+v", v)
 	}
 	if v.Entries == nil || len(v.Entries) != 0 || v.Payload == nil || len(v.Payload) != 0 {
@@ -72,11 +72,28 @@ func TestTerminalUnlockDeliversThePINBoundToTheCommand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := h.s.Submit(id, "phone", true, enc, ct); err != nil {
+	h.s.Verified(id)
+	if err := h.s.Submit(id, "phone", true, enc, ct, true); err != nil {
 		t.Fatal(err)
 	}
 	if r := <-out; r.err != nil || string(r.pin) != "123456" || r.id != id {
 		t.Fatalf("result %+v", r)
+	}
+	if v, _ := h.s.Get(id, "phone"); !h.s.VerifyWanted(id) || h.s.VerifyWanted("other") || v.PINVerified {
+		t.Fatalf("wanted %t, view %+v", h.s.VerifyWanted(id), v)
+	}
+	h.s.Verified(id)
+	h.s.Report(id, StateUnlocked, true, 3)
+	if v, _ := h.s.Get(id, "phone"); !v.PINVerified || v.State != StateUnlocked || h.s.VerifyWanted(id) {
+		t.Fatalf("view %+v", v)
+	}
+}
+
+func TestATerminalPromptWithOneTryLeftNeverReachesThePhone(t *testing.T) {
+	h := newHarness(t)
+	pin, _, err := h.s.UnlockTerminal(context.Background(), TerminalCall{Serial: "1", Tries: MinTries - 1, Prompt: terminalPrompt()})
+	if pin != nil || !errors.Is(err, ErrNotApplicable) || len(h.s.Pending()) != 0 {
+		t.Fatalf("pin %q, %v, pending %d", pin, err, len(h.s.Pending()))
 	}
 }
 

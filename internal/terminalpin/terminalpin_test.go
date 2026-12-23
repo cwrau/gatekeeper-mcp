@@ -21,6 +21,11 @@ type rig struct {
 	reports  chan string
 	after    int
 	triesErr error
+	proof    func(signs int) (bool, error)
+	wanted   bool
+	accept   string
+	checked  []string
+	verified int
 }
 
 func newRig() *rig {
@@ -46,12 +51,20 @@ func newRig() *rig {
 		},
 		Tries:  func(context.Context, string) (int, error) { return r.after, r.triesErr },
 		Report: func(id, state string, used bool, _ int) { r.reports <- fmt.Sprintf("%s %s %t", id, state, used) },
-		Settle: time.Millisecond,
+		Proof:  func(_ context.Context, _ string, signs int) (bool, error) { return r.proof(signs) },
+
+		VerifyWanted: func(string) bool { return r.wanted },
+		Verified:     func(string) { r.verified++ },
+		Verify: func(_ context.Context, serial string, pin []byte) (bool, error) {
+			r.checked = append(r.checked, serial+" "+string(pin))
+			return string(pin) == r.accept, nil
+		},
 	}
+	r.proof = func(int) (bool, error) { return true, nil }
 	return r
 }
 
-func (r *rig) prompt(owner int) ([]byte, func(bool), error) {
+func (r *rig) prompt(owner int) ([]byte, func(pinunlock.Handover), error) {
 	return r.p.Prompt(context.Background(), pinunlock.Prompt{Peer: 100, Owner: owner, Serial: "1", Tries: 3})
 }
 
@@ -106,7 +119,7 @@ func TestTheResultIsReportedFromTheCardCounter(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		handed(true)
+		handed(pinunlock.HandoverUsed)
 		select {
 		case got := <-r.reports:
 			if got != want {
@@ -128,7 +141,7 @@ func (r *rig) result(t *testing.T, before, after int, between func()) string {
 		between()
 	}
 	r.after = after
-	handed(true)
+	handed(pinunlock.HandoverUsed)
 	select {
 	case got := <-r.reports:
 		return got
@@ -142,16 +155,21 @@ func TestARefusedPINIsNeverReportedAsAccepted(t *testing.T) {
 	const unlocked, wrong, failed = "id1 unlocked true", "id1 wrong_pin true", "id1 failed true"
 	type step struct {
 		before, after int
+		proven        bool
 		want          string
 	}
 	for name, steps := range map[string][]step{
-		"standard card":                  {{3, 3, unlocked}, {3, 2, wrong}, {2, 3, unlocked}, {2, 1, wrong}},
-		"five tries, first use refused":  {{3, 4, failed}, {3, 3, wrong}, {3, 2, wrong}, {2, 5, unlocked}, {3, 4, wrong}},
-		"five tries, first use accepted": {{3, 5, failed}, {3, 5, unlocked}, {3, 4, wrong}},
-		"the card did not check it":      {{2, 2, failed}},
+		"standard card":                    {{3, 3, true, unlocked}, {3, 2, false, wrong}, {2, 3, true, unlocked}, {2, 1, false, wrong}},
+		"five tries, first use refused":    {{3, 4, false, failed}, {3, 3, false, failed}, {3, 2, false, wrong}, {2, 5, true, unlocked}, {3, 4, false, wrong}},
+		"five tries, first use accepted":   {{3, 5, true, unlocked}, {3, 5, true, unlocked}, {3, 4, false, wrong}},
+		"five tries, reset after a refuse": {{3, 4, false, failed}, {3, 4, false, failed}},
+		"a full counter proves nothing":    {{3, 3, false, failed}, {2, 3, false, failed}},
+		"the card did not check it":        {{2, 2, false, failed}},
+		"a refusal beats the proof":        {{3, 2, true, wrong}},
 	} {
 		r := newRig()
 		for i, s := range steps {
+			r.proof = func(int) (bool, error) { return s.proven, nil }
 			if got := r.result(t, s.before, s.after, nil); got != s.want {
 				t.Errorf("%s, step %d: %q, want %q", name, i, got, s.want)
 			}
@@ -172,22 +190,85 @@ func TestAnotherPromptForTheCardMakesTheResultUnknown(t *testing.T) {
 	if got := r.result(t, 3, 3, again("2")); got != "id1 unlocked true" {
 		t.Errorf("another card: %q", got)
 	}
+	if got := r.result(t, 3, 3, func() { r.p.Skipped(pinunlock.Prompt{Serial: "1"}) }); got != "id1 failed true" {
+		t.Errorf("a prompt nobody was asked for: %q", got)
+	}
+	r.proof = func(int) (bool, error) { again("1")(); return true, nil }
+	if got := r.result(t, 3, 3, nil); got != "id1 failed true" {
+		t.Errorf("a prompt while the card is asked: %q", got)
+	}
 }
 
-func TestAPINThatCameTooLateIsReportedAsUnused(t *testing.T) {
+func TestAPINToSaveIsCheckedAgainByTheCard(t *testing.T) {
+	const unlocked, wrong, failed = "id1 unlocked true", "id1 wrong_pin true", "id1 failed true"
+	for name, c := range map[string]struct {
+		wanted, proven bool
+		accept         string
+		before, after  int
+		want           string
+		checks         int
+		verified       int
+	}{
+		"accepted":                       {true, true, "123456", 3, 3, unlocked, 1, 1},
+		"accepted after one failure":     {true, true, "123456", 2, 3, unlocked, 1, 1},
+		"another PIN unlocked the card":  {true, true, "654321", 3, 3, failed, 1, 0},
+		"not to be saved":                {false, true, "123456", 3, 3, unlocked, 0, 0},
+		"refused at first":               {true, false, "123456", 3, 2, wrong, 0, 0},
+		"no evidence, no second try":     {true, false, "123456", 3, 3, failed, 0, 0},
+		"too few tries for a second try": {true, true, "123456", 2, 2, unlocked, 0, 0},
+	} {
+		r := newRig()
+		r.wanted, r.accept = c.wanted, c.accept
+		r.proof = func(int) (bool, error) { return c.proven, nil }
+		got := r.result(t, c.before, c.after, nil)
+		if got != c.want || len(r.checked) != c.checks || r.verified != c.verified {
+			t.Errorf("%s: %q, checks %q, verified %d", name, got, r.checked, r.verified)
+		}
+		if c.checks == 1 && r.checked[0] != "1 123456" {
+			t.Errorf("%s: checked %q", name, r.checked[0])
+		}
+	}
 	r := newRig()
-	_, handed, err := r.prompt(200)
+	r.wanted, r.accept = true, "123456"
+	r.proof = func(int) (bool, error) { r.p.Skipped(pinunlock.Prompt{Serial: "1"}); return true, nil }
+	if got := r.result(t, 3, 3, nil); got != failed || len(r.checked) != 0 {
+		t.Errorf("another prompt: %q, checks %q", got, r.checked)
+	}
+}
+
+func TestTheProofGetsTheCounterOfThePromptAndMayFail(t *testing.T) {
+	r := newRig()
+	signs := 0
+	r.proof = func(n int) (bool, error) { signs = n; return false, errors.New("card removed") }
+	_, handed, err := r.p.Prompt(context.Background(), pinunlock.Prompt{Peer: 100, Owner: 200, Serial: "1", Tries: 3, Signs: 280})
 	if err != nil {
 		t.Fatal(err)
 	}
-	handed(false)
-	select {
-	case got := <-r.reports:
-		if got != "id1 failed false" {
-			t.Fatalf("%q", got)
+	handed(pinunlock.HandoverUsed)
+	if got := <-r.reports; got != "id1 failed true" || signs != 280 {
+		t.Errorf("%q, counter %d", got, signs)
+	}
+}
+
+func TestOnlyAPINThatReachedGPGAgentIsChecked(t *testing.T) {
+	for h, want := range map[pinunlock.Handover]string{
+		pinunlock.HandoverDropped: "id1 failed false",
+		pinunlock.HandoverUnknown: "id1 failed true",
+	} {
+		r := newRig()
+		_, handed, err := r.prompt(200)
+		if err != nil {
+			t.Fatal(err)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("no report")
+		handed(h)
+		select {
+		case got := <-r.reports:
+			if got != want {
+				t.Errorf("%d: %q", h, got)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("no report")
+		}
 	}
 }
 

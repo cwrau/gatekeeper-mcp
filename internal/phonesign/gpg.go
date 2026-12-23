@@ -180,29 +180,110 @@ func (g *GPG) agentProgram() string {
 func (g *GPG) PINTries(ctx context.Context, serial string) (int, error) {
 	ctx, cancel := context.WithTimeout(ctx, gpgTimeout)
 	defer cancel()
-	cards, err := g.scd(ctx, "SCD SERIALNO", "SCD GETINFO card_list")
+	_, out, err := g.cardAttr(ctx, serial, "CHV-STATUS")
 	if err != nil {
 		return 0, err
-	}
-	aid := cardWithSerial(cards, serial)
-	if aid == "" {
-		return 0, errors.New("the card that asked for the PIN is not among the cards scdaemon reports")
-	}
-	out, err := g.scd(ctx, "SCD SWITCHCARD "+aid, "SCD GETATTR SERIALNO", "SCD GETATTR CHV-STATUS")
-	if err != nil {
-		return 0, err
-	}
-	if !sameCard(currentCard(out), serial) {
-		return 0, errors.New("the card scdaemon reports is not the card that asked for the PIN")
 	}
 	return parseCHVStatus(out)
 }
 
-func (g *GPG) scd(ctx context.Context, commands ...string) (string, error) {
+func (g *GPG) PINProof(ctx context.Context, serial string, signs int, silent string) (bool, error) {
+	if signs < 0 {
+		return false, errors.New("the prompt had no usable signature counter")
+	}
+	ctx, cancel := context.WithTimeout(ctx, gpgTimeout)
+	defer cancel()
+	aid, out, err := g.cardAttr(ctx, serial, "SIG-COUNTER")
+	if err != nil {
+		return false, err
+	}
+	if signs > 0 {
+		n, err := parseSignCounter(out)
+		return err == nil && n > signs, err
+	}
+	if silent == "" {
+		return false, errors.New("the PIN state cannot be checked without a dialog")
+	}
+	return g.scdOK(ctx, silent, "SCD SWITCHCARD "+aid, "SCD CHECKPIN "+aid)
+}
+
+func (g *GPG) VerifyPIN(ctx context.Context, handles *pinunlock.Handles, serial string, pin []byte) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, gpgTimeout)
+	defer cancel()
+	aid, out, err := g.cardAttr(ctx, serial, "CHV-STATUS")
+	if err != nil {
+		return false, err
+	}
+	tries, err := parseCHVStatus(out)
+	if err != nil {
+		return false, err
+	}
+	if tries < pinunlock.TriesShownBelow {
+		return false, fmt.Errorf("the card has too few PIN tries left for a second check: %d", tries)
+	}
+	run, err := handles.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer run.End()
+	if err := run.Offer(pin, serial, gpgTimeout); err != nil {
+		return false, err
+	}
+	ok, err := g.scdOK(ctx, run.CautiousEnv(), "SCD SWITCHCARD "+aid, "SCD PASSWD --clear 2", "SCD CHECKPIN "+aid)
+	return ok && run.Seen().Handed, err
+}
+
+func (g *GPG) scdOK(ctx context.Context, env string, commands ...string) (bool, error) {
+	out, err := g.scd(ctx, env, commands...)
+	if err != nil {
+		return false, err
+	}
+	ok := 0
+	for l := range strings.Lines(out) {
+		if strings.HasPrefix(l, "ERR ") {
+			return false, nil
+		}
+		if strings.TrimSpace(l) == "OK" {
+			ok++
+		}
+	}
+	return ok == len(commands), nil
+}
+
+func parseSignCounter(out string) (int, error) {
+	for l := range strings.Lines(out) {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(l), "S SIG-COUNTER "); ok {
+			return strconv.Atoi(strings.TrimSpace(v))
+		}
+	}
+	return 0, errors.New("the card did not report its signature counter")
+}
+
+func (g *GPG) cardAttr(ctx context.Context, serial, attr string) (aid, out string, err error) {
+	cards, err := g.scd(ctx, "", "SCD SERIALNO", "SCD GETINFO card_list")
+	if err != nil {
+		return "", "", err
+	}
+	aid = cardWithSerial(cards, serial)
+	if aid == "" {
+		return "", "", errors.New("the card that asked for the PIN is not among the cards scdaemon reports")
+	}
+	out, err = g.scd(ctx, "", "SCD SWITCHCARD "+aid, "SCD GETATTR SERIALNO", "SCD GETATTR "+attr)
+	if err != nil {
+		return "", "", err
+	}
+	if !sameCard(currentCard(out), serial) {
+		return "", "", errors.New("the card scdaemon reports is not the card that asked for the PIN")
+	}
+	return aid, out, nil
+}
+
+func (g *GPG) scd(ctx context.Context, extraEnv string, commands ...string) (string, error) {
 	args := append(append([]string{"--no-autostart"}, commands...), "/bye")
 	cmd := exec.CommandContext(ctx, g.agentProgram(), args...) //nolint:gosec // fixed program; the only variable argument is a card id checked to be hex, no shell
-	if g.Env != nil {
-		cmd.Env = g.Env
+	cmd.Env = g.Env
+	if extraEnv != "" {
+		cmd.Env = append(cmd.Environ(), extraEnv)
 	}
 	var out, errb limitedBuffer
 	cmd.Stdout, cmd.Stderr = &out, &errb

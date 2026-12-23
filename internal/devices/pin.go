@@ -20,7 +20,7 @@ const (
 type PINRequests interface {
 	Pending() []pinremote.Item
 	Get(id, device string) (pinremote.View, error)
-	Submit(id, device string, confirmed bool, enc, ct []byte) error
+	Submit(id, device string, confirmed bool, enc, ct []byte, verify bool) error
 	Refuse(id, device, reason string) error
 	Changed() <-chan struct{}
 	PublicKey() ([]byte, error)
@@ -53,6 +53,7 @@ type PINView struct {
 type PINAnswerRequest struct {
 	Enc        string `json:"enc"`
 	Ciphertext string `json:"ciphertext"`
+	Verify     bool   `json:"verify,omitempty"`
 }
 
 func (s *Service) pinUnlocks() []pinremote.Item {
@@ -140,7 +141,7 @@ func (s *Service) servePINAnswer(w http.ResponseWriter, r *http.Request, c calle
 		s.fail(w, r, http.StatusUnauthorized, "device revoked")
 		return
 	}
-	if err := s.o.PIN.Submit(id, c.dev.Name, c.confirmed, enc, ct); err != nil {
+	if err := s.o.PIN.Submit(id, c.dev.Name, c.confirmed, enc, ct, req.Verify); err != nil {
 		s.fail(w, r, pinStatus(err), err.Error())
 		return
 	}

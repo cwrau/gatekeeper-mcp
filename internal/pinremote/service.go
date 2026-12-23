@@ -103,6 +103,8 @@ type View struct {
 	State         string            `json:"state"`
 	TriesAfter    *int              `json:"tries_after,omitempty"`
 	PINUsed       *bool             `json:"pin_used,omitempty"`
+	CanVerify     bool              `json:"can_verify,omitempty"`
+	PINVerified   bool              `json:"pin_verified,omitempty"`
 	Device        string            `json:"device,omitempty"`
 }
 
@@ -140,6 +142,9 @@ type request struct {
 	closeAt    time.Time
 	actionID   string
 	done       chan outcome
+
+	verify      bool
+	pinVerified bool
 }
 
 type Service struct {
@@ -419,7 +424,7 @@ func (s *Service) viewLocked(r *request) View {
 	return View{
 		ID: r.id, Kind: r.kind(), SSH: r.ssh, Terminal: r.terminal, CreatedAt: r.created, ExpiresAt: r.expires, Repo: r.desc.Ctx.Repo, Session: r.desc.Ctx.Session, Host: r.desc.Ctx.Host,
 		Serial: r.serial, Fingerprint: r.fpr, TriesLeft: r.tries, Start: r.desc.Start, Entries: r.desc.Entries, Payload: r.payload,
-		ContentSHA256: hex.EncodeToString(r.content[:]), State: r.state, TriesAfter: r.triesAfter, PINUsed: r.pinUsed, Device: r.device,
+		ContentSHA256: hex.EncodeToString(r.content[:]), State: r.state, TriesAfter: r.triesAfter, PINUsed: r.pinUsed, CanVerify: r.terminal != nil, PINVerified: r.pinVerified, Device: r.device,
 	}
 }
 
@@ -437,7 +442,22 @@ func (s *Service) Get(id, device string) (View, error) {
 	return s.viewLocked(r), nil
 }
 
-func (s *Service) Submit(id, device string, confirmed bool, enc, ct []byte) error {
+func (s *Service) VerifyWanted(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r := s.reqs[id]
+	return r != nil && r.state == StateDelivered && r.verify
+}
+
+func (s *Service) Verified(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r := s.reqs[id]; r != nil && r.state == StateDelivered {
+		r.pinVerified = true
+	}
+}
+
+func (s *Service) Submit(id, device string, confirmed bool, enc, ct []byte, verify bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r := s.reqs[id]
@@ -472,6 +492,7 @@ func (s *Service) Submit(id, device string, confirmed bool, enc, ct []byte) erro
 		s.endLocked(r, StateFailed, nil, ErrBadSeal, actions.Canceled)
 		return ErrBadSeal
 	}
+	r.verify = verify && r.terminal != nil
 	rec.Decision = "delivered"
 	s.record(rec)
 	s.endLocked(r, StateDelivered, pin, nil, actions.Done)

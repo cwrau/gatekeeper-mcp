@@ -70,8 +70,11 @@ func TestSSHUnlockDeliversThePINBoundToTheLogin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := h.s.Submit(id, "phone", true, enc, ct); err != nil {
+	if err := h.s.Submit(id, "phone", true, enc, ct, true); err != nil {
 		t.Fatal(err)
+	}
+	if h.s.VerifyWanted(id) {
+		t.Fatal("only terminal requests are verified again")
 	}
 	if r := <-out; r.err != nil || string(r.pin) != "123456" || r.id != id {
 		t.Fatalf("result %+v", r)

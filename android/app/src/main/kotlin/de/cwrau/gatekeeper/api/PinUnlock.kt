@@ -66,7 +66,13 @@ data class PinView(
     val cardName: String = "",
     val terminal: TerminalPrompt? = null,
     val pinUsed: Boolean? = null,
+    val canVerify: Boolean = false,
+    val pinVerified: Boolean = false,
 ) {
+    val canRemember: Boolean get() = terminal == null || canVerify
+
+    val mayKeep: Boolean get() = terminal == null || pinVerified
+
     fun problem(): String? {
         if (terminal != null) return if (entries.isEmpty() && payload.isEmpty()) null else "a terminal request lists commits"
         if (ssh != null) return if (entries.isEmpty() && payload.isEmpty()) null else "an SSH login request lists commits"
@@ -148,6 +154,8 @@ data class PinView(
                 cardName = o.optString("card_name", ""),
                 terminal = terminal,
                 pinUsed = if (o.has("pin_used")) o.getBoolean("pin_used") else null,
+                canVerify = o.optBoolean("can_verify", false),
+                pinVerified = o.optBoolean("pin_verified", false),
             )
         }
     }

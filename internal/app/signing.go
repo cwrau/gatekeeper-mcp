@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"os"
@@ -20,8 +21,6 @@ import (
 )
 
 const phoneWaitBound = 9*time.Minute + 30*time.Second
-
-const cardSettle = 3 * time.Second
 
 func siblingExecutable(name string) string {
 	var candidates []string
@@ -188,7 +187,19 @@ func (a *app) startSigning(adminSocket string, phone *phonesign.Service, pin *pi
 	r.server.SetSigner(guard, phoneWaitBound)
 	r.server.SetPrompter(&terminalpin.Prompter{
 		Enabled: func() bool { return a.policy().Signing.PhoneEnabled() }, Self: os.Getpid(), Look: terminalpin.Look, AgentPID: terminalpin.AgentPID,
-		Unlock: pin.UnlockTerminal, Tries: g.PINTries, Report: pin.Report, Settle: cardSettle,
+		Unlock: pin.UnlockTerminal, Tries: g.PINTries, Report: pin.Report,
+		Proof: func(ctx context.Context, serial string, signs int) (bool, error) {
+			run, err := handles.Begin()
+			if err != nil {
+				return false, err
+			}
+			defer run.End()
+			return g.PINProof(ctx, serial, signs, run.Env())
+		},
+		VerifyWanted: pin.VerifyWanted, Verified: pin.Verified,
+		Verify: func(ctx context.Context, serial string, pin []byte) (bool, error) {
+			return g.VerifyPIN(ctx, handles, serial, pin)
+		},
 	}, phoneWaitBound)
 	go func() { r.done <- r.server.Serve(ln) }()
 	r.close = func() error {

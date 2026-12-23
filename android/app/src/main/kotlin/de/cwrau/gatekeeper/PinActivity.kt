@@ -237,7 +237,7 @@ class PinActivity : Activity() {
         val field = pinField ?: PinField(this).also { pinField = it }
         content.addView(field)
         if (typing) field.focusInput()
-        if (serial != null && terminal == null && SavedPins.supported(this)) {
+        if (serial != null && v.canRemember && SavedPins.supported(this)) {
             content.addView(CheckBox(this).apply {
                 text = getString(R.string.saved_pin_remember, card)
                 isChecked = remember
@@ -250,7 +250,7 @@ class PinActivity : Activity() {
             if (chars.isEmpty()) {
                 status.text = getString(R.string.card_pin_empty)
             } else {
-                useTyped(v, chars, serial.takeIf { remember })
+                useTyped(v, chars, serial.takeIf { remember && v.canRemember })
             }
         })
         content.addView(button(getString(R.string.sign_refuse), true) { refuse(v) })
@@ -382,7 +382,7 @@ class PinActivity : Activity() {
                     padded.fill(0)
                 }
                 if (secret.saved) SavedPins.vault(this).using(secret.card)
-                client.answerPin(v.id, sealed, by)
+                client.answerPin(v.id, sealed, by, verify = secret.keep != null && v.terminal != null)
                 runOnUiThread { if (alive) delivered(v.id) else Notifications.cancelLogin(this, v.id) }
                 outcome(client, v.id, v.triesLeft, secret)
             } catch (e: ApiException) {
@@ -408,7 +408,8 @@ class PinActivity : Activity() {
             PinUnlock.STATE_WRONG_PIN -> v.triesAfter?.let { getString(R.string.pin_wrong, it) } ?: getString(R.string.pin_wrong_unknown)
             else -> getString(R.string.pin_failed, v.state)
         }
-        val note = SavedPins.settle(this, secret.card, PinUse.of(v, triesBefore), secret.saved, secret.keep) ?: secret.note
+        val use = PinUse.of(v, triesBefore).let { if (it == PinUse.ACCEPTED && !secret.saved && !v.mayKeep) PinUse.UNKNOWN else it }
+        val note = SavedPins.settle(this, secret.card, use, secret.saved, secret.keep) ?: secret.note
         return listOfNotNull(msg, note).joinToString("\n")
     }
 

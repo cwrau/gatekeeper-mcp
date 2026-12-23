@@ -301,11 +301,12 @@ class Client(
         return v
     }
 
-    fun answerPin(id: String, sealed: Sealed, by: RequestSigner) {
+    fun answerPin(id: String, sealed: Sealed, by: RequestSigner, verify: Boolean) {
         require(PinUnlock.ID.matches(id)) { "invalid id" }
         val body = JSONObject()
             .put("enc", Base64.getEncoder().encodeToString(sealed.enc))
             .put("ciphertext", Base64.getEncoder().encodeToString(sealed.ciphertext))
+        if (verify) body.put("verify", true)
         signedCall("POST", "/device/v1/pin/$id", body, requireKey(), by)
     }
 

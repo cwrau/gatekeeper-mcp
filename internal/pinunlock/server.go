@@ -36,6 +36,7 @@ type request struct {
 	Result  *Result `json:"result,omitempty"`
 	PID     int     `json:"pid,omitempty"`
 	Tries   int     `json:"tries,omitempty"`
+	Signs   int     `json:"signs,omitempty"`
 }
 
 type response struct {
@@ -112,9 +113,9 @@ func (s *Server) Serve(ln net.Listener) error {
 func validRequest(req request) bool {
 	if req.Event == EventPrompt {
 		return req.V == protoVersion && req.Handle == "" && req.Key == "" && req.Payload == nil && req.Result == nil &&
-			req.Serial != "" && len(req.Serial) <= maxSerial && req.PID > 0 && req.Tries > 0
+			req.Serial != "" && len(req.Serial) <= maxSerial && req.PID > 0 && req.Tries > 0 && req.Signs >= NoSignCounter
 	}
-	if req.PID != 0 || req.Tries != 0 {
+	if req.PID != 0 || req.Tries != 0 || req.Signs != 0 {
 		return false
 	}
 	if req.Event == EventOpen {

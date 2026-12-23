@@ -2,8 +2,10 @@
 package terminalpin
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"os/exec"
 	"slices"
@@ -24,7 +26,7 @@ const (
 	maxProgram   = 64
 	triesTimeout = 30 * time.Second
 	agentTimeout = 5 * time.Second
-	shownBelow   = 3
+	shownBelow   = pinunlock.TriesShownBelow
 )
 
 var cardPrograms = []string{"gpg", "gpg2", "gpgsm", "ssh"}
@@ -46,7 +48,11 @@ type Prompter struct {
 	Unlock   func(context.Context, pinremote.TerminalCall) ([]byte, string, error)
 	Tries    func(ctx context.Context, serial string) (int, error)
 	Report   func(id, state string, used bool, triesAfter int)
-	Settle   time.Duration
+	Proof    func(ctx context.Context, serial string, signs int) (bool, error)
+
+	VerifyWanted func(id string) bool
+	Verify       func(ctx context.Context, serial string, pin []byte) (bool, error)
+	Verified     func(id string)
 
 	mu    sync.Mutex
 	cards map[string]card
@@ -70,7 +76,11 @@ func (p *Prompter) card(serial string, change func(*card)) card {
 	return was
 }
 
-func (p *Prompter) Prompt(ctx context.Context, req pinunlock.Prompt) ([]byte, func(bool), error) {
+func (p *Prompter) Skipped(req pinunlock.Prompt) {
+	p.card(req.Serial, func(c *card) { c.prompts++ })
+}
+
+func (p *Prompter) Prompt(ctx context.Context, req pinunlock.Prompt) ([]byte, func(pinunlock.Handover), error) {
 	turn := p.card(req.Serial, func(c *card) { c.prompts++ }).prompts + 1
 	prompt, err := p.describe(ctx, req)
 	if err != nil {
@@ -80,12 +90,24 @@ func (p *Prompter) Prompt(ctx context.Context, req pinunlock.Prompt) ([]byte, fu
 	if err != nil {
 		return nil, nil, err
 	}
-	return pin, func(ok bool) {
-		if !ok {
-			p.Report(id, pinremote.StateFailed, false, -1)
+	var again []byte
+	if p.VerifyWanted(id) {
+		again = bytes.Clone(pin)
+	}
+	return pin, func(h pinunlock.Handover) {
+		switch h {
+		case pinunlock.HandoverUsed:
+			go func() {
+				defer clear(again)
+				p.report(id, req, turn, again)
+			}()
 			return
+		case pinunlock.HandoverDropped:
+			p.Report(id, pinremote.StateFailed, false, -1)
+		default:
+			p.Report(id, pinremote.StateFailed, true, -1)
 		}
-		go p.report(id, req.Serial, req.Tries, turn)
+		clear(again)
 	}, nil
 }
 
@@ -124,26 +146,52 @@ func (p *Prompter) describe(ctx context.Context, req pinunlock.Prompt) (pinremot
 	}, nil
 }
 
-func (p *Prompter) report(id, serial string, before, turn int) {
-	time.Sleep(p.Settle)
+func (p *Prompter) verified(id, serial string, pin []byte) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), triesTimeout)
 	defer cancel()
-	after, err := p.Tries(ctx, serial)
+	ok, err := p.Verify(ctx, serial, pin)
+	if err != nil {
+		slog.Info("the card could not check the PIN from the phone again", "reason", err)
+	}
+	if ok {
+		p.Verified(id)
+	}
+	return ok
+}
+
+func (p *Prompter) report(id string, req pinunlock.Prompt, turn int, again []byte) {
+	ctx, cancel := context.WithTimeout(context.Background(), triesTimeout)
+	defer cancel()
+	after, err := p.Tries(ctx, req.Serial)
 	if err != nil {
 		p.Report(id, pinremote.StateFailed, true, -1)
 		return
 	}
-	seen := p.card(serial, func(c *card) { c.most = max(c.most, after) })
-	atLeast := before >= shownBelow
-	switch {
-	case after < before || atLeast && after < seen.most:
+	if after < req.Tries {
 		p.Report(id, pinremote.StateWrongPIN, true, after)
-	case seen.prompts != turn, atLeast && seen.most == 0 && after > shownBelow:
+		return
+	}
+	proven, err := p.Proof(ctx, req.Serial, req.Signs)
+	if err != nil {
+		slog.Info("the card could not confirm the PIN from the phone", "reason", err)
+	}
+	seen := p.card(req.Serial, func(c *card) {
+		if proven && c.prompts == turn {
+			c.most = max(c.most, after)
+		}
+	})
+	atLeast := req.Tries >= shownBelow
+	switch {
+	case seen.prompts != turn, proven && after >= shownBelow && again != nil && !p.verified(id, req.Serial, again):
 		p.Report(id, pinremote.StateFailed, true, -1)
-	case after < shownBelow:
-		p.Report(id, pinremote.StateFailed, true, after)
-	default:
+	case proven:
 		p.Report(id, pinremote.StateUnlocked, true, after)
+	case atLeast && seen.most == 0:
+		p.Report(id, pinremote.StateFailed, true, -1)
+	case atLeast && after < seen.most:
+		p.Report(id, pinremote.StateWrongPIN, true, after)
+	default:
+		p.Report(id, pinremote.StateFailed, true, after)
 	}
 }
 
