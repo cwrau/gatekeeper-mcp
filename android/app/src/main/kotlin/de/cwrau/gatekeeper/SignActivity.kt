@@ -12,6 +12,7 @@ import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -21,14 +22,18 @@ import com.yubico.yubikit.android.transport.usb.UsbYubiKeyDevice
 import com.yubico.yubikit.core.smartcard.SmartCardConnection
 import com.yubico.yubikit.openpgp.OpenPgpSession
 import de.cwrau.gatekeeper.api.ApiException
+import de.cwrau.gatekeeper.api.PinUnlock
 import de.cwrau.gatekeeper.sign.BadCommitException
 import de.cwrau.gatekeeper.sign.Batch
 import de.cwrau.gatekeeper.sign.CardRefusedException
+import de.cwrau.gatekeeper.sign.CardSerial
 import de.cwrau.gatekeeper.sign.ClientSignApi
 import de.cwrau.gatekeeper.sign.CommitObject
 import de.cwrau.gatekeeper.sign.Entry
+import de.cwrau.gatekeeper.sign.PinUnusableException
 import de.cwrau.gatekeeper.sign.SignEngine
 import de.cwrau.gatekeeper.sign.SignView
+import de.cwrau.gatekeeper.sign.StoredPin
 import de.cwrau.gatekeeper.sign.TagObject
 import de.cwrau.gatekeeper.sign.Visible
 import de.cwrau.gatekeeper.sign.YubiCard
@@ -49,6 +54,8 @@ class SignActivity : Activity() {
     private var committer: String? = null
     private var device: UsbYubiKeyDevice? = null
     private var cardText: String? = null
+    private var plugged: Plugged? = null
+    private var remember = false
     private var pinField: PinField? = null
     private lateinit var scroll: ScrollView
     private val step = Step()
@@ -162,6 +169,7 @@ class SignActivity : Activity() {
     private fun onCard(dev: UsbYubiKeyDevice) {
         runOnUiThread {
             device = dev
+            plugged = null
             cardText = getString(R.string.card_reading)
             render()
         }
@@ -169,29 +177,38 @@ class SignActivity : Activity() {
             runOnUiThread {
                 if (device === dev) {
                     device = null
+                    plugged = null
                     cardText = null
                     render()
                 }
             }
         }
         dev.requestConnection(SmartCardConnection::class.java) { r ->
-            val t = try {
+            val (read, problem) = try {
                 val card = YubiCard(OpenPgpSession(r.value))
-                val v = view
-                val match = v?.let { card.signingPublicKey()?.let { k -> it.key(k) } }
-                when {
-                    v == null -> getString(R.string.card_seen, card.serial, card.pinTriesLeft())
-                    match == null -> getString(R.string.card_wrong_key, card.serial)
-                    else -> getString(R.string.card_ok, card.serial, match.fingerprint, card.pinTriesLeft())
-                }
+                Plugged(CardSerial.of(card.serial), card.serial.toString(), card.signingPublicKey(), card.pinTriesLeft()) to null
             } catch (e: Exception) {
-                getString(R.string.card_error, e.message ?: e.javaClass.simpleName)
+                null to getString(R.string.card_error, e.message ?: e.javaClass.simpleName)
             }
             runOnUiThread {
-                cardText = t
-                render()
+                if (device === dev) {
+                    plugged = read
+                    cardText = problem
+                    render()
+                }
             }
         }
+    }
+
+    private class Plugged(val serial: String?, val shown: String, val publicKey: ByteArray?, val tries: Int)
+
+    private fun cardName(v: SignView, serial: String?, shown: String): String = SavedPins.card(this, serial?.let { v.cardNames[it] }.orEmpty(), serial ?: shown)
+
+    private fun cardLine(v: SignView): String {
+        val p = plugged ?: return cardText ?: getString(R.string.card_plug_in)
+        val name = cardName(v, p.serial, p.shown)
+        val key = p.publicKey?.let { v.key(it) } ?: return getString(R.string.card_wrong_key, name)
+        return getString(R.string.card_ok, name, key.fingerprint, p.tries)
     }
 
     private fun render() {
@@ -212,7 +229,7 @@ class SignActivity : Activity() {
             content.addView(text(getString(R.string.sign_where, repo, Visible.text(v.session, keepNewlines = false), host)))
         }
         if (!step.details) {
-            content.addView(text(cardText ?: getString(R.string.card_plug_in), bold = true))
+            content.addView(text(cardLine(v), bold = true))
             return
         }
         content.addView(text(getString(R.string.sign_when, time(v.signedAt), v.expiresAt)))
@@ -223,22 +240,43 @@ class SignActivity : Activity() {
         if (problem != null) {
             content.addView(text(problem, bold = true))
         }
-        content.addView(text(cardText ?: getString(R.string.card_plug_in), bold = true))
+        content.addView(text(cardLine(v), bold = true))
         if (step.close) {
             content.addView(button(getString(R.string.close), true) { finish() })
             return
         }
+        val canSign = problem == null && device != null
+        val card = plugged
+        val key = card?.publicKey?.let { v.key(it) }
+        val serial = card?.serial?.takeIf { key != null }
+        val name = card?.let { cardName(v, it.serial, it.shown) }.orEmpty()
+        if (key != null) content.addView(text(getString(R.string.card_pin_for, name, key.fingerprint), bold = true))
+        if (card != null && serial != null && SavedPins.vault(this).usable(serial, card.tries)) {
+            content.addView(button(getString(R.string.saved_pin_use, name), canSign) { useSaved(v, serial, name) })
+            content.addView(button(getString(R.string.saved_pin_forget, name), true) {
+                if (!step.form) return@button
+                SavedPins.vault(this).forget(serial)
+                status.text = getString(R.string.saved_pin_forgotten)
+                render()
+            })
+        }
         val field = pinField ?: PinField(this).also { pinField = it }
         content.addView(field)
         if (typing) field.focusInput()
-        val canSign = problem == null && device != null
+        if (serial != null && SavedPins.supported(this)) {
+            content.addView(CheckBox(this).apply {
+                text = getString(R.string.saved_pin_remember, name)
+                isChecked = remember
+                setOnCheckedChangeListener { _, on -> remember = on }
+            })
+        }
         content.addView(button(buttonText(v.entries), canSign) {
             if (!step.form) return@button
             val chars = field.take()
             if (chars.isEmpty()) {
                 status.text = getString(R.string.card_pin_empty)
             } else {
-                confirmAndSign(v, chars)
+                useTyped(v, chars, serial.takeIf { remember })
             }
         })
         content.addView(button(getString(R.string.sign_refuse), true) { refuse(v) })
@@ -261,7 +299,71 @@ class SignActivity : Activity() {
     private fun time(unix: Long): String =
         DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneId.systemDefault()).format(Instant.ofEpochSecond(unix))
 
-    private fun confirmAndSign(v: SignView, pin: CharArray) {
+    private class Secret(val pin: CharArray, val card: String?, val saved: Boolean, val keep: StoredPin?, val note: String?)
+
+    private fun useTyped(v: SignView, pin: CharArray, keepFor: String?) {
+        begin(R.string.confirming)
+        if (keepFor == null) {
+            confirmAndSign(v, Secret(pin, null, false, null, null))
+            return
+        }
+        worker.execute {
+            val secret = try {
+                val padded = PinUnlock.pad(pin)
+                try {
+                    Secret(pin, keepFor, false, SavedPins.vault(this).seal(keepFor, padded, v.cardNames[keepFor].orEmpty()), null)
+                } finally {
+                    padded.fill(0)
+                }
+            } catch (e: Exception) {
+                Secret(pin, null, false, null, getString(R.string.saved_pin_not_kept, e.message ?: e.javaClass.simpleName))
+            }
+            runOnUiThread { confirmAndSign(v, secret) }
+        }
+    }
+
+    private fun useSaved(v: SignView, serial: String, name: String) {
+        if (!step.form || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        pinField?.wipe()
+        val vault = SavedPins.vault(this)
+        val cipher = try {
+            vault.opener(serial)
+        } catch (e: Exception) {
+            status.text = getString(R.string.saved_pin_not_opened, e.message ?: e.javaClass.simpleName)
+            return
+        }
+        if (cipher == null) {
+            status.text = getString(R.string.saved_pin_lost)
+            render()
+            return
+        }
+        begin(R.string.saved_pin_waiting)
+        SavedPins.release(this, name, cipher, opened = { c ->
+            if (!alive) return@release
+            worker.execute {
+                try {
+                    val padded = vault.open(serial, c)
+                    val pin = try {
+                        PinUnlock.unpad(padded)
+                    } finally {
+                        padded.fill(0)
+                    }
+                    runOnUiThread { confirmAndSign(v, Secret(pin, serial, true, null, null)) }
+                } catch (_: PinUnusableException) {
+                    runOnUiThread { done(getString(R.string.saved_pin_lost), false) }
+                } catch (e: Exception) {
+                    runOnUiThread { done(getString(R.string.saved_pin_not_opened, e.message ?: e.javaClass.simpleName), false) }
+                }
+            }
+        }, stopped = { done(getString(R.string.saved_pin_not_opened, it), false) })
+    }
+
+    private fun confirmAndSign(v: SignView, secret: Secret) {
+        val pin = secret.pin
+        if (!alive) {
+            pin.fill('\u0000')
+            return
+        }
         val sig = try {
             ConfirmKey.signature()
         } catch (_: KeyPermanentlyInvalidatedException) {
@@ -269,14 +371,15 @@ class SignActivity : Activity() {
         }
         val pub = ConfirmKey.publicKeyDer()
         if (sig == null || pub == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            pin.fill('\u0000')
-            status.text = getString(R.string.sign_needs_confirm_key)
+            stop(pin, getString(R.string.sign_needs_confirm_key))
             return
         }
-        begin(R.string.confirming)
+        val title = getString(R.string.sign_confirm_title)
+        if (secret.saved) status.text = getString(R.string.saved_pin_confirming)
         val prompt = BiometricPrompt.Builder(this)
-            .setTitle(getString(R.string.sign_confirm_title))
+            .setTitle(if (secret.saved) getString(R.string.second_touch, title) else title)
             .setSubtitle(countText(v.entries))
+            .setDescription(getString(R.string.sign_confirm_text))
             .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.DEVICE_CREDENTIAL)
             .build()
         prompt.authenticate(BiometricPrompt.CryptoObject(sig), CancellationSignal(), mainExecutor, object : BiometricPrompt.AuthenticationCallback() {
@@ -286,7 +389,7 @@ class SignActivity : Activity() {
                     stop(pin, getString(R.string.sign_error, "no confirmation"))
                     return
                 }
-                sign(v, pin, AuthorizedSigner(s, pub))
+                sign(v, secret, AuthorizedSigner(s, pub))
             }
 
             override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
@@ -300,8 +403,9 @@ class SignActivity : Activity() {
         done(msg, false)
     }
 
-    private fun sign(v: SignView, pin: CharArray, confirm: AuthorizedSigner) {
-        val dev = device
+    private fun sign(v: SignView, secret: Secret, confirm: AuthorizedSigner) {
+        val pin = secret.pin
+        val dev = device.takeIf { alive }
         val client = prefs.client()
         if (dev == null || client == null) {
             stop(pin, getString(R.string.card_plug_in))
@@ -309,10 +413,17 @@ class SignActivity : Activity() {
         }
         status.text = getString(R.string.sign_running)
         dev.requestConnection(SmartCardConnection::class.java) { r ->
+            var note = secret.note
             val msg = try {
                 val card = YubiCard(OpenPgpSession(r.value))
+                if (secret.card != null && CardSerial.of(card.serial) != secret.card) throw CardRefusedException(getString(R.string.saved_pin_other_card))
                 val engine = SignEngine(ClientSignApi(client) { alive }, v)
-                val p = engine.run(card, pin, confirm) { p ->
+                if (secret.saved && secret.card != null) {
+                    engine.cardKey(card)
+                    SavedPins.vault(this).using(secret.card, card.pinTriesLeft())
+                }
+                val accepted = { if (secret.card != null) note = SavedPins.accepted(this, secret.card, secret.saved, secret.keep) ?: note }
+                val p = engine.run(card, pin, confirm, accepted) { p ->
                     runOnUiThread { status.text = getString(R.string.sign_progress, p.signed, p.total, p.counter) }
                 }
                 if (p.signed == p.total) {
@@ -325,13 +436,18 @@ class SignActivity : Activity() {
             } catch (e: BadCommitException) {
                 getString(R.string.sign_stopped, e.message ?: "")
             } catch (e: com.yubico.yubikit.core.application.InvalidPinException) {
+                if (secret.saved && secret.card != null) {
+                    SavedPins.vault(this).wrong(secret.card)
+                    note = getString(R.string.saved_pin_wrong)
+                }
                 getString(R.string.sign_wrong_pin, e.attemptsRemaining)
             } catch (e: Exception) {
                 getString(R.string.sign_error, e.message ?: e.javaClass.simpleName)
             } finally {
                 pin.fill('\u0000')
             }
-            runOnUiThread { done(msg, true) }
+            val shown = listOfNotNull(msg, note).joinToString("\n")
+            runOnUiThread { done(shown, true) }
         }
     }
 

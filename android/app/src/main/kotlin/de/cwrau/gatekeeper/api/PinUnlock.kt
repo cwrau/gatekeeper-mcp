@@ -56,6 +56,7 @@ data class PinView(
     val device: String,
     val ssh: SshLogin? = null,
     val aoe: AoeSession? = null,
+    val cardName: String = "",
 ) {
     fun problem(): String? {
         if (ssh != null) return if (entries.isEmpty() && payload.isEmpty()) null else "an SSH login request lists commits"
@@ -121,6 +122,7 @@ data class PinView(
                 device = o.optString("device", ""),
                 ssh = ssh,
                 aoe = AoeSession.parse(o),
+                cardName = o.optString("card_name", ""),
             )
         }
     }
@@ -219,6 +221,16 @@ object PinUnlock {
         } finally {
             if (buf.hasArray()) buf.array().fill(0)
         }
+    }
+
+    fun unpad(padded: ByteArray): CharArray {
+        val n = padded.indexOf(0)
+        require(padded.size == PAD_LEN && n > 0) { "invalid PIN" }
+        val buf = Charsets.UTF_8.decode(ByteBuffer.wrap(padded, 0, n))
+        val out = CharArray(buf.remaining())
+        buf.get(out)
+        if (buf.hasArray()) buf.array().fill('\u0000')
+        return out
     }
 
     fun seal(publicKey: ByteArray, padded: ByteArray, info: ByteArray): Sealed {

@@ -191,12 +191,27 @@ class MainActivity : Activity() {
             for (item in q.items) renderItem(item)
             for (a in q.shownActions) renderAction(a)
         }
+        renderSavedPins()
         content.addView(button(getString(if (prefs.push == null) R.string.push_setup else R.string.push_change)) { setupPush(true) })
         content.addView(button(getString(R.string.forget)) {
             poller.stop()
             prefs.forget()
             enrollmentChanged()
         })
+    }
+
+    private fun renderSavedPins() {
+        val vault = SavedPins.vault(this)
+        val saved = vault.all()
+        if (saved.isEmpty()) return
+        content.addView(text(getString(R.string.saved_pins)))
+        for ((serial, pin) in saved) {
+            content.addView(button(getString(R.string.saved_pin_forget, SavedPins.card(this, pin.name, serial))) {
+                vault.forget(serial)
+                status.text = getString(R.string.saved_pin_forgotten)
+                render()
+            })
+        }
     }
 
     private fun renderItem(item: QueueItem) {

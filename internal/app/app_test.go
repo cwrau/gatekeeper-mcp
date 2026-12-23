@@ -274,6 +274,7 @@ func TestRestartOnlyNamesEverySettingThatNeedsARestart(t *testing.T) {
 		{"listen.web", "approval: 127.0.0.1:2", "approval: 127.0.0.1:9"},
 		{"web.session_idle", "version: 2", "web:\n  session_idle: 5m\nversion: 2"},
 		{"web.session_max", "version: 2", "web:\n  session_max: 2h\nversion: 2"},
+		{"aoe.origin", "version: 2", "aoe:\n  origin: https://aoe.example.com\nversion: 2"},
 		{"listen.admin_socket", "run/admin.sock", "run/other.sock"},
 		{"audit_path", "audit.jsonl", "audit2.jsonl"},
 		{"sessions_path", "sessions.json", "sessions2.json"},

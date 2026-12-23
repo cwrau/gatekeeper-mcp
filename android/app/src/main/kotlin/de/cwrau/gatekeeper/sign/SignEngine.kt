@@ -44,13 +44,14 @@ class SignEngine(private val api: SignApi, private val first: SignView) {
         return key
     }
 
-    fun run(card: Card, pin: CharArray, confirm: RequestSigner, progress: (Progress) -> Unit = {}): Progress {
+    fun run(card: Card, pin: CharArray, confirm: RequestSigner, pinAccepted: () -> Unit = {}, progress: (Progress) -> Unit = {}): Progress {
         val key = cardKey(card)
         try {
             card.verifyPin(pin)
         } finally {
             pin.fill('\u0000')
         }
+        pinAccepted()
         val batch = Batch(first.start, first.entries)
         val fpr = key.fingerprintBytes
         val hashed = PgpSig.hashed(fpr, first.signedAt)

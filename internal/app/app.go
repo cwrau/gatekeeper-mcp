@@ -273,6 +273,7 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	a.devices = devices.New(devices.Options{
 		Store: a.sessions, Relay: a.deviceRelay, Origin: cfg.Web.Origin, Audit: al, Push: push,
 		ClientIPHeader: cfg.Approval.ClientIPHeader, Phone: phone, Approvals: a.mgr, PIN: pin, AoE: a.aoeSessions(cfg),
+		CardNames: func() map[string]string { return a.policy().Signing.CardNames },
 	})
 	defer a.devices.Stop()
 	defer phone.Stop()
@@ -692,6 +693,7 @@ func restartOnly(prev, next *policy.Config) []string {
 		{"web.origin", prev.Web.Origin != next.Web.Origin},
 		{"web.session_idle", prev.Web.SessionIdle != next.Web.SessionIdle},
 		{"web.session_max", prev.Web.SessionMax != next.Web.SessionMax},
+		{"aoe.origin", prev.AoE.Origin != next.AoE.Origin},
 		{"listen.admin_socket", prev.Listen.AdminSocket != next.Listen.AdminSocket},
 		{"listen.hosts", prev.Listen.Hosts != next.Listen.Hosts},
 		{"audit_path", prev.AuditPath != next.AuditPath},

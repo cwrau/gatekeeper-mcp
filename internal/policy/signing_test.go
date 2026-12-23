@@ -1,7 +1,9 @@
 package policy
 
 import (
+	"maps"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -27,6 +29,25 @@ func TestSigningExplicit(t *testing.T) {
 	s := c.Signing
 	if len(s.CardKeys) != 2 || s.PhoneTimeout != 9*time.Minute {
 		t.Fatalf("signing settings %+v", s)
+	}
+}
+
+func TestSigningCardNames(t *testing.T) {
+	keys := "signing:\n  card_keys:\n    - 3617E57AA4B7CD3637A93DCD80EC99A7F9B1BBF7\n"
+	c := load(t, relayCfg(keys+"  card_names:\n    1234567: work\n    00bc614e: personal card\n    01234560: spare\n"))
+	want := map[string]string{"01234567": "work", "00BC614E": "personal card", "01234560": "spare"}
+	if !maps.Equal(c.Signing.CardNames, want) {
+		t.Fatalf("card names %v", c.Signing.CardNames)
+	}
+	for name, block := range map[string]string{
+		"no keys":    "signing:\n  card_names:\n    12345678: work\n",
+		"serial":     keys + "  card_names:\n    D2760001240103040006123456780000: work\n",
+		"twice":      keys + "  card_names:\n    1234567: work\n    01234567: home\n",
+		"empty name": keys + "  card_names:\n    12345678: ''\n",
+		"hidden":     keys + "  card_names:\n    12345678: \"wo\\u202erk\"\n",
+		"long":       keys + "  card_names:\n    12345678: " + strings.Repeat("a", 33) + "\n",
+	} {
+		t.Run(name, func(t *testing.T) { loadErr(t, relayCfg(block), "signing.card_names") })
 	}
 }
 

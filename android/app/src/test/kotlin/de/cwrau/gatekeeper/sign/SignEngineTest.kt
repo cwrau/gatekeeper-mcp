@@ -24,8 +24,10 @@ class SignEngineTest {
 
         override fun signingPublicKey() = publicKey
         override fun pinTriesLeft() = tries
+        var wrong = false
         override fun verifyPin(pin: CharArray) {
             pins.add(String(pin))
+            if (wrong) throw IllegalStateException("wrong PIN")
         }
 
         override fun sign(digest: ByteArray): ByteArray {
@@ -83,6 +85,26 @@ class SignEngineTest {
         assertEquals(listOf("pä$€"), card.pins)
         assertTrue(pin.all { it == '\u0000' })
         assertEquals(listOf(0 to Confirm, 1 to null, 2 to null), s.answers)
+    }
+
+    @Test
+    fun tellsOnceThatTheCardAcceptedThePin() {
+        val card = FakeCard(Ed25519Sign.KeyPair.newKeyPair())
+        val s = Server(card, chain(2)) { i, parent -> payload(parent, "commit $i\n") }
+        val at = ArrayList<Pair<Int, Int>>()
+        SignEngine(s, s.view(0)!!).run(card, "1".toCharArray(), Confirm, pinAccepted = { at.add(card.pins.size to card.signatures) })
+        assertEquals(listOf(1 to 0), at)
+    }
+
+    @Test
+    fun aRefusedPinIsNotReportedAsAccepted() {
+        val card = FakeCard(Ed25519Sign.KeyPair.newKeyPair()).apply { wrong = true }
+        val s = Server(card, chain(1)) { i, parent -> payload(parent, "commit $i\n") }
+        var accepted = false
+        val pin = "1".toCharArray()
+        assertThrows(IllegalStateException::class.java) { SignEngine(s, s.view(0)!!).run(card, pin, Confirm, pinAccepted = { accepted = true }) }
+        assertTrue(!accepted && pin.all { it == '\u0000' })
+        assertEquals(0, card.signatures)
     }
 
     @Test

@@ -52,6 +52,7 @@ data class SignView(
     val signed: Int,
     val device: String,
     val aoe: AoeSession? = null,
+    val cardNames: Map<String, String> = emptyMap(),
 ) {
     fun key(publicKey: ByteArray): CardKey? = keys.firstOrNull { it.publicKey.contentEquals(publicKey) }
 
@@ -126,6 +127,7 @@ data class SignView(
                 signed = o.getInt("signed"),
                 device = o.optString("device", ""),
                 aoe = AoeSession.parse(o),
+                cardNames = o.optJSONObject("card_names")?.let { n -> n.keys().asSequence().associateWith { n.optString(it, "") } } ?: emptyMap(),
             )
         }
     }

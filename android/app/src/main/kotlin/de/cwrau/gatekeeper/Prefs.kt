@@ -7,7 +7,7 @@ import de.cwrau.gatekeeper.api.HttpTransport
 import de.cwrau.gatekeeper.api.PushKeys
 import java.util.Base64
 
-class Prefs(context: Context) {
+class Prefs(private val context: Context) {
     private val p: SharedPreferences = context.getSharedPreferences("gatekeeper", Context.MODE_PRIVATE)
 
     val enrolled: Boolean get() = p.getString(SERVER_KEY, null) != null && KeystoreSigner.load() != null
@@ -31,6 +31,7 @@ class Prefs(context: Context) {
         p.edit().remove(ORIGIN).remove(NAME).remove(SERVER_KEY).remove(NOTIFIED).apply()
         KeystoreSigner.delete()
         ConfirmKey.delete()
+        SavedPins.vault(context).forgetAll()
     }
 
     fun client(transport: HttpTransport = HttpTransport()): Client? {

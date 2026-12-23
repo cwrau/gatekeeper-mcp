@@ -14,13 +14,17 @@ import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import de.cwrau.gatekeeper.api.ApiException
 import de.cwrau.gatekeeper.api.PinUnlock
 import de.cwrau.gatekeeper.api.PinView
+import de.cwrau.gatekeeper.sign.CardSerial
 import de.cwrau.gatekeeper.sign.Pin
+import de.cwrau.gatekeeper.sign.PinUnusableException
+import de.cwrau.gatekeeper.sign.StoredPin
 import de.cwrau.gatekeeper.sign.Visible
 import java.io.IOException
 import java.net.URI
@@ -40,6 +44,7 @@ class PinActivity : Activity() {
     private var pinKey: ByteArray? = null
     private var blocked: String? = null
     private var pinField: PinField? = null
+    private var remember = false
     private lateinit var scroll: ScrollView
     private val step = Step()
     @Volatile private var alive = true
@@ -161,6 +166,7 @@ class PinActivity : Activity() {
     }
 
     private fun render() {
+        val typing = pinField?.hasFocus() == true
         content.removeAllViews()
         val v = view
         if (v == null) {
@@ -202,21 +208,46 @@ class PinActivity : Activity() {
             content.addView(button(getString(R.string.close), true) { finish() })
             return
         }
+        val ready = blocked == null && !expired
+        val card = card(v)
+        content.addView(text(getString(R.string.card_pin_for, card, v.fingerprint), bold = true))
+        val serial = CardSerial.of(v.serial)
+        if (serial != null && SavedPins.vault(this).usable(serial, v.triesLeft)) {
+            content.addView(button(getString(R.string.saved_pin_use, card), ready) { useSaved(v, serial) })
+            content.addView(button(getString(R.string.saved_pin_forget, card), true) {
+                if (!step.form) return@button
+                SavedPins.vault(this).forget(serial)
+                status.text = getString(R.string.saved_pin_forgotten)
+                render()
+            })
+        }
         val field = pinField ?: PinField(this).also { pinField = it }
         content.addView(field)
-        content.addView(button(getString(R.string.pin_send), blocked == null && !expired) {
+        if (typing) field.focusInput()
+        if (serial != null && SavedPins.supported(this)) {
+            content.addView(CheckBox(this).apply {
+                text = getString(R.string.saved_pin_remember, card)
+                isChecked = remember
+                setOnCheckedChangeListener { _, on -> remember = on }
+            })
+        }
+        content.addView(button(getString(R.string.pin_send), ready) {
             if (!step.form) return@button
             val chars = field.take()
             if (chars.isEmpty()) {
                 status.text = getString(R.string.card_pin_empty)
             } else {
-                confirmAndSend(v, chars)
+                useTyped(v, chars, serial.takeIf { remember })
             }
         })
         content.addView(button(getString(R.string.sign_refuse), true) { refuse(v) })
     }
 
-    private fun confirmAndSend(v: PinView, chars: CharArray) {
+    private fun card(v: PinView): String = SavedPins.card(this, v.cardName, v.serial)
+
+    private class Secret(val padded: ByteArray, val saved: String?, val keep: StoredPin?, val note: String?)
+
+    private fun useTyped(v: PinView, chars: CharArray, keepFor: String?) {
         val padded = try {
             PinUnlock.pad(chars)
         } catch (e: IllegalArgumentException) {
@@ -224,6 +255,58 @@ class PinActivity : Activity() {
             return
         } finally {
             chars.fill('\u0000')
+        }
+        begin(R.string.confirming)
+        if (keepFor == null) {
+            confirmAndSend(v, Secret(padded, null, null, null))
+            return
+        }
+        worker.execute {
+            val secret = try {
+                Secret(padded, null, SavedPins.vault(this).seal(keepFor, padded, v.cardName), null)
+            } catch (e: Exception) {
+                Secret(padded, null, null, getString(R.string.saved_pin_not_kept, e.message ?: e.javaClass.simpleName))
+            }
+            runOnUiThread { confirmAndSend(v, secret) }
+        }
+    }
+
+    private fun useSaved(v: PinView, serial: String) {
+        if (!step.form || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        pinField?.wipe()
+        val vault = SavedPins.vault(this)
+        val cipher = try {
+            vault.opener(serial)
+        } catch (e: Exception) {
+            status.text = getString(R.string.saved_pin_not_opened, e.message ?: e.javaClass.simpleName)
+            return
+        }
+        if (cipher == null) {
+            status.text = getString(R.string.saved_pin_lost)
+            render()
+            return
+        }
+        begin(R.string.saved_pin_waiting)
+        SavedPins.release(this, card(v), cipher, opened = { c ->
+            if (!alive) return@release
+            worker.execute {
+                try {
+                    val padded = vault.open(serial, c)
+                    runOnUiThread { confirmAndSend(v, Secret(padded, serial, null, null)) }
+                } catch (_: PinUnusableException) {
+                    runOnUiThread { done(getString(R.string.saved_pin_lost), false) }
+                } catch (e: Exception) {
+                    runOnUiThread { done(getString(R.string.saved_pin_not_opened, e.message ?: e.javaClass.simpleName), false) }
+                }
+            }
+        }, stopped = { done(getString(R.string.saved_pin_not_opened, it), false) })
+    }
+
+    private fun confirmAndSend(v: PinView, secret: Secret) {
+        val padded = secret.padded
+        if (!alive) {
+            padded.fill(0)
+            return
         }
         val sig = try {
             ConfirmKey.signature()
@@ -233,13 +316,15 @@ class PinActivity : Activity() {
         val pub = ConfirmKey.publicKeyDer()
         if (sig == null || pub == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             padded.fill(0)
-            status.text = getString(R.string.pin_needs_confirm_key)
+            done(getString(R.string.pin_needs_confirm_key), false)
             return
         }
-        begin(R.string.confirming)
+        val title = getString(R.string.pin_confirm_title)
+        if (secret.saved != null) status.text = getString(R.string.saved_pin_confirming)
         val prompt = BiometricPrompt.Builder(this)
-            .setTitle(getString(R.string.pin_confirm_title))
-            .setSubtitle(getString(R.string.pin_confirm_subtitle, v.serial))
+            .setTitle(if (secret.saved == null) title else getString(R.string.second_touch, title))
+            .setSubtitle(card(v))
+            .setDescription(getString(R.string.pin_confirm_text))
             .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.DEVICE_CREDENTIAL)
             .build()
         prompt.authenticate(BiometricPrompt.CryptoObject(sig), CancellationSignal(), mainExecutor, object : BiometricPrompt.AuthenticationCallback() {
@@ -250,7 +335,7 @@ class PinActivity : Activity() {
                     done(getString(R.string.pin_error, "no confirmation"), false)
                     return
                 }
-                send(v, padded, AuthorizedSigner(s, pub))
+                send(v, secret, AuthorizedSigner(s, pub))
             }
 
             override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
@@ -260,7 +345,12 @@ class PinActivity : Activity() {
         })
     }
 
-    private fun send(v: PinView, padded: ByteArray, by: AuthorizedSigner) {
+    private fun send(v: PinView, secret: Secret, by: AuthorizedSigner) {
+        val padded = secret.padded
+        if (!alive) {
+            padded.fill(0)
+            return
+        }
         val client = prefs.client()
         val key = pinKey
         val device = prefs.name
@@ -277,9 +367,10 @@ class PinActivity : Activity() {
                 } finally {
                     padded.fill(0)
                 }
+                secret.saved?.let { SavedPins.vault(this).using(it, v.triesLeft) }
                 client.answerPin(v.id, sealed, by)
                 runOnUiThread { delivered(v.id) }
-                outcome(client, v.id)
+                outcome(client, v.id, secret)
             } catch (e: ApiException) {
                 when (e.status) {
                     404 -> getString(R.string.pin_gone) to true
@@ -294,7 +385,19 @@ class PinActivity : Activity() {
         }
     }
 
-    private fun outcome(client: de.cwrau.gatekeeper.api.Client, reqId: String): Pair<String, Boolean> {
+    private fun accepted(v: PinView, secret: Secret): String {
+        val note = SavedPins.accepted(this, secret.saved ?: v.serial, secret.saved != null, secret.keep) ?: secret.note
+        return listOfNotNull(getString(R.string.pin_unlocked), note).joinToString("\n")
+    }
+
+    private fun wrong(v: PinView, secret: Secret): String {
+        val msg = v.triesAfter?.let { getString(R.string.pin_wrong, it) } ?: getString(R.string.pin_wrong_unknown)
+        val saved = secret.saved ?: return msg
+        SavedPins.vault(this).wrong(saved)
+        return msg + "\n" + getString(R.string.saved_pin_wrong)
+    }
+
+    private fun outcome(client: de.cwrau.gatekeeper.api.Client, reqId: String, secret: Secret): Pair<String, Boolean> {
         val until = System.currentTimeMillis() + RESULT_WAIT_MS
         while (alive && System.currentTimeMillis() < until) {
             val v = try {
@@ -310,8 +413,8 @@ class PinActivity : Activity() {
                 continue
             }
             when (v.state) {
-                PinUnlock.STATE_UNLOCKED -> return getString(R.string.pin_unlocked) to true
-                PinUnlock.STATE_WRONG_PIN -> return (v.triesAfter?.let { getString(R.string.pin_wrong, it) } ?: getString(R.string.pin_wrong_unknown)) to true
+                PinUnlock.STATE_UNLOCKED -> return accepted(v, secret) to true
+                PinUnlock.STATE_WRONG_PIN -> return wrong(v, secret) to true
                 PinUnlock.STATE_DELIVERED -> Thread.sleep(POLL_MS)
                 else -> return getString(R.string.pin_failed, v.state) to true
             }

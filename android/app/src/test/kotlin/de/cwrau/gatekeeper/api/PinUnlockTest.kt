@@ -8,6 +8,7 @@ import com.google.crypto.tink.hybrid.HpkePrivateKey
 import com.google.crypto.tink.hybrid.HpkePublicKey
 import com.google.crypto.tink.util.Bytes
 import com.google.crypto.tink.util.SecretBytes
+import de.cwrau.gatekeeper.sign.SignView
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
@@ -141,6 +142,17 @@ class PinUnlockTest {
         assertEquals("Fix the build", PinView.parse(viewJson().put("aoe_session", s)).aoe?.name)
         assertEquals("Fix the build", PinView.parse(sshJson().put("aoe_session", s)).aoe?.name)
         assertNull(PinView.parse(sshJson()).aoe)
+    }
+
+    @Test
+    fun namesTheCard() {
+        assertEquals("work card", PinView.parse(viewJson().put("card_name", "work card")).cardName)
+        assertEquals("", PinView.parse(sshJson()).cardName)
+        val sign = JSONObject()
+            .put("id", "0123456789ab").put("expires_at", "2026-12-17T22:15:29Z").put("signed_at", 1).put("keys", JSONArray())
+            .put("start", 0).put("entries", JSONArray()).put("accepted", false).put("signed", 0)
+        assertEquals(emptyMap<String, String>(), SignView.parse(sign).cardNames)
+        assertEquals(mapOf("12345678" to "work card"), SignView.parse(sign.put("card_names", JSONObject().put("12345678", "work card"))).cardNames)
     }
 
     @Test

@@ -122,9 +122,8 @@
     <string name="sign_nothing_waiting">Nothing waits for a signature in this request right now.</string>
     <string name="sign_needs_confirm_key">This phone has no confirmation key. Enroll it again (gatekeeper device add) to sign on the phone; it needs Android 11 or newer and a screen lock.</string>
     <string name="card_reading">Reading the card…</string>
-    <string name="card_seen">Card %1$d, PIN tries left: %2$d.</string>
-    <string name="card_wrong_key">The card (serial %1$d) does not hold a signing key gatekeeper accepts. Plug in the right card.</string>
-    <string name="card_ok">Card %1$d, signing key %2$s, PIN tries left: %3$d.</string>
+    <string name="card_wrong_key">Plugged in: %1$s. It does not hold a signing key gatekeeper accepts. Plug in the right card.</string>
+    <string name="card_ok">Plugged in: %1$s, signing key %2$s, PIN tries left: %3$d.</string>
     <string name="card_error">Could not read the card: %1$s</string>
     <string name="card_plug_in">Plug the card into the phone and allow the USB access.</string>
     <string name="card_pin">Card PIN</string>
@@ -162,7 +161,6 @@
     <string name="pin_ssh_refused">Refused. The SSH login fails on the computer.</string>
     <string name="pin_send">Send the PIN to the laptop</string>
     <string name="pin_confirm_title">Confirm sending the card PIN</string>
-    <string name="pin_confirm_subtitle">Card %1$s</string>
     <string name="pin_not_confirmed">Not confirmed: %1$s</string>
     <string name="pin_sending">Sending the sealed PIN…</string>
     <string name="pin_delivered">Delivered. Waiting for the laptop to use it…</string>
@@ -180,4 +178,25 @@
     <string name="pin_answered_elsewhere">This PIN request was already answered.</string>
     <string name="pin_seal_refused">Gatekeeper could not open the sealed PIN; the request ended. Nothing was sent to the card.</string>
     <string name="pin_error">PIN request failed: %1$s</string>
+    <string name="card_named">%1$s (card %2$s)</string>
+    <string name="card_unnamed">card %1$s</string>
+    <string name="card_pin_for">PIN for: %1$s\nKey %2$s</string>
+    <string name="saved_pin_use">Use the saved PIN of %1$s</string>
+    <string name="saved_pin_remember">Remember this PIN for %1$s if it works. Only your fingerprint opens it.</string>
+    <string name="saved_pin_forget">Forget the saved PIN of %1$s</string>
+    <string name="saved_pins">Saved card PINs. Each opens only with your fingerprint.</string>
+    <string name="saved_pin_forgotten">Saved PIN deleted.</string>
+    <string name="saved_pin_release_title">Touch 1 of 2: open the saved PIN</string>
+    <string name="saved_pin_release_text">This only opens the PIN saved in this app. Nothing is sent or signed yet.</string>
+    <string name="saved_pin_waiting">Touch 1 of 2: open the saved PIN with your fingerprint…</string>
+    <string name="saved_pin_confirming">Touch 2 of 2: confirm the request…</string>
+    <string name="saved_pin_not_opened">The saved PIN was not opened: %1$s</string>
+    <string name="saved_pin_lost">The saved PIN cannot be opened any more, for example because the fingerprints on this phone changed. It was deleted. Type the PIN.</string>
+    <string name="saved_pin_kept">The PIN is saved on this phone.</string>
+    <string name="saved_pin_not_kept">The PIN could not be saved: %1$s</string>
+    <string name="saved_pin_other_card">another card is plugged in than the one this PIN is for; the PIN was not tried</string>
+    <string name="saved_pin_wrong">The saved PIN was deleted.</string>
+    <string name="second_touch">Touch 2 of 2: %1$s</string>
+    <string name="pin_confirm_text">This sends the PIN to the laptop and unlocks the card there.</string>
+    <string name="sign_confirm_text">This gives the PIN to the card in the phone and signs.</string>
 </resources>

@@ -47,6 +47,7 @@ type PINView struct {
 	pinremote.View
 
 	AoESession *aoe.Session `json:"aoe_session,omitempty"`
+	CardName   string       `json:"card_name,omitempty"`
 }
 
 type PINAnswerRequest struct {
@@ -116,7 +117,7 @@ func (s *Service) servePINGet(w http.ResponseWriter, r *http.Request, d session.
 	if v.SSH != nil {
 		name = v.SSH.Caller
 	}
-	s.writeSigned(w, r, http.StatusOK, PINView{View: v, AoESession: s.o.AoE.Find(name)})
+	s.writeSigned(w, r, http.StatusOK, PINView{View: v, AoESession: s.o.AoE.Find(name), CardName: s.cardNames()[v.Serial]})
 }
 
 func (s *Service) servePINAnswer(w http.ResponseWriter, r *http.Request, c caller, id string) {

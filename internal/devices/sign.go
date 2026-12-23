@@ -34,7 +34,15 @@ type SignAnswerRequest struct {
 type SignView struct {
 	phonesign.View
 
-	AoESession *aoe.Session `json:"aoe_session,omitempty"`
+	AoESession *aoe.Session      `json:"aoe_session,omitempty"`
+	CardNames  map[string]string `json:"card_names,omitempty"`
+}
+
+func (s *Service) cardNames() map[string]string {
+	if s.o.CardNames == nil {
+		return nil
+	}
+	return s.o.CardNames()
 }
 
 type RefuseRequest struct {
@@ -86,7 +94,7 @@ func (s *Service) serveSignGet(w http.ResponseWriter, r *http.Request, d session
 		s.fail(w, r, http.StatusConflict, phonesign.ErrOtherDevice.Error())
 		return
 	}
-	s.writeSigned(w, r, http.StatusOK, SignView{View: v, AoESession: s.o.AoE.Find(v.Session)})
+	s.writeSigned(w, r, http.StatusOK, SignView{View: v, AoESession: s.o.AoE.Find(v.Session), CardNames: s.cardNames()})
 }
 
 func validFingerprint(s string) bool {
