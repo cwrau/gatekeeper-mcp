@@ -249,7 +249,13 @@ func TestOpenWithoutSocketSignerOrRoom(t *testing.T) {
 	s := NewServer(NewHandles())
 	done := make(chan error, 1)
 	go func() { done <- s.Serve(ln) }()
-	defer func() { _ = ln.Close(); s.Close(); <-done }()
+	defer func() {
+		_ = ln.Close()
+		s.Close()
+		if err := <-done; err != nil {
+			t.Errorf("serve: %v", err)
+		}
+	}()
 	if _, _, ok := Open(nil, openEnv(sock2)); ok {
 		t.Fatal("opened on a server without a signer")
 	}

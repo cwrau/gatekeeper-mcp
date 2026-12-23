@@ -70,7 +70,13 @@ func newRig(t *testing.T, wrapper bool, answer pinunlock.SignAnswer) *sessionRig
 	srv.SetSigner(r.d, time.Minute)
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(ln) }()
-	t.Cleanup(func() { _ = ln.Close(); srv.Close(); <-done })
+	t.Cleanup(func() {
+		_ = ln.Close()
+		srv.Close()
+		if err := <-done; err != nil {
+			t.Errorf("serve: %v", err)
+		}
+	})
 	return r
 }
 
