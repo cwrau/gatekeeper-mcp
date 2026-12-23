@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -24,6 +25,7 @@ type fakeOAuth struct {
 	unauthorized atomic.Int32
 	targets      []OAuthTarget
 	rejected     []string
+	scopeAsked   []string
 }
 
 func (f *fakeOAuth) Token(_ context.Context, t OAuthTarget) (string, error) {
@@ -55,6 +57,23 @@ func (f *fakeOAuth) Rejected(_ context.Context, _ OAuthTarget, used string) erro
 	f.token, f.login = "", true
 	return errLogin
 }
+
+var errScope = errors.New("upstream up needs a login with more permissions; the user was notified")
+
+func (f *fakeOAuth) InsufficientScope(_ context.Context, _ OAuthTarget, used, challenge string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.scopeAsked = append(f.scopeAsked, used+"|"+challenge)
+	if !strings.Contains(challenge, "insufficient_scope") {
+		return notOAuthErr{}
+	}
+	return errScope
+}
+
+type notOAuthErr struct{}
+
+func (notOAuthErr) Error() string  { return "not OAuth" }
+func (notOAuthErr) NotOAuth() bool { return true }
 
 func (f *fakeOAuth) set(token, fresh string, login bool) {
 	f.mu.Lock()

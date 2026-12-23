@@ -215,10 +215,10 @@ func TestSessionLifetimeDefaultsAndHardMaximum(t *testing.T) {
 }
 
 func TestCallResponseCarriesTheApprovalDeadline(t *testing.T) {
-	e := newEnv(t, func(o *Options) { o.ApprovalTimeout = func() time.Duration { return 5 * time.Minute } })
+	e := newEnv(t, func(o *Options) { o.ApprovalTimeout = func() time.Duration { return 20 * time.Minute } })
 	sid := e.newSession(&e.signer)
 	rec := e.submit(&e.signer, sid, "git_commit", hostproto.CommitArgs{RepoID: repoID})
-	if got := decode[hostproto.CallResponse](t, rec).DeadlineSeconds; got != 7*60 {
+	if got := decode[hostproto.CallResponse](t, rec).DeadlineSeconds; got != 22*60 {
 		t.Fatalf("deadline = %d", got)
 	}
 	e2 := newEnv(t, nil)

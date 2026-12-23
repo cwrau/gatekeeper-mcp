@@ -78,6 +78,10 @@ type OAuthFlow interface {
 	IsLogin(actionID string) bool
 	Start(ctx context.Context, actionID string) (authURL, cookie string, err error)
 	Callback(ctx context.Context, query url.Values, cookie string) (oauth.Result, error)
+	Logins() ([]oauth.Login, error)
+	Relogin(loginID string) (actionID string, err error)
+	MissingScopes(actionID string) []string
+	Deny(actionID string) bool
 }
 
 type webSession struct {
@@ -306,6 +310,14 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, p string) {
 	case s.cfg.OAuth != nil && strings.HasPrefix(p, "/act/") && strings.HasSuffix(p, "/login") &&
 		validApprovalID(strings.TrimSuffix(p[len("/act/"):], "/login")) && post:
 		s.serveOAuthStart(w, r, strings.TrimSuffix(p[len("/act/"):], "/login"))
+	case s.cfg.OAuth != nil && strings.HasPrefix(p, "/act/") && strings.HasSuffix(p, "/cancel") &&
+		validApprovalID(strings.TrimSuffix(p[len("/act/"):], "/cancel")) && post:
+		s.serveOAuthCancel(w, r, strings.TrimSuffix(p[len("/act/"):], "/cancel"))
+	case s.cfg.OAuth != nil && p == loginsPath && get:
+		s.serveLogins(w, r)
+	case s.cfg.OAuth != nil && strings.HasPrefix(p, loginsPath+"/") && strings.HasSuffix(p, "/login") &&
+		oauth.ValidLoginID(strings.TrimSuffix(p[len(loginsPath)+1:], "/login")) && post:
+		s.serveRelogin(w, r, strings.TrimSuffix(p[len(loginsPath)+1:], "/login"))
 	case s.cfg.OAuth != nil && p == oauth.ClientDocumentPath && get:
 		respond(w, http.StatusOK, "application/json", s.cfg.OAuth.ClientDocument(), false)
 	case s.cfg.OAuth != nil && p == oauth.CallbackPath && get:

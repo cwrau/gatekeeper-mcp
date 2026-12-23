@@ -31,6 +31,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/cwrau/gatekeeper-mcp/internal/actions"
 	"github.com/cwrau/gatekeeper-mcp/internal/approval"
 	"github.com/cwrau/gatekeeper-mcp/internal/forge"
 	"github.com/cwrau/gatekeeper-mcp/internal/gate"
@@ -85,6 +86,8 @@ type Deps struct {
 
 	DiffStoreBytes func(host string) int64
 	MaxDiffBytes   func(host string) int64
+
+	LoginWait func(ctx context.Context, actionID string) (actions.Outcome, error)
 }
 
 type CommitInput struct {

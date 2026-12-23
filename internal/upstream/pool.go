@@ -146,16 +146,6 @@ type entry struct {
 	auth    authState
 }
 
-type authError struct{ err error }
-
-func (a authError) Error() string { return a.err.Error() }
-func (a authError) Unwrap() error { return a.err }
-
-func IsAuthError(err error) bool {
-	_, ok := errors.AsType[authError](err)
-	return ok
-}
-
 func (p *Pool) get(session, name string, d Def) (*entry, error) {
 	k := key{session, name, d.Hash()}
 	if !p.active(session) {
@@ -272,7 +262,7 @@ func (p *Pool) httpClient(e *entry, g *sizeGuard) *http.Client {
 	}
 	var rt http.RoundTripper = headerRT{base: base, scheme: scheme, host: host, headers: d.Headers, guard: g}
 	if p.o.OAuth != nil && d.AuthMode() != AuthNone {
-		rt = oauthRT{base: rt, o: p.o.OAuth, target: d.oauthTarget(e.k.name), state: &e.auth}
+		rt = oauthRT{base: rt, o: p.o.OAuth, target: d.OAuthTarget(e.k.name), state: &e.auth}
 	}
 	return &http.Client{
 		Transport: rt,
@@ -424,7 +414,7 @@ func (e *entry) ensure(ctx context.Context) (cs *mcp.ClientSession, g *sizeGuard
 				return nil, nil, nil, ErrCapacity
 			}
 		}
-		_ = e.auth.take()
+		_, _ = e.auth.take()
 		guard := &sizeGuard{}
 		tr, cmd, derr := e.p.dial(e, guard)
 		if derr != nil {
@@ -460,9 +450,10 @@ func (e *entry) ensure(ctx context.Context) (cs *mcp.ClientSession, g *sizeGuard
 			if stdio {
 				e.p.releaseProc(grp)
 			}
-			if aerr := e.auth.take(); aerr != nil {
+			if aerr, ok := e.auth.take(); ok {
 				slog.Info("upstream needs its OAuth login", "session_id", e.k.session, "upstream", e.k.name)
-				return nil, nil, nil, authError{aerr}
+				aerr.unsent = true
+				return nil, nil, nil, aerr
 			}
 			e.backoffLocked(now)
 			slog.Warn("upstream connect failed", "session_id", e.k.session, "upstream", e.k.name)
@@ -493,18 +484,19 @@ func (e *entry) backoffLocked(now time.Time) {
 // fail drops the connection after a transport error so the next call redials.
 func (e *entry) fail(ctx context.Context, cs *mcp.ClientSession, g *sizeGuard, call *authState) error {
 	oversized := g.tripped.Load()
-	aerr := call.take()
-	if aerr == nil {
-		aerr = e.auth.take()
+	aerr, refused := call.take()
+	if !refused {
+		aerr, refused = e.auth.take()
+		aerr.unsent = false
 	}
-	if !oversized && aerr == nil && ctx.Err() != nil {
+	if !oversized && !refused && ctx.Err() != nil {
 		return canceled(ctx)
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.cs == cs {
+	if e.cs == cs && (oversized || !aerr.scope || e.inflight <= 1) {
 		e.closeLocked()
-		if !oversized && aerr == nil {
+		if !oversized && !refused {
 			e.backoffLocked(e.p.o.Now())
 		}
 	}
@@ -512,8 +504,8 @@ func (e *entry) fail(ctx context.Context, cs *mcp.ClientSession, g *sizeGuard, c
 		slog.Warn("upstream message larger than the limit", "session_id", e.k.session, "upstream", e.k.name, "limit_bytes", maxMessageBytes)
 		return ErrResultTooLarge
 	}
-	if aerr != nil {
-		return authError{aerr}
+	if refused {
+		return aerr
 	}
 	return ErrUnavailable
 }
@@ -615,7 +607,7 @@ func (p *Pool) Call(ctx context.Context, sessionID, name string, d Def, tool str
 	}
 	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: arguments})
 	if err != nil {
-		if rpcErr, ok := errors.AsType[*jsonrpc.Error](err); ok {
+		if rpcErr, ok := errors.AsType[*jsonrpc.Error](err); ok && !call.refused() {
 			return nil, fmt.Errorf("upstream rejected the call: code %d", rpcErr.Code)
 		}
 		return nil, e.fail(ctx, cs, g, call)

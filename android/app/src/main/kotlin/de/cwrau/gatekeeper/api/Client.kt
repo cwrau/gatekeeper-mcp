@@ -323,6 +323,15 @@ class Client(
         return signedCall("POST", "/device/v1/approvals/${item.id}/${if (approve) "approve" else "deny"}", body, requireKey(), by).getString("status")
     }
 
+    fun logins(): List<LoginItem> = Logins.parse(signedCall("GET", "/device/v1/oauth", null, requireKey()))
+
+    fun loginAgain(id: String, by: RequestSigner): String {
+        require(Logins.ID.matches(id)) { "invalid id" }
+        val action = signedCall("POST", "/device/v1/oauth/$id/login", JSONObject(), requireKey(), by).getString("action_id")
+        require(Approvals.ID.matches(action)) { "invalid action" }
+        return action
+    }
+
     companion object {
         fun parseQueue(o: JSONObject): Queue {
             val arr: JSONArray = o.getJSONArray("browser_logins")

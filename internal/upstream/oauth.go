@@ -27,7 +27,10 @@ type OAuth interface {
 	Token(ctx context.Context, t OAuthTarget) (string, error)
 	Unauthorized(ctx context.Context, t OAuthTarget, used, wwwAuthenticate string) (string, error)
 	Rejected(ctx context.Context, t OAuthTarget, used string) error
+	InsufficientScope(ctx context.Context, t OAuthTarget, used, wwwAuthenticate string) error
 }
+
+var ErrLoginChanged = errors.New("the upstream's login changed during the call; retry")
 
 type ToolWatcher interface {
 	UpstreamChanged(sessionID, name string)
@@ -41,7 +44,7 @@ type ToolCache interface {
 
 var errNoReplay = errors.New("request cannot be retried")
 
-func (d Def) oauthTarget(name string) OAuthTarget {
+func (d Def) OAuthTarget(name string) OAuthTarget {
 	t := OAuthTarget{Name: name, URL: d.URL, Required: d.AuthMode() == AuthOAuth}
 	if d.OAuth != nil {
 		t.ClientID, t.ClientSecret, t.Scope = d.OAuth.ClientID, d.OAuth.ClientSecret, d.OAuth.Scope
@@ -51,21 +54,46 @@ func (d Def) oauthTarget(name string) OAuthTarget {
 
 type authState struct {
 	mu  sync.Mutex
-	err error
+	err authError
 }
 
-func (a *authState) set(err error) {
+type authError struct {
+	err    error
+	unsent bool
+	scope  bool
+}
+
+func (a authError) Error() string { return a.err.Error() }
+func (a authError) Unwrap() error { return a.err }
+
+func IsAuthError(err error) bool {
+	_, ok := errors.AsType[authError](err)
+	return ok
+}
+
+func RefusedBeforeRunning(err error) bool {
+	a, ok := errors.AsType[authError](err)
+	return ok && a.unsent
+}
+
+func (a *authState) set(r *http.Request, err error, scope bool) {
 	a.mu.Lock()
-	a.err = err
+	a.err = authError{err: err, unsent: r.Method == http.MethodPost, scope: scope}
 	a.mu.Unlock()
 }
 
-func (a *authState) take() error {
+func (a *authState) refused() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.err.err != nil
+}
+
+func (a *authState) take() (authError, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	err := a.err
-	a.err = nil
-	return err
+	a.err = authError{}
+	return err, err.err != nil
 }
 
 type callAuthKey struct{}
@@ -106,19 +134,21 @@ func (t oauthRT) RoundTrip(r *http.Request) (*http.Response, error) {
 	ctx := r.Context()
 	token, err := t.o.Token(ctx, t.target)
 	if err != nil {
-		t.stateFor(ctx).set(err)
+		t.stateFor(ctx).set(r, err, false)
 		return nil, err
 	}
 	resp, err := t.send(r, token)
+	if err == nil && resp.StatusCode == http.StatusForbidden {
+		return t.forbidden(r, resp, token)
+	}
 	if err != nil || resp.StatusCode != http.StatusUnauthorized {
 		return resp, err
 	}
-	challenge := strings.Join(resp.Header.Values("WWW-Authenticate"), ", ")
-	next, uerr := t.o.Unauthorized(ctx, t.target, token, challenge)
+	next, uerr := t.o.Unauthorized(ctx, t.target, token, challengeOf(resp))
 	if uerr != nil {
 		if !isNotOAuth(uerr) {
 			discard(resp)
-			t.stateFor(ctx).set(uerr)
+			t.stateFor(ctx).set(r, uerr, false)
 			return nil, uerr
 		}
 		return resp, nil
@@ -136,6 +166,9 @@ func (t oauthRT) RoundTrip(r *http.Request) (*http.Response, error) {
 		r.Body = body
 	}
 	resp, err = t.send(r, next)
+	if err == nil && resp.StatusCode == http.StatusForbidden {
+		return t.forbidden(r, resp, next)
+	}
 	if err != nil || resp.StatusCode != http.StatusUnauthorized {
 		return resp, err
 	}
@@ -144,8 +177,22 @@ func (t oauthRT) RoundTrip(r *http.Request) (*http.Response, error) {
 	if rerr == nil {
 		rerr = errors.New("the upstream refused a fresh login")
 	}
-	t.stateFor(ctx).set(rerr)
+	t.stateFor(ctx).set(r, rerr, false)
 	return nil, rerr
+}
+
+func challengeOf(resp *http.Response) string {
+	return strings.Join(resp.Header.Values("WWW-Authenticate"), ", ")
+}
+
+func (t oauthRT) forbidden(r *http.Request, resp *http.Response, token string) (*http.Response, error) {
+	err := t.o.InsufficientScope(r.Context(), t.target, token, challengeOf(resp))
+	if err == nil || isNotOAuth(err) {
+		return resp, nil
+	}
+	discard(resp)
+	t.stateFor(r.Context()).set(r, err, true)
+	return nil, err
 }
 
 type notOAuth interface {

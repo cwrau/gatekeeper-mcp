@@ -14,6 +14,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/cwrau/gatekeeper-mcp/internal/gate"
+	"github.com/cwrau/gatekeeper-mcp/internal/heartbeat"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
 	"github.com/cwrau/gatekeeper-mcp/internal/tools"
 	"github.com/cwrau/gatekeeper-mcp/internal/upstream"
@@ -58,7 +59,7 @@ func Handler(d *tools.Deps, sessions *session.Store, opts ...Option) http.Handle
 	if o.notify == nil {
 		o.notify = NewToolNotifier()
 	}
-	px := &proxy{Upstreams: NewUpstreams(&deps, sessions, o.pool), notify: o.notify}
+	px := &proxy{Upstreams: NewUpstreams(&deps, sessions, o.pool), notify: o.notify, beat: heartbeat.Interval}
 	sdk := mcp.NewStreamableHTTPHandler(serverFor(&deps, px), &mcp.StreamableHTTPOptions{
 		// The SDK's localhost check rejects a loopback connection carrying a
 		// non-localhost Host header, which is what the sandbox sends when it
@@ -208,6 +209,7 @@ const policyNote = " Depending on the host's policy this runs immediately, runs 
 
 func newServer(d *tools.Deps, b bound) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "gatekeeper-mcp", Version: Version}, nil)
+	s.AddReceivingMiddleware(heartbeat.Middleware(heartbeat.Interval))
 	commit := "Commit the already-staged changes of a repository; the commit is not signed."
 	if d.Sign {
 		commit = "Commit the already-staged changes of a repository; the commit is signed on the host."

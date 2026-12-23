@@ -24,6 +24,10 @@ func (c *countingOAuth) Unauthorized(context.Context, upstream.OAuthTarget, stri
 	return "", context.Canceled
 }
 
+func (c *countingOAuth) InsufficientScope(context.Context, upstream.OAuthTarget, string, string) error {
+	return context.Canceled
+}
+
 func (c *countingOAuth) Rejected(context.Context, upstream.OAuthTarget, string) error {
 	return context.Canceled
 }
@@ -67,6 +71,42 @@ func probeApp(t *testing.T, withOAuth bool) (*app, *atomic.Int32, *countingOAuth
 		t.Fatal(err)
 	}
 	return a, hits, o, sess.ID, map[string]string{"docs": oauthDef.Hash(), "static": staticDef.Hash()}
+}
+
+func TestLoginTargetsComeFromTheStoredDefinitions(t *testing.T) {
+	a, _, _, id, _ := probeApp(t, true)
+	const u = "https://up.example.com/mcp"
+	set := func(sid string, defs map[string]upstream.Def) {
+		t.Helper()
+		m := map[string]session.StoredUpstream{}
+		for n, d := range defs {
+			m[n] = session.StoredUpstream{Name: n, Definition: d.Canonical(), Hash: d.Hash()}
+		}
+		if err := a.sessions.SetUpstreams(sid, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	other, _, err := a.sessions.Register("lab2", "", []session.PathPair{{Container: "/workspace", Host: privateDir(t)}}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	set(id, map[string]upstream.Def{
+		"old":       {Type: "http", URL: u},
+		"static":    {Type: "http", URL: u, Headers: map[string]string{"Authorization": "Bearer x"}},
+		"elsewhere": {Type: "http", URL: "https://other.example.com/mcp"},
+		"stdio":     {Command: "x"},
+	})
+	set(other.ID, map[string]upstream.Def{"new": {Type: "http", URL: u, Auth: "oauth", OAuth: &upstream.OAuthDef{ClientID: "c", Scope: "a"}}})
+	got := loginTargets(a.sessions, u)
+	if len(got) != 2 || got[0].Name != "new" || got[0].ClientID != "c" || got[0].Scope != "a" || got[1].Name != "old" {
+		t.Fatalf("targets %+v", got)
+	}
+	if _, err := a.sessions.Revoke(other.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := loginTargets(a.sessions, u); len(got) != 1 || got[0].Name != "old" {
+		t.Fatalf("targets after the revoke %+v", got)
+	}
 }
 
 func TestUpstreamSetProbesOAuthUpstreams(t *testing.T) {

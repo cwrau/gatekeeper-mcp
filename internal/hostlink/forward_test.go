@@ -670,6 +670,15 @@ func TestForwardedCallTimeoutDeadlineIsAdvertised(t *testing.T) {
 	}
 }
 
+func TestAShortApprovalTimeoutStillLeavesTimeForALogin(t *testing.T) {
+	e := newFwdEnv(t, func(o *Options) { o.ApprovalTimeout = func() time.Duration { return time.Minute } })
+	sid := e.newSession(&e.signer)
+	rec := e.submit(&e.signer, sid, "pr_create", hostproto.PRCreateArgs{RepoURL: "https://example.test/a/b"})
+	if resp := decode[hostproto.CallResponse](t, rec); resp.DeadlineSeconds != int((minCallWait+deadlineMargin)/time.Second) {
+		t.Fatalf("%+v", resp)
+	}
+}
+
 func TestRepoURLWithCredentialsIsRefusedEverywhere(t *testing.T) {
 	e := newFwdEnv(t, nil)
 	sid := e.newSession(&e.signer)

@@ -14,6 +14,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/cwrau/gatekeeper-mcp/internal/gate"
+	"github.com/cwrau/gatekeeper-mcp/internal/heartbeat"
 	"github.com/cwrau/gatekeeper-mcp/internal/hostproto"
 )
 
@@ -95,6 +96,7 @@ func (s *Server) serverFor(r *http.Request) *mcp.Server {
 		return s.upstreamServer(sess, name, r.Context())
 	}
 	srv := mcp.NewServer(&mcp.Implementation{Name: "gatekeeper-mcp", Version: Version}, nil)
+	srv.AddReceivingMiddleware(heartbeat.Middleware(heartbeat.Interval))
 	desc := "Commit the already-staged changes of a repository; the commit is signed on the host." + policyNote
 	reqCtx := r.Context()
 	prTool(s, srv, sess, reqCtx, hostproto.ToolPRCreate,

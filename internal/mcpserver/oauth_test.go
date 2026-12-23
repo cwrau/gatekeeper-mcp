@@ -22,6 +22,10 @@ func (loginOAuth) Unauthorized(_ context.Context, t upstream.OAuthTarget, _, _ s
 	return "", &actions.NeededError{Kind: actions.OAuthLogin, Summary: "upstream " + t.Name + " needs a login"}
 }
 
+func (loginOAuth) InsufficientScope(_ context.Context, t upstream.OAuthTarget, _, _ string) error {
+	return &actions.NeededError{Kind: actions.OAuthScope, Summary: "upstream " + t.Name + " needs a login"}
+}
+
 func (loginOAuth) Rejected(_ context.Context, t upstream.OAuthTarget, _ string) error {
 	return &actions.NeededError{Kind: actions.OAuthLogin, Summary: "upstream " + t.Name + " needs a login"}
 }

@@ -17,6 +17,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/cwrau/gatekeeper-mcp/internal/gate"
+	"github.com/cwrau/gatekeeper-mcp/internal/heartbeat"
 	"github.com/cwrau/gatekeeper-mcp/internal/hostproto"
 	"github.com/cwrau/gatekeeper-mcp/internal/mcpname"
 )
@@ -203,6 +204,7 @@ func (s *Server) toolList(ctx context.Context, sess Session, name string) ([]*mc
 
 func (s *Server) upstreamServer(sess Session, name string, reqCtx context.Context) *mcp.Server {
 	srv := mcp.NewServer(&mcp.Implementation{Name: "gatekeeper-mcp/" + name, Version: Version}, nil)
+	srv.AddReceivingMiddleware(heartbeat.Middleware(heartbeat.Interval))
 	tools, err := s.toolList(reqCtx, sess, name)
 	if err != nil {
 		slog.Warn("upstream tools unavailable", "upstream", name, "error_kind", errorKind(err))

@@ -241,7 +241,7 @@ func (s *Server) respondCall(w http.ResponseWriter, id string, err error) {
 	resp := hostproto.CallResponse{CallID: id}
 	if s.o.ApprovalTimeout != nil {
 		if d := s.o.ApprovalTimeout(); d > 0 {
-			resp.DeadlineSeconds = int((d + deadlineMargin) / time.Second)
+			resp.DeadlineSeconds = int((max(d, minCallWait) + deadlineMargin) / time.Second)
 		}
 	}
 	writeJSON(w, http.StatusAccepted, resp)

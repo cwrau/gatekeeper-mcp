@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cwrau/gatekeeper-mcp/internal/oauth"
 )
@@ -19,6 +20,13 @@ type fakeFlow struct {
 	gotCook  string
 	cbErr    error
 	result   oauth.Result
+
+	stored     []oauth.Login
+	listErr    error
+	relogins   []string
+	reloginErr error
+	missing    []string
+	denied     []string
 }
 
 func (f *fakeFlow) ClientDocument() []byte {
@@ -31,7 +39,7 @@ func (f *fakeFlow) Start(_ context.Context, id string) (string, string, error) {
 	if f.startErr != nil {
 		return "", "", f.startErr
 	}
-	return "https://login.example.com/authorize?state=s1&client_id=c", "flow-cookie", nil
+	return "https://login.example.com/authorize?state=s1&client_id=c&scope=read+%3Cb%3E", "flow-cookie", nil
 }
 
 func (f *fakeFlow) Callback(_ context.Context, q url.Values, cookie string) (oauth.Result, error) {
@@ -40,6 +48,102 @@ func (f *fakeFlow) Callback(_ context.Context, q url.Values, cookie string) (oau
 		return oauth.Result{}, f.cbErr
 	}
 	return f.result, nil
+}
+
+func (f *fakeFlow) Logins() ([]oauth.Login, error) { return f.stored, f.listErr }
+
+func (f *fakeFlow) Relogin(id string) (string, error) {
+	f.relogins = append(f.relogins, id)
+	if f.reloginErr != nil {
+		return "", f.reloginErr
+	}
+	return "0123456789ab", nil
+}
+
+func (f *fakeFlow) MissingScopes(string) []string { return f.missing }
+
+func (f *fakeFlow) Deny(id string) bool {
+	f.denied = append(f.denied, id)
+	return f.logins[id]
+}
+
+func TestLoginsPageListsAndStartsALogin(t *testing.T) {
+	e, f := oauthEnv(t)
+	id := strings.Repeat("ab", 16)
+	f.stored = []oauth.Login{{
+		ID: id, Name: "docs", Server: "https://mcp.example.com/mcp?<b>", Issuer: "https://login.example.com", Scope: "a1 a2 a3 a4 a5 a6 a7",
+		RequestedScope: "read <i>", ExpiresAt: e.clk.Now().Add(time.Hour), UpdatedAt: e.clk.Now(),
+	}}
+	anon := e.browser()
+	if r := anon.get("/logins"); r.code != http.StatusSeeOther || !strings.Contains(r.header.Get("Location"), "/login?next=%2Flogins") {
+		t.Fatalf("anonymous list: %d %q", r.code, r.header.Get("Location"))
+	}
+	b, _ := loggedIn(t, e, "phone")
+	if r := b.get("/"); !strings.Contains(r.body, `href="/logins"`) {
+		t.Fatalf("inbox has no link: %q", r.body)
+	}
+	page := b.get("/logins")
+	for _, want := range []string{"docs", "https://mcp.example.com/mcp?&lt;b&gt;", "7 permissions", "a7", "read &lt;i&gt;", `action="/logins/` + id + `/login"`} {
+		if page.code != 200 || !strings.Contains(page.body, want) {
+			t.Errorf("list lacks %q: %d %q", want, page.code, page.body)
+		}
+	}
+	csrf := csrfOf(t, page.body)
+	path := "/logins/" + id + "/login"
+	for name, tc := range map[string]struct {
+		b    *browser
+		v    url.Values
+		hdr  map[string]string
+		code int
+	}{
+		"no csrf":      {b, url.Values{}, nil, http.StatusForbidden},
+		"wrong csrf":   {b, url.Values{"csrf": {"x"}}, nil, http.StatusForbidden},
+		"cross origin": {b, url.Values{"csrf": {csrf}}, map[string]string{"Origin": "https://evil.example.com"}, http.StatusForbidden},
+		"anonymous":    {anon, url.Values{"csrf": {csrf}}, nil, http.StatusUnauthorized},
+	} {
+		if r := tc.b.postForm(path, tc.v, tc.hdr); r.code != tc.code {
+			t.Errorf("%s: %d", name, r.code)
+		}
+	}
+	for _, bad := range []string{"/logins/x/login", "/logins/" + strings.Repeat("AB", 16) + "/login", "/logins/" + id} {
+		if r := b.postForm(bad, url.Values{"csrf": {csrf}}, nil); r.code != http.StatusNotFound {
+			t.Errorf("%s: %d", bad, r.code)
+		}
+	}
+	if len(f.relogins) != 0 {
+		t.Fatalf("logins started: %v", f.relogins)
+	}
+	r := b.postForm(path, url.Values{"csrf": {csrf}}, nil)
+	if r.code != http.StatusSeeOther || r.header.Get("Location") != "/act/0123456789ab" || len(f.relogins) != 1 || f.relogins[0] != id {
+		t.Fatalf("%d %q %v", r.code, r.header.Get("Location"), f.relogins)
+	}
+	f.reloginErr = oauth.ErrNoGrant
+	if r := b.postForm(path, url.Values{"csrf": {csrf}}, nil); r.code != http.StatusNotFound {
+		t.Fatalf("unknown login: %d", r.code)
+	}
+	f.reloginErr = oauth.ErrNoDefinition
+	if r := b.postForm(path, url.Values{"csrf": {csrf}}, nil); r.code != http.StatusConflict || !strings.Contains(r.body, "start a session") {
+		t.Fatalf("no definition: %d %q", r.code, r.body)
+	}
+}
+
+func TestActionPageShowsMissingScopesAndCanRefuse(t *testing.T) {
+	e, f := oauthEnv(t)
+	f.missing = []string{"dns.write", "<b>"}
+	b, _ := loggedIn(t, e, "phone")
+	id := "0123456789ab"
+	putAction(e, id, "oauth_scope", "upstream docs needs a login with more permissions")
+	page := b.get("/act/" + id)
+	if !strings.Contains(page.body, "dns.write &lt;b&gt;") || !strings.Contains(page.body, `action="/act/`+id+`/cancel"`) {
+		t.Fatalf("%q", page.body)
+	}
+	csrf := csrfOf(t, page.body)
+	if r := b.postForm("/act/"+id+"/cancel", url.Values{"csrf": {"x"}}, nil); r.code != http.StatusForbidden || len(f.denied) != 0 {
+		t.Fatalf("wrong csrf: %d %v", r.code, f.denied)
+	}
+	if r := b.postForm("/act/"+id+"/cancel", url.Values{"csrf": {csrf}}, nil); r.code != 200 || len(f.denied) != 1 || f.denied[0] != id {
+		t.Fatalf("%d %v", r.code, f.denied)
+	}
 }
 
 func oauthEnv(t *testing.T) (*env, *fakeFlow) {
@@ -84,8 +188,11 @@ func TestOAuthLoginButtonAndStart(t *testing.T) {
 		t.Fatal("login started without csrf")
 	}
 	r := b.postForm("/act/"+id+"/login", url.Values{"csrf": {csrf}}, nil)
-	if r.code != 200 || !strings.Contains(r.body, `href="https://login.example.com/authorize?state=s1&amp;client_id=c"`) {
+	if r.code != 200 || !strings.Contains(r.body, `href="https://login.example.com/authorize?state=s1&amp;client_id=c&amp;`) {
 		t.Fatalf("start: %d %q", r.code, r.body)
+	}
+	if !strings.Contains(r.body, "Login server login.example.com<") || !strings.Contains(r.body, "<p>read &lt;b&gt; </p>") {
+		t.Fatalf("the page does not show where the login goes and what it asks for: %q", r.body)
 	}
 	var flow *http.Cookie
 	for _, c := range r.raw.Cookies() {

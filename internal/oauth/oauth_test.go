@@ -35,6 +35,7 @@ type fakeAS struct {
 	issOverride     string
 	resource        string
 	grantedScope    string
+	scopes          []string
 	refreshErr      string
 	tokenStatus     int
 	codes           map[string]codeGrant
@@ -83,6 +84,9 @@ func (f *fakeAS) serve(w http.ResponseWriter, r *http.Request) {
 			"issuer": iss, "authorization_endpoint": f.url() + "/authorize", "token_endpoint": f.url() + "/token",
 			"revocation_endpoint": f.url() + "/revoke", "authorization_response_iss_parameter_supported": !f.noIss,
 			"client_id_metadata_document_supported": f.cimd,
+		}
+		if f.scopes != nil {
+			m["scopes_supported"] = f.scopes
 		}
 		if !f.noS256 {
 			m["code_challenge_methods_supported"] = []string{"S256"}

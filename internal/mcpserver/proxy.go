@@ -12,11 +12,13 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/cwrau/gatekeeper-mcp/internal/approval"
 	"github.com/cwrau/gatekeeper-mcp/internal/gate"
+	"github.com/cwrau/gatekeeper-mcp/internal/heartbeat"
 	"github.com/cwrau/gatekeeper-mcp/internal/policy"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
 	"github.com/cwrau/gatekeeper-mcp/internal/upstream"
@@ -35,6 +37,7 @@ type upstreamRef struct {
 type proxy struct {
 	*Upstreams
 	notify *ToolNotifier
+	beat   time.Duration
 }
 
 // route sends /mcp/<name> to the upstream server and everything else to next.
@@ -64,10 +67,14 @@ func (px *proxy) server(sess session.Session, ref upstreamRef, reqCtx context.Co
 	s := mcp.NewServer(&mcp.Implementation{Name: "gatekeeper-mcp/" + ref.name, Version: Version}, &mcp.ServerOptions{
 		Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{ListChanged: true}},
 	})
+	defer s.AddReceivingMiddleware(heartbeat.Middleware(px.beat))
 	px.notify.watch(reqCtx, sess.ID, ref, s)
 	l, err := px.listing(reqCtx, sess.ID, ref)
 	if err != nil {
 		slog.Warn("upstream tools unavailable", "session_id", sess.ID, "upstream", ref.name, "error", err)
+		if upstream.IsAuthError(err) {
+			s.AddReceivingMiddleware(px.callAfterLogin(sess, ref, reqCtx))
+		}
 		return s
 	}
 	b := bound{sess: sess, reqCtx: reqCtx}
@@ -137,7 +144,8 @@ func argSummary(raw []byte) (names []string, sum string, err error) {
 
 // invoke runs one tool call of an upstream through the gate. Every refusal is an
 // error; only the approved bytes are sent to the upstream.
-func (u *Upstreams) invoke(ctx context.Context, sess session.Session, ref upstreamRef, tool string, raw json.RawMessage) (*mcp.CallToolResult, error) {
+func (u *Upstreams) invoke(ctx context.Context, deadline time.Time, sess session.Session, ref upstreamRef, tool string, raw json.RawMessage) (*mcp.CallToolResult, error) {
+	caller := ctx
 	full := "mcp:" + ref.name + "/" + tool
 	// raw is copied once: the bytes shown for approval, hashed for the audit and
 	// sent to the upstream are this one slice, so what runs is what was approved.
@@ -191,15 +199,20 @@ func (u *Upstreams) invoke(ctx context.Context, sess session.Session, ref upstre
 		Run: func(ctx context.Context) (gate.Output, error) {
 			// The gate audits this error text as result.error: only the
 			// pool's value-free errors may be returned from here.
-			cur, ok, lerr := u.lookupDef(sess.ID, ref.name)
-			if lerr != nil {
-				return gate.Output{}, errors.New("upstream definition unavailable")
-			}
-			if !ok || cur.Hash() != ref.def.Hash() {
-				return gate.Output{}, errors.New("upstream changed while waiting for approval")
-			}
 			tooLarge := fmt.Errorf("result of %s/%s is larger than 4 MiB", ref.name, tool)
-			res, err := u.pool.Call(ctx, sess.ID, ref.name, ref.def, tool, raw)
+			var res *mcp.CallToolResult
+			err := u.afterLogin(caller, ctx, deadline, ref.name, upstream.RefusedBeforeRunning, func() error {
+				cur, ok, lerr := u.lookupDef(sess.ID, ref.name)
+				if lerr != nil {
+					return errors.New("upstream definition unavailable")
+				}
+				if !ok || cur.Hash() != ref.def.Hash() {
+					return errors.New("upstream changed while waiting for approval")
+				}
+				var cerr error
+				res, cerr = u.pool.Call(ctx, sess.ID, ref.name, ref.def, tool, raw)
+				return cerr
+			})
 			if errors.Is(err, upstream.ErrResultTooLarge) {
 				return gate.Output{}, tooLarge
 			}
@@ -224,7 +237,7 @@ func (u *Upstreams) invoke(ctx context.Context, sess session.Session, ref upstre
 }
 
 func (u *Upstreams) call(ctx context.Context, sess session.Session, ref upstreamRef, tool string, raw json.RawMessage) *mcp.CallToolResult {
-	res, err := u.invoke(ctx, sess, ref, tool, raw)
+	res, err := u.invoke(ctx, time.Now().Add(u.loginBudget), sess, ref, tool, raw)
 	if err != nil {
 		return errResult(err.Error())
 	}

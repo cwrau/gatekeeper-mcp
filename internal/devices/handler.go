@@ -19,6 +19,7 @@ import (
 	"github.com/cwrau/gatekeeper-mcp/internal/audit"
 	"github.com/cwrau/gatekeeper-mcp/internal/browserrelay"
 	"github.com/cwrau/gatekeeper-mcp/internal/hostauth"
+	"github.com/cwrau/gatekeeper-mcp/internal/oauth"
 	"github.com/cwrau/gatekeeper-mcp/internal/phonesign"
 	"github.com/cwrau/gatekeeper-mcp/internal/pinremote"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
@@ -190,6 +191,12 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.authed(w, r, http.MethodGet, s.serveQueue)
 	case rest == "push" && post:
 		s.authed(w, r, http.MethodPost, s.servePush)
+	case rest == "oauth" && get:
+		s.authed(w, r, http.MethodGet, s.serveLogins)
+	case strings.HasPrefix(rest, "oauth/") && strings.HasSuffix(rest, "/login") && post && oauth.ValidLoginID(strings.TrimSuffix(rest[len("oauth/"):], "/login")):
+		s.authenticated(w, r, http.MethodPost, true, func(w http.ResponseWriter, r *http.Request, c caller) {
+			s.serveRelogin(w, r, c, strings.TrimSuffix(rest[len("oauth/"):], "/login"))
+		})
 	case strings.HasPrefix(rest, "relay/") && post && validItemID(rest[len("relay/"):]):
 		s.authed(w, r, http.MethodPost, func(w http.ResponseWriter, r *http.Request, d session.Device, st *devState, body []byte) {
 			s.serveRelay(w, r, d, st, body, rest[len("relay/"):])

@@ -406,6 +406,31 @@ func (s *Store) Upstreams(sessionID string) ([]StoredUpstream, error) {
 	return out, rows.Err()
 }
 
+func (s *Store) UpstreamDefinitions() ([]StoredUpstream, error) {
+	rows, err := s.db.Query(`
+SELECT name, definition, definition_hash FROM (
+  SELECT u.name, u.definition, u.definition_hash, u.updated_at FROM upstreams u JOIN sessions s ON s.id = u.session_id
+    WHERE s.expires_at IS NULL OR s.expires_at > ?
+  UNION ALL
+  SELECT name, definition, definition_hash, updated_at FROM host_upstreams
+) GROUP BY name, definition_hash ORDER BY MAX(updated_at) DESC, name, definition_hash`, s.now().UnixNano())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []StoredUpstream
+	for rows.Next() {
+		var u StoredUpstream
+		var def []byte
+		if err := rows.Scan(&u.Name, &def, &u.Hash); err != nil {
+			return nil, err
+		}
+		u.Definition = json.RawMessage(def)
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
 // legacyImportedKey is the meta row that marks the legacy sessions.json import
 // as done. It is written in the same transaction as the import (or when the db
 // already has sessions, or there is no file), so the file can never be

@@ -40,6 +40,7 @@ const (
 	DefaultMaxSessionCalls   = 4
 	MaxSessionTTL            = 720 * time.Hour
 	deadlineMargin           = 2 * time.Minute
+	minCallWait              = 10 * time.Minute
 	maxStoredCalls           = 64
 
 	jsonLimit      = 64 << 10

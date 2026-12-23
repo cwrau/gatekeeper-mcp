@@ -85,6 +85,7 @@ type Options struct {
 	PIN            PINRequests
 	AoE            *aoe.Sessions
 	CardNames      func() map[string]string
+	Logins         Logins
 }
 
 type Enrollment struct {

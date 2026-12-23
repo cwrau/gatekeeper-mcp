@@ -97,6 +97,7 @@ type Config struct {
 	HTTPClient *http.Client
 	Now        func() time.Time
 	OnLogin    func(resource string)
+	Targets    func(resource string) []Upstream
 }
 
 type Manager struct {
@@ -108,7 +109,7 @@ type Manager struct {
 	hc       *http.Client
 
 	mu      sync.Mutex
-	pending map[string]Upstream
+	pending map[string]pendingLogin
 	flows   map[string]*flow
 	hints   map[string]challenge
 	docActs map[string]string
@@ -118,6 +119,7 @@ type Manager struct {
 type challenge struct {
 	metadata string
 	scope    string
+	err      string
 }
 
 type flow struct {
@@ -160,7 +162,7 @@ func New(cfg Config) (*Manager, error) {
 	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &Manager{
 		cfg: cfg, origin: origin, host: u.Hostname(), clientID: origin + ClientDocumentPath, redirect: origin + CallbackPath, hc: hc,
-		pending: map[string]Upstream{}, flows: map[string]*flow{}, hints: map[string]challenge{}, docActs: map[string]string{}, locks: map[string]*sync.Mutex{},
+		pending: map[string]pendingLogin{}, flows: map[string]*flow{}, hints: map[string]challenge{}, docActs: map[string]string{}, locks: map[string]*sync.Mutex{},
 	}, nil
 }
 
@@ -210,30 +212,10 @@ func (m *Manager) lockFor(resource string) *sync.Mutex {
 }
 
 func (m *Manager) needLogin(up Upstream) error {
-	a, _, err := m.cfg.Actions.Raise(actions.Request{Kind: actions.OAuthLogin, Name: up.Name, DedupKey: dedupKey("oauth:", up.URL)})
+	a, err := m.raise(actions.OAuthLogin, up, nil)
 	if err != nil {
-		slog.Warn("OAuth login action could not be raised", "upstream", up.Name, "error", err)
 		return fmt.Errorf("upstream %s needs a login, but the user could not be asked", up.Name)
 	}
-	m.mu.Lock()
-	ids := make([]string, 0, len(m.pending))
-	for id := range m.pending {
-		ids = append(ids, id)
-	}
-	m.mu.Unlock()
-	var gone []string
-	for _, id := range ids {
-		if _, ok := m.cfg.Actions.Lookup(id); !ok {
-			gone = append(gone, id)
-		}
-	}
-	m.mu.Lock()
-	for _, id := range gone {
-		delete(m.pending, id)
-	}
-	m.trimPendingLocked()
-	m.pending[a.ID] = up
-	m.mu.Unlock()
 	return a.Needed()
 }
 
@@ -279,7 +261,7 @@ func (m *Manager) Token(ctx context.Context, up Upstream) (string, error) {
 	}
 	if !ok {
 		if up.Required {
-			return "", m.needLogin(up)
+			return m.refresh(ctx, up, "")
 		}
 		return "", nil
 	}
@@ -309,7 +291,7 @@ func (m *Manager) Rejected(_ context.Context, up Upstream, used string) error {
 		return storeFailed(err)
 	}
 	if ok && t.AccessToken != used {
-		return errors.New("the upstream's login changed during the call; retry")
+		return upstream.ErrLoginChanged
 	}
 	if ok {
 		slog.Info("upstream refused a fresh OAuth token; a new login is needed", "upstream", up.Name)
@@ -423,7 +405,8 @@ func (m *Manager) IsLogin(id string) bool {
 
 func (m *Manager) Start(ctx context.Context, actionID string) (authURL, cookie string, err error) {
 	m.mu.Lock()
-	up, ok := m.pending[actionID]
+	p, ok := m.pending[actionID]
+	up := p.up
 	hint := m.hints[up.URL]
 	m.mu.Unlock()
 	if !ok {
@@ -445,12 +428,9 @@ func (m *Manager) Start(ctx context.Context, actionID string) (authURL, cookie s
 	if err != nil {
 		return "", "", err
 	}
-	scope := up.Scope
-	if scope == "" {
-		scope = hint.scope
-	}
-	if scope == "" {
-		scope = strings.Join(prm.ScopesSupported, " ")
+	scope, err := m.loginScope(p, hint, prm, meta)
+	if err != nil {
+		return "", "", err
 	}
 	f := &flow{
 		up: up, actionID: actionID, cookie: randomString(), verifier: randomString(), issuer: issuer, meta: meta,
@@ -515,6 +495,9 @@ func (m *Manager) finish(ctx context.Context, f *flow, query url.Values) (Result
 		}
 	}
 	if e := query.Get("error"); e != "" {
+		if e == "access_denied" {
+			m.Deny(f.actionID)
+		}
 		return Result{}, fmt.Errorf("the login server refused the login: %s", errorCode(e))
 	}
 	code := query.Get("code")
@@ -540,18 +523,28 @@ func (m *Manager) finish(ctx context.Context, f *flow, query url.Values) (Result
 		Resource: f.up.URL, Issuer: f.issuer, ClientID: f.client.id, AccessToken: resp.AccessToken, RefreshToken: resp.RefreshToken,
 		Scope: granted, RequestedScope: f.scope, ExpiresAt: m.expiry(resp.ExpiresIn),
 	}
-	if err := m.cfg.Store.PutOAuthToken(t); err != nil {
-		return Result{}, storeFailed(err)
+	if err := m.storeLogin(f.actionID, t); err != nil {
+		return Result{}, err
 	}
-	m.cfg.Actions.Close(f.actionID, actions.Done)
-	m.mu.Lock()
-	delete(m.pending, f.actionID)
-	m.mu.Unlock()
 	m.clearDocAction(f.up.URL)
 	if granted != f.scope {
 		slog.Info("OAuth login granted another scope than requested", "upstream", f.up.Name, "granted", granted, "requested", f.scope)
 	}
 	return Result{Name: f.up.Name, Scope: granted, RequestedScope: f.scope}, nil
+}
+
+func (m *Manager) storeLogin(actionID string, t session.OAuthToken) error {
+	l := m.lockFor(t.Resource)
+	l.Lock()
+	defer l.Unlock()
+	if err := m.cfg.Store.PutOAuthToken(t); err != nil {
+		return storeFailed(err)
+	}
+	m.cfg.Actions.Close(actionID, actions.Done)
+	m.mu.Lock()
+	delete(m.pending, actionID)
+	m.mu.Unlock()
+	return nil
 }
 
 func (m *Manager) record(f *flow, res Result, err error) {
@@ -983,6 +976,8 @@ func parseChallenge(h string) (challenge, bool) {
 				}
 			case "scope":
 				ch.scope = v
+			case "error":
+				ch.err = v
 			}
 		}
 		break

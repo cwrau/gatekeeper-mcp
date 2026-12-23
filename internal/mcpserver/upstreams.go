@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"regexp"
 	"slices"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -27,10 +28,12 @@ type Upstreams struct {
 	deps     *tools.Deps
 	sessions *session.Store
 	pool     *upstream.Pool
+
+	loginBudget time.Duration
 }
 
 func NewUpstreams(deps *tools.Deps, sessions *session.Store, pool *upstream.Pool) *Upstreams {
-	return &Upstreams{deps: deps, sessions: sessions, pool: pool}
+	return &Upstreams{deps: deps, sessions: sessions, pool: pool, loginBudget: loginBudget}
 }
 
 var validToolName = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
@@ -167,17 +170,22 @@ func (u *Upstreams) Call(ctx context.Context, sess session.Session, name, tool s
 		return nil, errors.New("unknown upstream")
 	}
 	ref := upstreamRef{name: name, def: def}
-	l, lerr := u.listing(ctx, sess.ID, ref)
+	deadline := time.Now().Add(u.loginBudget)
+	var l listing
+	lerr := u.afterLogin(ctx, ctx, deadline, name, upstream.IsAuthError, func() (err error) {
+		l, err = u.listing(ctx, sess.ID, ref)
+		return err
+	})
 	if errors.Is(lerr, upstream.ErrCapacity) {
 		return nil, upstream.ErrCapacity
 	}
-	if upstream.IsAuthError(lerr) {
+	if _, waited := errors.AsType[loginError](lerr); waited || upstream.IsAuthError(lerr) {
 		return nil, errors.New(gate.BoundReason(lerr.Error()))
 	}
 	if lerr != nil || !slices.ContainsFunc(l.tools, func(t *mcp.Tool) bool { return t.Name == tool }) {
 		return nil, fmt.Errorf("unknown tool %q", tool)
 	}
-	res, err := u.invoke(ctx, sess, ref, tool, raw)
+	res, err := u.invoke(ctx, deadline, sess, ref, tool, raw)
 	if err != nil {
 		return nil, errors.New(gate.BoundReason(err.Error()))
 	}

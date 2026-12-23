@@ -230,7 +230,7 @@ func RunWith(ctx context.Context, o Options) (err error) {
 		a.facts = forge.NewGatherer(forge.OSRunner{})
 	}
 	deps := &tools.Deps{
-		Gate: g, Policy: a.policy, Git: git, Forges: forges, Facts: a.facts, Sign: true, OnTamper: a.onTamper, AllRoots: a.allRoots,
+		Gate: g, Policy: a.policy, Git: git, Forges: forges, Facts: a.facts, Sign: true, LoginWait: a.actions.Wait, OnTamper: a.onTamper, AllRoots: a.allRoots,
 	}
 
 	listen := Addrs{MCP: cfg.Listen.MCP, Web: cfg.Listen.Web, AdminSocket: cfg.Listen.AdminSocket, Hosts: cfg.Listen.Hosts}
@@ -270,11 +270,15 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	card := a.cardGPG()
 	phone := a.newPhoneSigner(al, card)
 	pin := a.newPINUnlock(al, card, phone)
-	a.devices = devices.New(devices.Options{
+	devOpts := devices.Options{
 		Store: a.sessions, Relay: a.deviceRelay, Origin: cfg.Web.Origin, Audit: al, Push: push,
 		ClientIPHeader: cfg.Approval.ClientIPHeader, Phone: phone, Approvals: a.mgr, PIN: pin, AoE: a.aoeSessions(cfg),
 		CardNames: func() map[string]string { return a.policy().Signing.CardNames },
-	})
+	}
+	if a.oauth != nil {
+		devOpts.Logins = a.oauth
+	}
+	a.devices = devices.New(devOpts)
 	defer a.devices.Stop()
 	defer phone.Stop()
 	defer pin.Stop()
@@ -461,11 +465,28 @@ func (a *app) poolOptions(cfg *policy.Config) upstream.Options {
 	return o
 }
 
+func loginTargets(store *session.Store, resource string) []oauth.Upstream {
+	defs, err := store.UpstreamDefinitions()
+	if err != nil {
+		slog.Warn("reading the upstream definitions for a login failed", "error", err)
+		return nil
+	}
+	var out []oauth.Upstream
+	for _, s := range defs {
+		d, err := upstream.ParseDef(s.Definition)
+		if err != nil || d.URL != resource || d.AuthMode() == upstream.AuthNone {
+			continue
+		}
+		out = append(out, d.OAuthTarget(s.Name))
+	}
+	return out
+}
+
 func newOAuth(origin string, store *session.Store, acts *actions.Registry, al *audit.Log, onLogin func(string)) *oauth.Manager {
 	if origin == "" {
 		return nil
 	}
-	m, err := oauth.New(oauth.Config{Origin: origin, Store: store, Actions: acts, Audit: al, OnLogin: onLogin})
+	m, err := oauth.New(oauth.Config{Origin: origin, Store: store, Actions: acts, Audit: al, OnLogin: onLogin, Targets: func(resource string) []oauth.Upstream { return loginTargets(store, resource) }})
 	if err != nil {
 		slog.Warn("OAuth logins of upstreams are off", "error", err)
 		return nil

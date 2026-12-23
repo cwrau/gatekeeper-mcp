@@ -6,7 +6,6 @@ import android.app.NotificationManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Typeface
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.text.InputFilter
@@ -20,8 +19,6 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import androidx.browser.customtabs.CustomTabsClient
-import androidx.browser.customtabs.CustomTabsIntent
 import com.google.zxing.integration.android.IntentIntegrator
 import de.cwrau.gatekeeper.RelayState.Phase
 import de.cwrau.gatekeeper.api.ActionItem
@@ -192,6 +189,7 @@ class MainActivity : Activity() {
             for (a in q.shownActions) renderAction(a)
         }
         renderSavedPins()
+        content.addView(button(getString(R.string.logins_title)) { startActivity(Intent(this, LoginsActivity::class.java)) })
         content.addView(button(getString(if (prefs.push == null) R.string.push_setup else R.string.push_change)) { setupPush(true) })
         content.addView(button(getString(R.string.forget)) {
             poller.stop()
@@ -458,19 +456,7 @@ class MainActivity : Activity() {
     }
 
     private fun openUrl(url: String) {
-        val u = Uri.parse(url)
-        if (u.scheme != "https") {
-            status.text = getString(R.string.not_https)
-            return
-        }
-        val tab = CustomTabsIntent.Builder().setShowTitle(true).build()
-        val pkg = CustomTabsClient.getPackageName(this, null)
-        if (pkg != null) {
-            tab.intent.setPackage(pkg)
-            tab.launchUrl(this, u)
-        } else {
-            startActivity(Intent(Intent.ACTION_VIEW, u))
-        }
+        Screens.openPage(this, url)?.let { status.text = it }
     }
 
     companion object {

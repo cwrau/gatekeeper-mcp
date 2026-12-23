@@ -22,6 +22,7 @@ var pages = template.Must(template.New("inbox").Parse(head + `<h1>Pending approv
 {{if .Items}}<ul>{{range .Items}}<li><a href="/p/{{.ID}}">{{.Tool}}</a> tier {{.Tier}}, session {{.Session}}, expires <time datetime="{{.Expires}}">{{.Expires}}</time></li>{{end}}</ul>{{else}}<p>Nothing is waiting.</p>{{end}}
 <h2>Actions needed</h2>
 {{if .Actions}}<ul>{{range .Actions}}<li><a href="/act/{{.ID}}">{{.Summary}}</a>, expires <time datetime="{{.Expires}}">{{.Expires}}</time></li>{{end}}</ul>{{else}}<p>No action needed.</p>{{end}}
+{{if .Logins}}<p><a href="/logins">Server logins</a></p>{{end}}
 <p>Logged in with {{.Cred}}.</p>
 <form method="post" action="/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button>Log out</button></form>
 </body></html>
@@ -49,7 +50,9 @@ func init() {
 <p>Raised <time datetime="{{.Created}}">{{.Created}}</time>, expires <time datetime="{{.Expires}}">{{.Expires}}</time></p>
 {{if .Note}}<p>{{.Note}}</p>{{end}}
 {{if .Link}}<p><a href="{{.Link}}" rel="noreferrer noopener">Open the login page</a></p>{{end}}
-{{if .OAuthLogin}}<form method="post" action="/act/{{.ID}}/login"><input type="hidden" name="csrf" value="{{.CSRF}}"><button>Log in</button></form>{{end}}
+{{if .Missing}}<p>Permissions a tool call was refused for:</p>{{template "scopes" .Missing}}{{end}}
+{{if .OAuthLogin}}<form method="post" action="/act/{{.ID}}/login"><input type="hidden" name="csrf" value="{{.CSRF}}"><button>Log in</button></form>
+<form method="post" action="/act/{{.ID}}/cancel"><input type="hidden" name="csrf" value="{{.CSRF}}"><button>Don't log in</button></form>{{end}}
 <p><a href="/">Back to the inbox</a></p>
 </body></html>
 `))
@@ -124,7 +127,7 @@ func validNext(n string) bool {
 			return true
 		}
 	}
-	return n == "/"
+	return n == "/" || n == loginsPath
 }
 
 type actionItem struct {
@@ -151,10 +154,15 @@ func (s *Server) serveAction(w http.ResponseWriter, r *http.Request, id string) 
 			link = ""
 		}
 	}
+	login := s.cfg.OAuth != nil && s.cfg.OAuth.IsLogin(id)
+	var missing []string
+	if login {
+		missing = s.cfg.OAuth.MissingScopes(id)
+	}
 	render(w, "action", map[string]any{
 		"Title": "Action needed", "ID": a.ID, "Kind": approval.InlineHTML(a.Kind), "Summary": approval.InlineHTML(a.Summary),
 		"Created": a.CreatedAt.UTC().Format(time.RFC3339), "Expires": a.ExpiresAt.UTC().Format(time.RFC3339),
-		"Link": link, "Note": note, "OAuthLogin": s.cfg.OAuth != nil && s.cfg.OAuth.IsLogin(id), "CSRF": ws.csrf,
+		"Link": link, "Note": note, "OAuthLogin": login, "Missing": missing, "CSRF": ws.csrf,
 	}, false)
 }
 
@@ -190,7 +198,7 @@ func (s *Server) serveInbox(w http.ResponseWriter, r *http.Request) {
 	for _, a := range s.approvals.ActionViews() {
 		acts = append(acts, actionItem{ID: a.ID, Summary: approval.InlineHTML(a.Summary), Expires: a.ExpiresAt.UTC().Format(time.RFC3339)})
 	}
-	render(w, "inbox", map[string]any{"Title": "gatekeeper", "Items": items, "Actions": acts, "Cred": ws.cred, "CSRF": ws.csrf}, false)
+	render(w, "inbox", map[string]any{"Title": "gatekeeper", "Items": items, "Actions": acts, "Logins": s.cfg.OAuth != nil, "Cred": ws.cred, "CSRF": ws.csrf}, false)
 }
 
 func (s *Server) serveApproval(w http.ResponseWriter, r *http.Request, id string) {

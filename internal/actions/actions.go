@@ -19,6 +19,8 @@ type Kind string
 
 const (
 	OAuthLogin     Kind = "oauth_login"
+	OAuthScope     Kind = "oauth_scope"
+	OAuthRelogin   Kind = "oauth_relogin"
 	OAuthClientDoc Kind = "oauth_client_doc"
 	BrowserLogin   Kind = "browser_login"
 	DeviceCode     Kind = "device_code"
@@ -71,6 +73,12 @@ var kinds = map[Kind]kindSpec{
 	OAuthLogin: {name: true, ttl: 10 * time.Minute, summary: func(n, _ string) string {
 		return "upstream " + n + " needs a login"
 	}},
+	OAuthScope: {name: true, ttl: 10 * time.Minute, summary: func(n, _ string) string {
+		return "upstream " + n + " needs a login with more permissions"
+	}},
+	OAuthRelogin: {name: true, ttl: 10 * time.Minute, summary: func(n, _ string) string {
+		return "log in again to upstream " + n
+	}},
 	OAuthClientDoc: {name: true, host: true, ttl: 10 * time.Minute, summary: func(n, h string) string {
 		return "the login server of upstream " + n + " could not fetch gatekeeper's client document: is " + h + " reachable from the internet?"
 	}},
@@ -101,6 +109,7 @@ type Request struct {
 	DedupKey string
 	TTL      time.Duration
 	Replace  bool
+	Silent   bool
 }
 
 type Action struct {
@@ -125,13 +134,23 @@ type closedEntry struct {
 }
 
 type NeededError struct {
+	ID      string
 	Kind    Kind
 	Summary string
 }
 
 func (e *NeededError) Error() string { return e.Summary + "; the user was notified" }
 
-func (a Action) Needed() error { return &NeededError{Kind: a.Kind, Summary: a.Summary} }
+func (e *NeededError) LoginAction() string {
+	switch e.Kind {
+	case OAuthLogin, OAuthScope, OAuthRelogin:
+		return e.ID
+	default:
+		return ""
+	}
+}
+
+func (a Action) Needed() error { return &NeededError{ID: a.ID, Kind: a.Kind, Summary: a.Summary} }
 
 type Log interface {
 	PutAction(approval.ActionView)
@@ -140,8 +159,10 @@ type Log interface {
 
 type entry struct {
 	Action
-	key  string
-	stop func()
+	key    string
+	stop   func()
+	silent bool
+	done   chan struct{}
 }
 
 type Registry struct {
@@ -293,6 +314,11 @@ func (r *Registry) Raise(req Request) (Action, bool, error) {
 		case req.Replace:
 			r.closeLocked(old, Replaced)
 		default:
+			if old.silent && !req.Silent {
+				old.silent = false
+				r.notified[old.key] = old.ExpiresAt
+				old.Notified = r.notifyLocked(old.Action)
+			}
 			return old.Action, false, nil
 		}
 	}
@@ -300,7 +326,7 @@ func (r *Registry) Raise(req Request) (Action, bool, error) {
 		return Action{}, false, ErrTooMany
 	}
 	r.pruneNotifiedLocked(now)
-	e := &entry{key: req.DedupKey}
+	e := &entry{key: req.DedupKey, silent: req.Silent, done: make(chan struct{})}
 	e.Action = Action{ID: newID(), Kind: req.Kind, Summary: spec.summary(req.Name, req.Host), CreatedAt: now, ExpiresAt: now.Add(ttl)}
 	e.Quiet = now.Before(r.notified[e.key])
 	id := e.ID
@@ -310,7 +336,7 @@ func (r *Registry) Raise(req Request) (Action, bool, error) {
 	r.log.PutAction(approval.ActionView{
 		ID: e.ID, Kind: string(e.Kind), Summary: e.Summary, CreatedAt: e.CreatedAt, ExpiresAt: e.ExpiresAt,
 	})
-	if !e.Quiet {
+	if !e.Quiet && !e.silent {
 		r.notified[e.key] = e.ExpiresAt
 		e.Notified = r.notifyLocked(e.Action)
 	}
@@ -398,6 +424,7 @@ func (r *Registry) closeLocked(e *entry, o Outcome) {
 	r.closedOrder = append(r.closedOrder, e.ID)
 	r.pruneClosedLocked(now)
 	r.log.DoneAction(e.ID, string(o))
+	close(e.done)
 	slog.Info("human action closed", "action_id", e.ID, "kind", e.Kind, "outcome", o)
 }
 
@@ -410,6 +437,27 @@ func (r *Registry) Close(id string, o Outcome) bool {
 	}
 	r.closeLocked(e, o)
 	return true
+}
+
+func (r *Registry) Wait(ctx context.Context, id string) (Outcome, error) {
+	r.mu.Lock()
+	e := r.byID[id]
+	r.mu.Unlock()
+	if e != nil {
+		select {
+		case <-e.done:
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-r.ctx.Done():
+			return "", ErrStopped
+		}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if c, ok := r.closed[id]; ok {
+		return c.outcome, nil
+	}
+	return Expired, nil
 }
 
 func (r *Registry) Lookup(id string) (Action, bool) {
