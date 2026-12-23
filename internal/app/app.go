@@ -37,6 +37,7 @@ import (
 	"github.com/cwrau/gatekeeper-mcp/internal/mcpserver"
 	"github.com/cwrau/gatekeeper-mcp/internal/oauth"
 	"github.com/cwrau/gatekeeper-mcp/internal/policy"
+	"github.com/cwrau/gatekeeper-mcp/internal/rules"
 	"github.com/cwrau/gatekeeper-mcp/internal/scratch"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
 	"github.com/cwrau/gatekeeper-mcp/internal/tools"
@@ -106,12 +107,17 @@ func Run(ctx context.Context, configPath string) error {
 }
 
 type app struct {
-	o        Options
-	cfg      atomic.Pointer[policy.Config]
-	sessions *session.Store
-	pool     *upstream.Pool
-	oauth    *oauth.Manager
-	mgr      *approval.Manager
+	o   Options
+	cfg atomic.Pointer[policy.Config]
+	// eff is cfg with the remembered rules layered on it; publishMu orders
+	// its updates.
+	eff       atomic.Pointer[policy.Config]
+	publishMu sync.Mutex
+	rules     *rules.Service
+	sessions  *session.Store
+	pool      *upstream.Pool
+	oauth     *oauth.Manager
+	mgr       *approval.Manager
 
 	toolNotify *mcpserver.ToolNotifier
 	actions    *actions.Registry
@@ -131,7 +137,22 @@ type app struct {
 	bgCancel context.CancelFunc
 }
 
-func (a *app) policy() *policy.Config { return a.cfg.Load() }
+func (a *app) policy() *policy.Config {
+	if cfg := a.eff.Load(); cfg != nil {
+		return cfg
+	}
+	return a.cfg.Load()
+}
+
+func (a *app) publishPolicy() {
+	a.publishMu.Lock()
+	defer a.publishMu.Unlock()
+	cfg := a.cfg.Load()
+	if a.rules != nil {
+		cfg = a.rules.Apply(cfg)
+	}
+	a.eff.Store(cfg)
+}
 
 // RunWith serves until ctx is canceled and then shuts down: the listeners stop
 // accepting, request contexts are canceled (blocked approval waits end),
@@ -159,6 +180,7 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	}
 	a := &app{o: o, alertSem: make(chan struct{}, maxAlerts)}
 	a.cfg.Store(cfg)
+	a.publishPolicy()
 	a.bgCtx, a.bgCancel = context.WithCancel(context.Background())
 
 	if a.sessions, err = session.Open(cfg.StateDB); err != nil {
@@ -195,6 +217,13 @@ func RunWith(ctx context.Context, o Options) (err error) {
 		ToolCallsPerMinute: int(cfg.Limits.ToolCallsPerMinute), Tier2PerMinute: int(cfg.Limits.Tier2RequestsPerMinute),
 	}
 	a.limitGate(g)
+	a.rules = &rules.Service{Store: a.sessions, Approvals: a.mgr, Audit: al, Config: a.cfg.Load, Changed: a.publishPolicy, Title: a.aoeTitle(cfg)}
+	a.rules.Prune()
+	a.publishPolicy()
+	g.Offer = func(c *policy.Config, r gate.Request, d policy.Decision) any {
+		return a.rules.NewOffer(c, r.Session, r.Action, d)
+	}
+	g.Used = a.rules.Used
 	// Created after the audit log opened, so every return from here on closes
 	// it (an earlier return has no pool to leak).
 	a.toolNotify = mcpserver.NewToolNotifier()
@@ -272,7 +301,7 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	pin := a.newPINUnlock(al, card, phone)
 	devOpts := devices.Options{
 		Store: a.sessions, Relay: a.deviceRelay, Origin: cfg.Web.Origin, Audit: al, Push: push,
-		ClientIPHeader: cfg.Approval.ClientIPHeader, Phone: phone, Approvals: a.mgr, PIN: pin, AoE: a.aoeSessions(cfg),
+		ClientIPHeader: cfg.Approval.ClientIPHeader, Phone: phone, Approvals: a.mgr, Rules: a.rules, PIN: pin, AoE: a.aoeSessions(cfg),
 		CardNames: func() map[string]string { return a.policy().Signing.CardNames },
 	}
 	if a.oauth != nil {
@@ -326,7 +355,7 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	webCfg := web.Config{
 		Origin: cfg.Web.Origin, SessionIdle: cfg.Web.SessionIdle, SessionMax: cfg.Web.SessionMax,
 		ClientIPHeader: cfg.Approval.ClientIPHeader, RateLimit: int(cfg.Approval.RateLimit), ActionDetail: a.actionDetail,
-		ActionClosed: a.actionClosed, Devices: a.devices, AoE: a.aoeSessions(cfg),
+		ActionClosed: a.actionClosed, Devices: a.devices, AoE: a.aoeSessions(cfg), Rules: a.rules,
 	}
 	if a.oauth != nil {
 		webCfg.OAuth = a.oauth
@@ -501,7 +530,7 @@ func (a *app) adminAPI(roots, trees []string) *admin.API {
 		Sessions: a.sessions, Approvals: a.mgr, ForbiddenRoots: roots, ForbiddenTrees: trees,
 		DynamicForbidden: a.dynamicForbidden, OnRevoke: a.onRevoke, OnUpstreamsSet: a.onUpstreamsSet,
 		PruneHostScratch: a.pruneHostScratch, ApprovalURL: a.approvalURL, ActionURL: a.actionURL, Web: a.web,
-		Devices: a.devices,
+		Devices: a.devices, Rules: a.rules,
 	}
 	if a.oauth != nil {
 		api.OAuth = a.oauth
@@ -756,6 +785,7 @@ func (a *app) reload() error {
 		slog.Warn("config reloaded, but these settings only take effect after a restart", "settings", strings.Join(changed, ","))
 	}
 	a.cfg.Store(next)
+	a.publishPolicy()
 	if r, ok := a.facts.(interface{ Reset() }); ok {
 		r.Reset()
 	}
@@ -830,6 +860,7 @@ func (a *app) sweepUpstreams() {
 		a.pool.CloseSession(id)
 	}
 	a.pool.Sweep(a.sessions.Active)
+	a.rules.Prune()
 }
 
 // onRevoke closes a revoked session's upstream connections and kills its stdio
@@ -841,7 +872,10 @@ func (a *app) onRevoke(id string) {
 	if a.hostlink != nil {
 		a.hostlink.CancelSession(id)
 	}
-	a.goBackground(func() { a.pool.CloseSession(id) })
+	a.goBackground(func() {
+		a.rules.Prune()
+		a.pool.CloseSession(id)
+	})
 }
 
 // onHostSessionRevoked is the revoke of a host session by its own host: the
@@ -987,4 +1021,14 @@ func (a *app) actionClosed(id string) (string, string, bool) {
 	}
 	c, ok := a.actions.Closed(id)
 	return string(c.Outcome), c.Next, ok
+}
+
+func (a *app) aoeTitle(cfg *policy.Config) func(label string) string {
+	sessions := a.aoeSessions(cfg)
+	return func(label string) string {
+		if s := sessions.Find(label); s != nil {
+			return s.Title
+		}
+		return ""
+	}
 }

@@ -122,6 +122,12 @@ type Gate struct {
 	HostTier2PerMinute func(host string) int
 	HostMaxPending     func(host string) int
 
+	// Offer, if set, builds what a human may remember about a tier 2 request.
+	// It may look up facts and runs before anything is reserved. Used is told
+	// which remembered rule decided a request.
+	Offer func(cfg *policy.Config, r Request, dec policy.Decision) any
+	Used  func(ruleID string)
+
 	mu            sync.Mutex // held across the limit and pending-cap checks and approval.Reserve
 	sessions      map[string]*sessionLimits
 	lastSweep     time.Time
@@ -337,13 +343,17 @@ func capErr(views []approval.View, sessionID string, recentlyClosed, perSession,
 	return nil
 }
 
+func (g *Gate) config(r Request) *policy.Config {
+	if r.Policy == nil && g.Policy != nil {
+		return g.Policy()
+	}
+	return r.Policy
+}
+
 // decide never returns a permissive tier on an internal problem: a missing
 // policy or a tier outside deny/0/1/2 is Deny.
 func (g *Gate) decide(r Request) policy.Decision {
-	cfg := r.Policy
-	if cfg == nil && g.Policy != nil {
-		cfg = g.Policy()
-	}
+	cfg := g.config(r)
 	if cfg == nil {
 		return policy.Decision{Tier: policy.Deny, Reason: "no policy loaded"}
 	}
@@ -375,7 +385,7 @@ func (g *Gate) active(sessionID string) bool { return g.Active == nil || g.Activ
 // session is inactive, out of tier 2 requests (ErrRateLimited) or a pending cap
 // is hit; only then is the tier 2 limit charged. The checks and Reserve happen
 // under one lock, so concurrent requests cannot both see room for one more.
-func (g *Gate) reserveApproval(r Request, l limits, rule string, audit func(approvalID string) error) (*approval.Handle, error) {
+func (g *Gate) reserveApproval(r Request, l limits, rule string, offer any, audit func(approvalID string) error) (*approval.Handle, error) {
 	if g.Approval == nil {
 		return nil, errors.New("no approval manager configured")
 	}
@@ -412,7 +422,7 @@ func (g *Gate) reserveApproval(r Request, l limits, rule string, audit func(appr
 		hs.pending++
 	}
 	s.tier2.take(now, l.tier2)
-	return g.Approval.ReserveMeta(r.Session.ID, int(policy.Tier2), r.Desc, approval.Meta{Rule: rule, SessionLabel: r.Session.Label, ID: id}), nil
+	return g.Approval.ReserveMeta(r.Session.ID, int(policy.Tier2), r.Desc, approval.Meta{Rule: rule, SessionLabel: r.Session.Label, ID: id, Remember: offer}), nil
 }
 
 func (g *Gate) Do(ctx context.Context, r Request) (Output, error) {
@@ -421,6 +431,9 @@ func (g *Gate) Do(ctx context.Context, r Request) (Output, error) {
 		return Output{}, err
 	}
 	dec := g.decide(r)
+	if dec.Remembered != "" && g.Used != nil {
+		g.Used(dec.Remembered)
+	}
 	tier := dec.Tier.String()
 	rec := record(r, id, tier, "decision")
 	rec.Rule, rec.PolicyFacts, rec.PolicyUnknown = dec.Rule, dec.Facts, dec.Unknown
@@ -441,8 +454,12 @@ func (g *Gate) Do(ctx context.Context, r Request) (Output, error) {
 		written := false
 		pending := rec
 		pending.Decision = "pending-approval"
+		var offer any
+		if cfg := g.config(r); g.Offer != nil && cfg != nil {
+			offer = g.Offer(cfg, r, dec)
+		}
 		if l, err = g.limits(); err == nil {
-			h, err = g.reserveApproval(r, l, dec.Rule, func(approvalID string) error {
+			h, err = g.reserveApproval(r, l, dec.Rule, offer, func(approvalID string) error {
 				pending.ApprovalID = approvalID
 				written = true
 				return g.write(pending)

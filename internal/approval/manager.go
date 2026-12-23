@@ -89,6 +89,7 @@ type View struct {
 	Rule         string
 	SessionLabel string
 	RequestedAt  time.Time
+	Remember     any
 }
 
 var ErrNotPending = errors.New("approval not pending")
@@ -102,6 +103,7 @@ type pending struct {
 	decided               bool
 	registered            bool
 	rule, label, reason   string
+	remember              any
 	requested             time.Time
 	announced             bool
 	seen                  bool
@@ -221,7 +223,7 @@ func (m *Manager) ReserveMeta(sessionID string, tier int, desc Desc, meta Meta) 
 	}
 	p := &pending{
 		id: meta.ID, secret: newUUID(), sessionID: sessionID, desc: desc, hash: desc.Hash(), tier: tier,
-		rule: meta.Rule, label: meta.SessionLabel, done: make(chan struct{}),
+		rule: meta.Rule, label: meta.SessionLabel, remember: meta.Remember, done: make(chan struct{}),
 	}
 	m.mu.Lock()
 	now := m.now()
@@ -537,7 +539,7 @@ func (m *Manager) view(p *pending) View {
 	d.Facts = cloneFacts(d.Facts)
 	return View{
 		ID: p.id, SessionID: p.sessionID, Desc: d, ExpiresAt: p.expires,
-		Tier: p.tier, Rule: p.rule, SessionLabel: p.label, RequestedAt: p.requested,
+		Tier: p.tier, Rule: p.rule, SessionLabel: p.label, RequestedAt: p.requested, Remember: p.remember,
 	}
 }
 

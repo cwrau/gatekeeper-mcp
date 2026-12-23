@@ -61,6 +61,10 @@
             android:exported="false" />
 
         <activity
+            android:name=".RulesActivity"
+            android:exported="false" />
+
+        <activity
             android:name=".ReturnActivity"
             android:exported="true"
             android:excludeFromRecents="true"

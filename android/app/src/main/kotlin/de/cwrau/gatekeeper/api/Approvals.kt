@@ -17,6 +17,7 @@ data class ApprovalItem(
     val facts: List<Fact>,
     val hash: String,
     val aoe: AoeSession? = null,
+    val remember: Offer? = null,
 ) {
     val sessionName: String get() = aoe?.name ?: Visible.text(sessionLabel.ifEmpty { session }, keepNewlines = false)
 }
@@ -44,6 +45,7 @@ object Approvals {
                 facts = (0 until fs.length()).map { fs.getJSONObject(it).let { f -> Fact(f.getString("key"), f.getString("value")) } },
                 hash = o.getString("hash"),
                 aoe = AoeSession.parse(o),
+                remember = Remember.parseOffer(o.optJSONObject("remember")),
             )
             require(ID.matches(item.id) && HASH.matches(item.hash)) { "invalid approval" }
             item

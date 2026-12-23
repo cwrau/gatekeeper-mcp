@@ -25,6 +25,8 @@ type Meta struct {
 	// still maps back to its owner.
 	SessionLabel string
 	ID           string
+	// Remember is what can be remembered about this approval; only its issuer reads it.
+	Remember any
 }
 
 // Decided is the payload of a "decided" event.

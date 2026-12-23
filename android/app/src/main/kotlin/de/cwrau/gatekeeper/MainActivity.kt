@@ -190,6 +190,7 @@ class MainActivity : Activity() {
         }
         renderSavedPins()
         content.addView(button(getString(R.string.logins_title)) { startActivity(Intent(this, LoginsActivity::class.java)) })
+        content.addView(button(getString(R.string.rules_title)) { startActivity(Intent(this, RulesActivity::class.java)) })
         content.addView(button(getString(if (prefs.push == null) R.string.push_setup else R.string.push_change)) { setupPush(true) })
         content.addView(button(getString(R.string.forget)) {
             poller.stop()

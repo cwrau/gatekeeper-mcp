@@ -21,6 +21,8 @@ import android.widget.ScrollView
 import android.widget.TextView
 import de.cwrau.gatekeeper.api.ApiException
 import de.cwrau.gatekeeper.api.ApprovalItem
+import de.cwrau.gatekeeper.api.Choice
+import de.cwrau.gatekeeper.api.Offer
 import de.cwrau.gatekeeper.sign.Visible
 import java.util.concurrent.Executors
 
@@ -32,6 +34,7 @@ class ApprovalActivity : Activity() {
     private var id: String? = null
     private var item: ApprovalItem? = null
     private var reason: EditText? = null
+    private var panel: RememberPanel? = null
     private lateinit var scroll: ScrollView
     private val step = Step()
 
@@ -154,9 +157,49 @@ class ApprovalActivity : Activity() {
         content.addView(button(getString(R.string.approve), true) { confirm(a, true) })
         content.addView(field)
         content.addView(button(getString(R.string.deny), true) { confirm(a, false) })
+        renderRemember(a)
     }
 
-    private fun confirm(a: ApprovalItem, approve: Boolean) {
+    private fun renderRemember(a: ApprovalItem) {
+        val offer = a.remember ?: return
+        val open = panel
+        if (open == null) {
+            content.addView(button(getString(R.string.remember_open), true) {
+                panel = newPanel(a, offer)
+                render()
+            })
+            return
+        }
+        (open.view.parent as? ViewGroup)?.removeView(open.view)
+        content.addView(open.view)
+    }
+
+    private fun newPanel(a: ApprovalItem, offer: Offer): RememberPanel = RememberPanel(
+        this,
+        offer,
+        { reason?.text?.toString().orEmpty() },
+        { preview(a, it) },
+        { confirm(a, it.approve, it) },
+    )
+
+    private fun preview(a: ApprovalItem, choice: Choice) {
+        status.text = getString(R.string.remember_loading)
+        worker.execute {
+            try {
+                val client = prefs.client() ?: throw IllegalStateException(getString(R.string.not_enrolled))
+                val found = client.preview(a, choice)
+                runOnUiThread {
+                    status.text = ""
+                    panel?.show(choice, found)
+                }
+            } catch (e: Exception) {
+                val msg = getString(R.string.approval_error, e.message ?: e.javaClass.simpleName)
+                runOnUiThread { status.text = msg }
+            }
+        }
+    }
+
+    private fun confirm(a: ApprovalItem, approve: Boolean, remember: Choice? = null) {
         if (!step.form) return
         val sig = try {
             ConfirmKey.signature()
@@ -168,7 +211,7 @@ class ApprovalActivity : Activity() {
             status.text = getString(R.string.approval_needs_confirm_key)
             return
         }
-        val why = if (approve) "" else reason?.text?.toString().orEmpty()
+        val why = if (approve) "" else remember?.reason ?: reason?.text?.toString().orEmpty()
         step.begin()
         status.text = getString(R.string.confirming)
         render()
@@ -185,7 +228,7 @@ class ApprovalActivity : Activity() {
                     done(getString(R.string.approval_error, "no confirmation"), false)
                     return
                 }
-                decide(a, approve, why, AuthorizedSigner(s, pub))
+                decide(a, approve, why, AuthorizedSigner(s, pub), remember)
             }
 
             override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
@@ -194,7 +237,7 @@ class ApprovalActivity : Activity() {
         })
     }
 
-    private fun decide(a: ApprovalItem, approve: Boolean, why: String, by: AuthorizedSigner) {
+    private fun decide(a: ApprovalItem, approve: Boolean, why: String, by: AuthorizedSigner, remember: Choice?) {
         val client = prefs.client()
         if (client == null) {
             done(getString(R.string.not_enrolled), false)
@@ -203,7 +246,7 @@ class ApprovalActivity : Activity() {
         status.text = getString(R.string.sending_decision)
         worker.execute {
             val (msg, end) = try {
-                val st = client.decide(a, approve, why, by)
+                val st = client.decide(a, approve, why, by, remember)
                 getString(if (st == "approved") R.string.approval_approved else R.string.approval_denied) to true
             } catch (e: ApiException) {
                 when (e.status) {

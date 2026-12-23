@@ -124,7 +124,9 @@ type Config struct {
 	ProtectedFallback []string             `yaml:"protected_fallback"`
 	Rules             []Rule               `yaml:"rules"`
 
-	webKey string
+	webKey     string
+	remembered []Remembered
+	now        func() time.Time
 }
 
 const (

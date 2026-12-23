@@ -158,7 +158,9 @@ func (u *Upstreams) invoke(ctx context.Context, deadline time.Time, sess session
 	if sess.Host != "" {
 		facts["session_host"] = sess.Host
 	}
+	var argNames []string
 	if names, sum, err := argSummary(raw); err == nil {
+		argNames = names
 		facts["arg_names"] = strings.Join(names, ",")
 		facts["args_sha256"] = sum
 	}
@@ -189,7 +191,10 @@ func (u *Upstreams) invoke(ctx context.Context, deadline time.Time, sess session
 		Policy:  cfg,
 		Session: sess,
 		Tool:    full,
-		Action:  policy.Action{Tool: full, Args: scalars, Profile: sess.Profile, SessionHost: sess.Host, Unsandboxed: sess.Unsandboxed},
+		Action: policy.Action{
+			Tool: full, Args: scalars, Profile: sess.Profile, SessionHost: sess.Host, Unsandboxed: sess.Unsandboxed,
+			SessionID: sess.ID, SessionLabel: sess.Label, ArgNames: argNames, ArgsHash: facts["args_sha256"], ServerHash: ref.def.Hash(),
+		},
 		Desc: approval.Desc{Tool: full, Facts: map[string]string{
 			"server": ref.name, "tool": tool, "arguments": pretty.String(),
 		}},

@@ -87,21 +87,11 @@ func (s *Server) serveLoginBegin(w http.ResponseWriter, r *http.Request) {
 	if _, ok := readBody(w, r, "application/json", maxFormBody); !ok {
 		return
 	}
-	u, _, err := s.loadUser()
-	if err != nil {
-		plain(w, http.StatusInternalServerError, "internal error")
+	opts, data, ok := s.beginAssertion(w)
+	if !ok {
 		return
 	}
-	if len(u.creds) == 0 {
-		plain(w, http.StatusUnauthorized, "login failed")
-		return
-	}
-	opts, data, err := s.wa.BeginLogin(u, webauthn.WithUserVerification(protocol.VerificationRequired))
-	if err != nil {
-		plain(w, http.StatusInternalServerError, "internal error")
-		return
-	}
-	tok := hex.EncodeToString(randToken())
+	tok := hexToken()
 	now := s.now()
 	s.mu.Lock()
 	s.sweepLocked(now)
@@ -150,15 +140,28 @@ func (s *Server) serveLoginFinish(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	name, ok := s.verifyAssertion(w, body, lc.data)
+	if !ok {
+		return
+	}
+	tok, _ := s.newSession(name)
+	s.setCookie(w, sessionCookie, tok, s.cfg.SessionMax)
+	slog.Info("passkey login", "credential", name)
+	writeJSON(w, map[string]string{"redirect": next})
+}
+
+// verifyAssertion checks a passkey assertion with user verification against the
+// ceremony data and returns the passkey's name; it answers w on failure.
+func (s *Server) verifyAssertion(w http.ResponseWriter, body []byte, data webauthn.SessionData) (string, bool) {
 	parsed, err := protocol.ParseCredentialRequestResponseBytes(body)
 	if err != nil {
 		plain(w, http.StatusUnauthorized, "login failed")
-		return
+		return "", false
 	}
 	u, stored, err := s.loadUser()
 	if err != nil {
 		plain(w, http.StatusInternalServerError, "internal error")
-		return
+		return "", false
 	}
 	var before *storedCred
 	for i := range stored {
@@ -168,37 +171,36 @@ func (s *Server) serveLoginFinish(w http.ResponseWriter, r *http.Request) {
 	}
 	if before == nil {
 		plain(w, http.StatusUnauthorized, "login failed")
-		return
+		return "", false
 	}
-	cred, err := s.wa.ValidateLogin(u, lc.data, parsed)
+	cred, err := s.wa.ValidateLogin(u, data, parsed)
 	if err != nil {
 		slog.Warn("passkey login refused", "credential", before.name)
 		plain(w, http.StatusUnauthorized, "login failed")
-		return
+		return "", false
 	}
 	if !parsed.Response.AuthenticatorData.Flags.HasUserVerified() {
 		plain(w, http.StatusUnauthorized, "login failed")
-		return
+		return "", false
 	}
 	if cred.Authenticator.CloneWarning {
 		slog.Warn("passkey login refused: the signature counter went back, the passkey may be cloned", "credential", before.name)
 		plain(w, http.StatusUnauthorized, "login failed")
-		return
+		return "", false
 	}
-	data, err := json.Marshal(cred)
+	encoded, err := json.Marshal(cred)
 	if err != nil {
 		plain(w, http.StatusInternalServerError, "internal error")
-		return
+		return "", false
 	}
-	if err := s.store.UpdateWebCredential(cred.ID, data, s.now()); err != nil {
+	if err := s.store.UpdateWebCredential(cred.ID, encoded, s.now()); err != nil {
 		plain(w, http.StatusUnauthorized, "login failed")
-		return
+		return "", false
 	}
-	tok, _ := s.newSession(before.name)
-	s.setCookie(w, sessionCookie, tok, s.cfg.SessionMax)
-	slog.Info("passkey login", "credential", before.name)
-	writeJSON(w, map[string]string{"redirect": next})
+	return before.name, true
 }
+
+func hexToken() string { return hex.EncodeToString(randToken()) }
 
 type CredentialView struct {
 	Name           string     `json:"name"`

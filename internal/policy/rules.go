@@ -29,6 +29,14 @@ type Action struct {
 	Unsandboxed bool
 	Args        map[string]string
 	Facts       FactFunc
+
+	SessionID    string
+	SessionLabel string
+	// ArgNames, ArgsHash and ServerHash describe a proxied call: every top-level
+	// argument name, the hash of its canonical arguments and of the server definition.
+	ArgNames   []string
+	ArgsHash   string
+	ServerHash string
 }
 
 // Decision is the outcome of Evaluate. Its zero value is Tier0, the most
@@ -42,6 +50,12 @@ type Decision struct {
 	// Unknown lists, sorted and once each, the facts that a candidate rule
 	// (tool name and args matched) consulted and that could not be gathered.
 	Unknown []string
+	// AskedBy identifies the config rule or default that decided; Rememberable
+	// says a remembered rule may answer it. Remembered is the id of the
+	// remembered rule that decided, if one did.
+	AskedBy      string
+	Rememberable bool
+	Remembered   string
 }
 
 // ToolMatch is the condition of one tool entry: every arg and every fact must
@@ -64,6 +78,8 @@ type Rule struct {
 	Tier     *Tier  `yaml:"tier"`
 	Match    Match  `yaml:"match"`
 	FourEyes *bool  `yaml:"four_eyes"`
+	// Remember false keeps remembered approvals from answering this rule.
+	Remember *bool `yaml:"remember"`
 
 	tools []compiledTool
 }
@@ -286,11 +302,12 @@ func (c *Config) ProtectedByName(branch string) bool {
 // rule can match.
 func (c *Config) Evaluate(a Action) Decision {
 	var unknown []string
-	d := c.evaluate(a, func(name string) {
+	note := func(name string) {
 		if !slices.Contains(unknown, name) {
 			unknown = append(unknown, name)
 		}
-	})
+	}
+	d := c.applyRemembered(a, c.evaluate(a, note))
 	slices.Sort(unknown)
 	d.Unknown = unknown
 	return d
@@ -315,13 +332,13 @@ func (c *Config) evaluate(a Action, unknown func(string)) Decision {
 			if r.FourEyes != nil {
 				four = *r.FourEyes
 			}
-			return Decision{Tier: *r.Tier, Rule: label, Reason: "matched " + label, FourEyes: four, Facts: used}
+			return Decision{Tier: *r.Tier, Rule: label, Reason: "matched " + label, FourEyes: four, Facts: used, AskedBy: r.Fingerprint(), Rememberable: r.Remember == nil || *r.Remember}
 		}
 	}
 	if mcp {
-		return Decision{Tier: c.mcpDefault(), Rule: "mcp_default", Reason: "no rule matches " + a.Tool + "; mcp_default", FourEyes: c.fourEyesDefault()}
+		return Decision{Tier: c.mcpDefault(), Rule: "mcp_default", Reason: "no rule matches " + a.Tool + "; mcp_default", FourEyes: c.fourEyesDefault(), AskedBy: "mcp_default", Rememberable: true}
 	}
-	return Decision{Tier: c.gitDefault(), Rule: "default", Reason: "no policy rule matches " + a.Tool + "; default", FourEyes: c.fourEyesDefault()}
+	return Decision{Tier: c.gitDefault(), Rule: "default", Reason: "no policy rule matches " + a.Tool + "; default", FourEyes: c.fourEyesDefault(), AskedBy: "default", Rememberable: true}
 }
 
 // MCPHidden reports whether a tool is left out of tools/list. It only decides

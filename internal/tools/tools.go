@@ -474,11 +474,17 @@ func (d *Deps) factsFor(ctx context.Context, cfg *policy.Config, info remote.Inf
 	}
 }
 
+func sessionAction(sess session.Session, tool string, args map[string]string) policy.Action {
+	return policy.Action{Tool: tool, Profile: sess.Profile, SessionHost: sess.Host, Unsandboxed: sess.Unsandboxed, SessionID: sess.ID, SessionLabel: sess.Label, Args: args}
+}
+
 // action builds the policy action of a remote-bound call. args are the
 // agent-sent top-level values as canonical text; branch is the branch the
 // `protected` fact refers to ("" for tools without one).
 func (d *Deps) action(ctx context.Context, cfg *policy.Config, tool string, sess session.Session, t target, branch string, args map[string]string) policy.Action {
-	return policy.Action{Tool: tool, Profile: sess.Profile, SessionHost: sess.Host, Unsandboxed: sess.Unsandboxed, Args: args, Facts: d.factsFor(ctx, cfg, t.info, branch)}
+	a := sessionAction(sess, tool, args)
+	a.Facts = d.factsFor(ctx, cfg, t.info, branch)
+	return a
 }
 
 // policyFacts is what the approver sees and what a re-check compares: the rule
@@ -656,7 +662,7 @@ func (d *Deps) GitCommit(ctx context.Context, sess session.Session, in CommitInp
 	if err != nil {
 		return gate.Output{}, err
 	}
-	a := policy.Action{Tool: tool, Profile: sess.Profile, SessionHost: sess.Host, Unsandboxed: sess.Unsandboxed, Args: map[string]string{"repo_path": in.RepoPath, "message": in.Message}}
+	a := sessionAction(sess, tool, map[string]string{"repo_path": in.RepoPath, "message": in.Message})
 	return c.do(ctx, cfg, gate.Request{
 		Action: a,
 		Desc:   approval.Desc{Tool: tool, Facts: withPolicy(map[string]string{"repo": rc.repo.WorkTree, "message": in.Message}, cfg.Evaluate(a))},

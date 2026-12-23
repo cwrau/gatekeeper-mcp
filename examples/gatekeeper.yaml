@@ -109,6 +109,7 @@ rules:
             repo: ['github\.com/cwrau/[^/]+', 'github\.com/example-upstream-org/[^/]+', 'gitlab\.example\.com/[^/]+/[^/]+']
   - name: force pushes need a human
     tier: 2
+    remember: false   # approvals of this rule can never be remembered as "always allow"
     match:
       tools:
         git_push:

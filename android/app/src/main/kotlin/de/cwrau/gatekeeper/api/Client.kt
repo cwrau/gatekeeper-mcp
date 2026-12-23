@@ -315,11 +315,31 @@ class Client(
         signedCall("POST", "/device/v1/pin/$id/refuse", JSONObject().put("reason", reason.take(200)), requireKey())
     }
 
-    fun decide(item: ApprovalItem, approve: Boolean, reason: String, by: RequestSigner): String {
+    private fun rememberJson(item: ApprovalItem, choice: Choice): JSONObject {
+        val offer = requireNotNull(item.remember) { "nothing to remember" }
+        return JSONObject().put("offer", offer.hash).put("choice", choice.toJson())
+    }
+
+    fun preview(item: ApprovalItem, choice: Choice): Preview {
+        require(Approvals.ID.matches(item.id)) { "invalid id" }
+        val o = signedCall("POST", "/device/v1/approvals/${item.id}/preview", rememberJson(item, choice), requireKey())
+        return Preview(o.getString("text"), o.optBoolean("broad"))
+    }
+
+    fun rules(): List<RuleItem> = Remember.parseRules(signedCall("GET", "/device/v1/rules", null, requireKey()))
+
+    fun deleteRule(id: String, by: RequestSigner) {
+        require(Approvals.ID.matches(id)) { "invalid id" }
+        signedCall("POST", "/device/v1/rules/$id/delete", JSONObject(), requireKey(), by)
+    }
+
+    fun decide(item: ApprovalItem, approve: Boolean, reason: String, by: RequestSigner, remember: Choice? = null): String {
         require(Approvals.ID.matches(item.id)) { "invalid id" }
         require(approve || reason.length <= 200) { "reason too long" }
+        require(remember == null || remember.approve == approve) { "the rule does not match the decision" }
         val body = JSONObject().put("hash", item.hash)
-        if (!approve && reason.isNotBlank()) body.put("reason", reason)
+        if (!approve && remember == null && reason.isNotBlank()) body.put("reason", reason)
+        if (remember != null) body.put("remember", rememberJson(item, remember))
         return signedCall("POST", "/device/v1/approvals/${item.id}/${if (approve) "approve" else "deny"}", body, requireKey(), by).getString("status")
     }
 

@@ -20,6 +20,7 @@ import (
 	"github.com/cwrau/gatekeeper-mcp/internal/approval"
 	"github.com/cwrau/gatekeeper-mcp/internal/devices"
 	"github.com/cwrau/gatekeeper-mcp/internal/forge"
+	"github.com/cwrau/gatekeeper-mcp/internal/rules"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
 	"github.com/cwrau/gatekeeper-mcp/internal/web"
 )
@@ -61,6 +62,8 @@ type Client interface {
 	PruneHost(name string) (admin.HostPruneResponse, error)
 	OAuthGrants() ([]admin.OAuthGrantView, error)
 	OAuthRevoke(resource string) (admin.OAuthRevokeResponse, error)
+	Rules() ([]rules.Entry, error)
+	RuleDelete(id string) error
 }
 
 // Env is everything the CLI touches outside its arguments.
@@ -101,6 +104,8 @@ const usageText = `usage:
   gatekeeper upstream set [-socket S] [-f FILE] SESSION     (definitions as JSON on stdin or in FILE)
   gatekeeper upstream list [-socket S] SESSION
   gatekeeper pending [-socket S]                            (read-only: approvals and open human actions; each entry's url is its web page)
+  gatekeeper rules list [-socket S]                         (rules remembered from approvals, with their use counts)
+  gatekeeper rules delete [-socket S] ID                    (allow rules only; removing a deny widens permissions, do that on the web page or in the app)
   gatekeeper web enroll [-socket S] NAME                    (terminal only: prints a one-time link, valid 10 minutes, that registers a passkey)
   gatekeeper web list [-socket S]
   gatekeeper web revoke [-socket S] NAME                    (terminal only: deletes the passkey and ends its web sessions)
@@ -188,6 +193,8 @@ func run(args []string, env Env) error {
 		return policyCmd(rest, env)
 	case "pending":
 		return pending(rest, env)
+	case "rules":
+		return rulesCmd(rest, env)
 	case "web":
 		return webCmd(rest, env)
 	case "device":

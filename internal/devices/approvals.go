@@ -10,6 +10,7 @@ import (
 	"github.com/cwrau/gatekeeper-mcp/internal/aoe"
 	"github.com/cwrau/gatekeeper-mcp/internal/approval"
 	"github.com/cwrau/gatekeeper-mcp/internal/audit"
+	"github.com/cwrau/gatekeeper-mcp/internal/policy"
 )
 
 type Approvals interface {
@@ -39,6 +40,7 @@ type ApprovalItem struct {
 	Hash         string    `json:"hash"`
 
 	AoESession *aoe.Session `json:"aoe_session,omitempty"`
+	Remember   *OfferItem   `json:"remember,omitempty"`
 }
 
 type ActionItem struct {
@@ -51,6 +53,8 @@ type ActionItem struct {
 type DecisionRequest struct {
 	Hash   string `json:"hash"`
 	Reason string `json:"reason,omitempty"`
+
+	Remember *RememberRequest `json:"remember,omitempty"`
 }
 
 func approvalItem(v approval.View) ApprovalItem {
@@ -77,6 +81,7 @@ func (s *Service) approvals() ([]ApprovalItem, []ActionItem) {
 	for _, v := range s.o.Approvals.PendingViews() {
 		it := approvalItem(v)
 		it.AoESession = s.o.AoE.Find(v.SessionLabel)
+		it.Remember = s.offerItem(v)
 		ap = append(ap, it)
 	}
 	sort.Slice(ap, func(i, j int) bool {
@@ -148,7 +153,25 @@ func (s *Service) serveDecision(w http.ResponseWriter, r *http.Request, c caller
 		refuse(http.StatusConflict, "the approval differs from what the phone showed")
 		return
 	}
-	if err := s.o.Approvals.DecideIDWith(id, approve, ChannelPrefix+c.dev.Name, reason); err != nil {
+	if m := req.Remember; m != nil {
+		effect := policy.EffectDeny
+		if approve {
+			effect = policy.EffectAllow
+		}
+		if s.o.Rules == nil || m.Choice.Effect != effect || (reason != "" && m.Choice.Reason != "") {
+			refuse(http.StatusBadRequest, "invalid rule for this decision")
+			return
+		}
+		if reason != "" {
+			m.Choice.Reason = reason
+		}
+		rule, err := s.o.Rules.Decide(id, m.Offer, m.Choice, ChannelPrefix+c.dev.Name)
+		if err != nil {
+			refuse(ruleFailure(err))
+			return
+		}
+		rec.Facts["rule_id"] = rule.ID
+	} else if err := s.o.Approvals.DecideIDWith(id, approve, ChannelPrefix+c.dev.Name, reason); err != nil {
 		if errors.Is(err, approval.ErrNotPending) {
 			refuse(http.StatusNotFound, err.Error())
 			return

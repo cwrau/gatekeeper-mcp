@@ -234,6 +234,16 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.authenticated(w, r, http.MethodPost, true, func(w http.ResponseWriter, r *http.Request, c caller) {
 			s.serveDecision(w, r, c, id, verb == "approve")
 		})
+	case s.o.Rules != nil && post && strings.HasPrefix(rest, "approvals/") && strings.HasSuffix(rest, "/preview") && validItemID(strings.TrimSuffix(rest[len("approvals/"):], "/preview")):
+		s.authed(w, r, http.MethodPost, func(w http.ResponseWriter, r *http.Request, _ session.Device, _ *devState, body []byte) {
+			s.servePreview(w, r, body, strings.TrimSuffix(rest[len("approvals/"):], "/preview"))
+		})
+	case s.o.Rules != nil && rest == "rules" && get:
+		s.authed(w, r, http.MethodGet, s.serveRules)
+	case s.o.Rules != nil && post && strings.HasPrefix(rest, "rules/") && strings.HasSuffix(rest, "/delete") && validItemID(strings.TrimSuffix(rest[len("rules/"):], "/delete")):
+		s.authenticated(w, r, http.MethodPost, true, func(w http.ResponseWriter, r *http.Request, c caller) {
+			s.serveRuleDelete(w, r, c, strings.TrimSuffix(rest[len("rules/"):], "/delete"))
+		})
 	default:
 		writePlain(w, http.StatusNotFound, "not found")
 	}

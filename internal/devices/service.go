@@ -22,6 +22,7 @@ import (
 	"github.com/cwrau/gatekeeper-mcp/internal/browserrelay"
 	"github.com/cwrau/gatekeeper-mcp/internal/hostauth"
 	"github.com/cwrau/gatekeeper-mcp/internal/phonesign"
+	"github.com/cwrau/gatekeeper-mcp/internal/rules"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
 )
 
@@ -86,6 +87,7 @@ type Options struct {
 	AoE            *aoe.Sessions
 	CardNames      func() map[string]string
 	Logins         Logins
+	Rules          *rules.Service
 }
 
 type Enrollment struct {

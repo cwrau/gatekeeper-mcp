@@ -127,6 +127,7 @@ type API struct {
 	Web              WebAdmin
 	Devices          DeviceAdmin
 	OAuth            OAuthAdmin
+	Rules            RulesAdmin
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -559,6 +560,8 @@ func (a *API) Handler() http.Handler {
 		{"GET", "/devices", a.deviceList},
 		{"DELETE", "/devices/{name}", a.deviceRevoke},
 		{"POST", "/device-pin-key/rotate", a.devicePINKeyRotate},
+		{"GET", "/rules", a.rulesList},
+		{"DELETE", "/rules/{id}", a.rulesDelete},
 	}
 	mux := http.NewServeMux()
 	allowed := map[string][]string{}

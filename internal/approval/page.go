@@ -112,6 +112,7 @@ var pageTmpl = template.Must(template.New("page").Parse(`<!doctype html>
 <button name="decision" value="approve">Approve</button>
 <button name="decision" value="deny">Deny</button>
 </form>
+{{if .Remember}}<p><a href="/p/{{.Remember}}">Log in to remember this choice</a></p>{{end}}
 </body></html>
 `))
 
@@ -273,9 +274,13 @@ func (m *Manager) servePage(w http.ResponseWriter, r *http.Request) {
 // through inlineHTML or valueHTML.
 func renderView(v View) ([]byte, error) {
 	var buf bytes.Buffer
+	remember := ""
+	if v.Remember != nil {
+		remember = v.ID
+	}
 	err := pageTmpl.Execute(&buf, map[string]any{
 		"Tool": inlineHTML(v.Desc.Tool), "ID": inlineHTML(v.ID), "Session": inlineHTML(v.SessionID),
-		"Expires": v.ExpiresAt.UTC().Format(time.RFC3339), "Facts": FactRows(v),
+		"Expires": v.ExpiresAt.UTC().Format(time.RFC3339), "Facts": FactRows(v), "Remember": remember,
 	})
 	if err != nil {
 		return nil, err

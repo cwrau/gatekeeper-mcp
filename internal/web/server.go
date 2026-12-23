@@ -24,6 +24,7 @@ import (
 	"github.com/cwrau/gatekeeper-mcp/internal/aoe"
 	"github.com/cwrau/gatekeeper-mcp/internal/approval"
 	"github.com/cwrau/gatekeeper-mcp/internal/oauth"
+	"github.com/cwrau/gatekeeper-mcp/internal/rules"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
 )
 
@@ -71,6 +72,7 @@ type Config struct {
 	Devices        http.Handler
 	OAuth          OAuthFlow
 	AoE            *aoe.Sessions
+	Rules          *rules.Service
 }
 
 type OAuthFlow interface {
@@ -118,6 +120,7 @@ type Server struct {
 	sessions map[[32]byte]*webSession
 	logins   map[[32]byte]*loginCeremony
 	enrolls  map[string]*enrollment
+	stepUps  map[string]*stepUp
 }
 
 func New(cfg Config, approvals *approval.Manager, store Store) (*Server, error) {
@@ -126,6 +129,7 @@ func New(cfg Config, approvals *approval.Manager, store Store) (*Server, error) 
 		limiter:  approval.NewRateLimiter(cfg.RateLimit, limiterWindow),
 		ceremony: approval.NewRateLimiter(ceremonyLimit, limiterWindow),
 		sessions: map[[32]byte]*webSession{}, logins: map[[32]byte]*loginCeremony{}, enrolls: map[string]*enrollment{},
+		stepUps: map[string]*stepUp{},
 	}
 	s.page = approvals.PageHandler(approval.NewRateLimiter(cfg.RateLimit, limiterWindow), cfg.ClientIPHeader)
 	if cfg.Origin == "" {
@@ -177,7 +181,7 @@ func respond(w http.ResponseWriter, code int, contentType string, body []byte, s
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(code)
-	_, _ = w.Write(body)
+	_, _ = w.Write(body) //nolint:gosec // bodies are html/template output, JSON, or text/plain with nosniff
 }
 
 func plain(w http.ResponseWriter, code int, msg string) {
@@ -305,6 +309,23 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, p string) {
 		} else {
 			s.serveApprovalDecision(w, r, p[len("/p/"):])
 		}
+	case s.cfg.Rules != nil && strings.HasPrefix(p, "/p/") && strings.HasSuffix(p, "/remember") &&
+		validApprovalID(strings.TrimSuffix(p[len("/p/"):], "/remember")) && (get || post):
+		if id := strings.TrimSuffix(p[len("/p/"):], "/remember"); get {
+			s.serveRememberForm(w, r, id)
+		} else {
+			s.serveRememberPreview(w, r, id)
+		}
+	case s.cfg.Rules != nil && p == rulesPath && get:
+		s.serveRules(w, r)
+	case s.cfg.Rules != nil && strings.HasPrefix(p, rulesPath+"/") && post:
+		if id, verb, _ := strings.Cut(p[len(rulesPath)+1:], "/"); validApprovalID(id) && (verb == "delete" || verb == "shorten") {
+			s.serveRuleChange(w, r, id, verb)
+		} else {
+			notFound(w)
+		}
+	case s.cfg.Rules != nil && strings.HasPrefix(p, "/confirm/"):
+		s.routeConfirm(w, r, p[len("/confirm/"):])
 	case strings.HasPrefix(p, "/act/") && validApprovalID(p[len("/act/"):]) && get:
 		s.serveAction(w, r, p[len("/act/"):])
 	case s.cfg.OAuth != nil && strings.HasPrefix(p, "/act/") && strings.HasSuffix(p, "/login") &&

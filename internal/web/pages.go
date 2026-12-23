@@ -23,6 +23,7 @@ var pages = template.Must(template.New("inbox").Parse(head + `<h1>Pending approv
 <h2>Actions needed</h2>
 {{if .Actions}}<ul>{{range .Actions}}<li><a href="/act/{{.ID}}">{{.Summary}}</a>, expires <time datetime="{{.Expires}}">{{.Expires}}</time></li>{{end}}</ul>{{else}}<p>No action needed.</p>{{end}}
 {{if .Logins}}<p><a href="/logins">Server logins</a></p>{{end}}
+{{if .Rules}}<p><a href="/rules">Remembered rules</a></p>{{end}}
 <p>Logged in with {{.Cred}}.</p>
 <form method="post" action="/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button>Log out</button></form>
 </body></html>
@@ -42,6 +43,7 @@ func init() {
 <button name="decision" value="approve">Approve</button>
 <button name="decision" value="deny">Deny</button>
 </form>
+{{if .Remember}}<p><a href="/p/{{.ID}}/remember">Approve or deny and remember…</a></p>{{end}}
 <p><a href="/">Back to the inbox</a></p>
 </body></html>
 `))
@@ -127,7 +129,11 @@ func validNext(n string) bool {
 			return true
 		}
 	}
-	return n == "/" || n == loginsPath
+	if id, ok := strings.CutSuffix(n, "/remember"); ok {
+		id, ok = strings.CutPrefix(id, "/p/")
+		return ok && validApprovalID(id)
+	}
+	return n == "/" || n == loginsPath || n == rulesPath
 }
 
 type actionItem struct {
@@ -198,7 +204,7 @@ func (s *Server) serveInbox(w http.ResponseWriter, r *http.Request) {
 	for _, a := range s.approvals.ActionViews() {
 		acts = append(acts, actionItem{ID: a.ID, Summary: approval.InlineHTML(a.Summary), Expires: a.ExpiresAt.UTC().Format(time.RFC3339)})
 	}
-	render(w, "inbox", map[string]any{"Title": "gatekeeper", "Items": items, "Actions": acts, "Logins": s.cfg.OAuth != nil, "Cred": ws.cred, "CSRF": ws.csrf}, false)
+	render(w, "inbox", map[string]any{"Title": "gatekeeper", "Items": items, "Actions": acts, "Logins": s.cfg.OAuth != nil, "Rules": s.cfg.Rules != nil, "Cred": ws.cred, "CSRF": ws.csrf}, false)
 }
 
 func (s *Server) serveApproval(w http.ResponseWriter, r *http.Request, id string) {
@@ -222,7 +228,7 @@ func (s *Server) serveApproval(w http.ResponseWriter, r *http.Request, id string
 		"Title": "Approve action", "Tool": approval.InlineHTML(v.Desc.Tool), "ID": v.ID,
 		"Session": approval.InlineHTML(v.SessionID), "Label": approval.InlineHTML(v.SessionLabel),
 		"Tier": v.Tier, "Rule": approval.InlineHTML(v.Rule), "Expires": v.ExpiresAt.UTC().Format(time.RFC3339),
-		"Facts": approval.FactRows(v), "CSRF": ws.csrf,
+		"Facts": approval.FactRows(v), "CSRF": ws.csrf, "Remember": s.cfg.Rules != nil && v.Remember != nil,
 	}, false)
 }
 

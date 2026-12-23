@@ -1,11 +1,13 @@
 package cli
 
 import (
+	"bytes"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/cwrau/gatekeeper-mcp/internal/admin"
+	"github.com/cwrau/gatekeeper-mcp/internal/rules"
 )
 
 func (f *fakeClient) OAuthGrants() ([]admin.OAuthGrantView, error) {
@@ -38,6 +40,19 @@ func TestOAuthListAndRevoke(t *testing.T) {
 		h.tty = true
 		if got := h.run(args...); got != ExitUsage {
 			t.Errorf("%q: %d", args, got)
+		}
+	}
+}
+
+func (f *fakeClient) Rules() ([]rules.Entry, error) { return []rules.Entry{}, nil }
+func (f *fakeClient) RuleDelete(string) error       { return nil }
+
+func TestRulesCommandsUseTheAdminClient(t *testing.T) {
+	for _, args := range [][]string{{"rules", "list"}, {"rules", "delete", "0123456789ab"}} {
+		var out, errb bytes.Buffer
+		env := Env{Stdout: &out, Stderr: &errb, Getenv: func(string) string { return "/x.sock" }, Dial: func(string) Client { return &fakeClient{} }}
+		if code := Run(args, env); code != 0 {
+			t.Fatalf("%v: exit %d: %s", args, code, errb.String())
 		}
 	}
 }

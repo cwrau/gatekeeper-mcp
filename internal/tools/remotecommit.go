@@ -464,10 +464,7 @@ func (d *Deps) RemoteCommit(ctx context.Context, sess session.Session, in hostpr
 	if err := gitsafe.CheckConfig(entries, cfg.RepoConfigAllow); err != nil {
 		return CommitResult{}, c.reject(err)
 	}
-	a := policy.Action{
-		Tool: tool, Profile: sess.Profile, SessionHost: sess.Host, Unsandboxed: sess.Unsandboxed,
-		Args: map[string]string{"message": in.Message, "branch": in.Branch, "repo_url": in.RepoURL},
-	}
+	a := sessionAction(sess, tool, map[string]string{"message": in.Message, "branch": in.Branch, "repo_url": in.RepoURL})
 	facts := map[string]string{
 		"session_host":  sess.Host,
 		"repo_id":       in.RepoID,
