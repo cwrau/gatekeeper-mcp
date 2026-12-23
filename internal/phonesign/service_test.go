@@ -582,3 +582,15 @@ func TestATagDescribesAndNeverJoinsABatch(t *testing.T) {
 		t.Fatal("a tag was signed inside a batch")
 	}
 }
+
+func TestAnAbsoluteUglyDirectoryGetsAValidActionName(t *testing.T) {
+	f := newFixture(t)
+	dir := "/home/u/work/my repo (old)"
+	ch := f.start(Call{KeyArg: "card", Payload: payload(treeA, nil, "", "m\n"), Ctx: Context{Repo: dir}})
+	v := f.waitPending(t, 0)
+	if v.Repo != dir || f.acts.raised[0].Name != "my-repo--old-" {
+		t.Fatalf("repo %q action name %q", v.Repo, f.acts.raised[0].Name)
+	}
+	f.s.Stop()
+	<-ch
+}

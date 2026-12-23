@@ -242,10 +242,7 @@ func (s *Service) Unlock(ctx context.Context, call Call) ([]byte, string, error)
 	if err != nil {
 		return nil, "", err
 	}
-	name := desc.Ctx.Repo
-	if name == "" {
-		name = "commit"
-	}
+	name := actions.NameFor(desc.Ctx.Repo, "commit")
 	return s.ask(ctx, &request{
 		serial: call.Serial, fpr: strings.ToUpper(hex.EncodeToString(keys[0].Fingerprint)), tries: tries,
 		desc: desc, payload: bytes.Clone(call.Payload), content: content,
@@ -326,6 +323,8 @@ func (s *Service) open(n *request, name string) error {
 	facts := map[string]string{"request_id": id, "kind": n.kind(), "serial": n.serial, "fingerprint": n.fpr, "tries_left": strconv.Itoa(n.tries)}
 	if n.ssh != nil {
 		facts["target"], facts["caller"], facts["host_key"] = n.ssh.Target(), n.ssh.Caller, n.ssh.HostKey
+	} else {
+		facts["repo"], facts["caller"] = n.desc.Ctx.Repo, n.desc.Ctx.Session
 	}
 	s.record(audit.Record{Decision: "requested", Facts: facts})
 	s.notifyLocked()

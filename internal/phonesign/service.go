@@ -452,11 +452,7 @@ func (s *Service) enqueueLocked(call Call, c Commit, single Entry, keys []pgpsig
 		r.entries = []Entry{single}
 	}
 	if s.o.Actions != nil {
-		name := r.ctx.Repo
-		if name == "" {
-			name = "commit"
-		}
-		a, _, err := s.o.Actions.Raise(actions.Request{Kind: actions.PhoneSign, Name: name, DedupKey: "phone_sign:" + id, TTL: s.timeout()})
+		a, _, err := s.o.Actions.Raise(actions.Request{Kind: actions.PhoneSign, Name: actions.NameFor(r.ctx.Repo, "commit"), DedupKey: "phone_sign:" + id, TTL: s.timeout()})
 		if err != nil {
 			slog.Warn("raising the phone signing action failed", "error", err)
 		} else {

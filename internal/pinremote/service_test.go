@@ -337,3 +337,46 @@ func TestNotApplicable(t *testing.T) {
 		t.Fatal("no request may stay open")
 	}
 }
+
+func TestACommitFromAnAbsoluteUglyDirectoryGetsAValidActionNameAndAnAuditedCaller(t *testing.T) {
+	h := newHarness(t)
+	dir := "/home/u/work/my repo (old)"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _, _ = h.s.Unlock(ctx, Call{KeyArg: "KEY", Payload: []byte("tree t\n\nm"), Serial: "D2760001240103040006123456780000", Ctx: phonesign.Context{Repo: dir, Session: "aoe session abc"}})
+	}()
+	deadline := time.After(5 * time.Second)
+	for len(h.s.Pending()) == 0 {
+		select {
+		case <-h.s.Changed():
+		case <-deadline:
+			t.Fatal("no request")
+		}
+	}
+	h.acts.mu.Lock()
+	name := h.acts.raised[0].Name
+	h.acts.mu.Unlock()
+	if name != "my-repo--old-" {
+		t.Fatalf("action name %q", name)
+	}
+	v, err := h.s.Get(h.s.Pending()[0].ID, "")
+	if err == nil && v.Repo != dir {
+		t.Fatalf("app sees repo %q", v.Repo)
+	}
+	cancel()
+	<-done
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, r := range h.audit {
+		if r.Decision == "requested" {
+			if r.Facts["repo"] != dir || r.Facts["caller"] != "aoe session abc" {
+				t.Fatalf("audit facts %+v", r.Facts)
+			}
+			return
+		}
+	}
+	t.Fatal("no requested record")
+}

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cwrau/gatekeeper-mcp/internal/approval"
 )
@@ -183,6 +184,28 @@ func (r *Registry) RouteToDevices(f func(Kind) bool) {
 func afterFunc(d time.Duration, f func()) func() {
 	t := time.AfterFunc(d, f)
 	return func() { t.Stop() }
+}
+
+func NameFor(s, fallback string) string {
+	if validName(s) {
+		return s
+	}
+	s = strings.TrimRight(s, "/")
+	name := []byte{}
+	for _, r := range s[strings.LastIndexByte(s, '/')+1:] {
+		if len(name) == maxName {
+			break
+		}
+		if r < utf8.RuneSelf && validName(string(r)) {
+			name = utf8.AppendRune(name, r)
+		} else {
+			name = append(name, '-')
+		}
+	}
+	if len(name) == 0 {
+		return fallback
+	}
+	return string(name)
 }
 
 func validName(s string) bool {
