@@ -165,13 +165,10 @@ func signed(resp []byte) bool { return len(resp) > 0 && resp[0] == msgSignRespon
 func (s *Service) sign(ctx context.Context, c Caller, l pinremote.SSHLogin, login, forwarded bool, msg []byte) []byte {
 	resp, seen, err := s.attempt(msg, nil, "")
 	switch {
-	case errors.Is(err, errNoTag) && (forwarded || c.Service):
+	case errors.Is(err, errNoTag):
 		slog.Warn("ssh agent request refused: it could open a PIN prompt on the laptop", "caller", c.Name, "error", err)
 		s.record("refused", c, l, err)
 		return failure
-	case errors.Is(err, errNoTag):
-		slog.Warn("ssh agent request passed on without a tag: PIN prompts open on the laptop", "error", err)
-		return s.dialog(c, l, msg)
 	case err != nil:
 		slog.Warn("ssh agent request failed", "caller", c.Name, "error", err)
 		return failure
@@ -182,8 +179,6 @@ func (s *Service) sign(ctx context.Context, c Caller, l pinremote.SSHLogin, logi
 	case forwarded && (seen.GetPIN || seen.Confirm):
 		s.record("refused", c, l, errForwarded)
 		return failure
-	case seen.GetPIN && !login && !c.Service:
-		return s.dialog(c, l, msg)
 	case seen.GetPIN && !login:
 		s.need(c, l, actions.PINNeeded)
 		return failure
@@ -244,12 +239,10 @@ func (s *Service) locked(ctx context.Context, c Caller, l pinremote.SSHLogin, se
 	case errors.Is(f.err, pinremote.ErrBusy):
 		s.record("failed", c, l, f.err)
 		return failure
-	case errors.Is(f.err, pinremote.ErrNotApplicable) && c.Service:
+	case errors.Is(f.err, pinremote.ErrNotApplicable):
+		slog.Info("the PIN cannot be asked on the phone", "caller", c.Name, "reason", f.err)
 		s.need(c, l, actions.PINNeeded)
 		return failure
-	case errors.Is(f.err, pinremote.ErrNotApplicable):
-		slog.Info("the PIN cannot be asked on the phone, using the laptop's dialog", "caller", c.Name, "reason", f.err)
-		return s.dialog(c, l, msg)
 	case f.err != nil:
 		s.record("failed", c, l, f.err)
 		return failure

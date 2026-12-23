@@ -14,7 +14,7 @@ import (
 func TestPINTriesReadsPW1FromTheCard(t *testing.T) {
 	dir := t.TempDir()
 	agent := dir + "/agent"
-	if err := os.WriteFile(agent, []byte("#!/bin/sh\n[ \"$1|$2|$3|$4\" = \"--no-autostart|SCD GETATTR SERIALNO|SCD GETATTR CHV-STATUS|/bye\" ] || exit 9\necho 'S SERIALNO D2760001240103040006123456780000'\necho OK\necho 'S CHV-STATUS +1+127+127+127+2+0+3'\necho OK\n"), 0o755); err != nil {
+	if err := os.WriteFile(agent, []byte("#!/bin/sh\n[ \"$1\" = --no-autostart ] || exit 9\nshift\nfor c; do case $c in\n\"SCD SERIALNO\"|\"SCD GETINFO card_list\"|SCD\\ SWITCHCARD\\ *|\"SCD GETATTR SERIALNO\") echo 'S SERIALNO D2760001240103040006123456780000'; echo OK ;;\n\"SCD GETATTR CHV-STATUS\") echo 'S CHV-STATUS +1+127+127+127+2+0+3'; echo OK ;;\n/bye) exit 0 ;;\n*) exit 9 ;;\nesac; done\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	g := &GPG{AgentProgram: agent}
@@ -142,5 +142,41 @@ func TestGPGVerify(t *testing.T) {
 	}
 	if err := f.gpg("0000000000000000000000000000000000000000").Verify(context.Background(), armor, payload); err == nil {
 		t.Fatal("signature by a key that is not a card key verified")
+	}
+}
+
+const twoCardsAgent = `#!/bin/sh
+[ "$1" = --no-autostart ] || exit 9
+shift
+a=D2760001240103040006111111110000
+b=D2760001240103040006222222220000
+cur=$b
+for c; do
+	case $c in
+	"SCD SERIALNO") echo "S SERIALNO $cur"; echo OK ;;
+	"SCD GETINFO card_list") echo "S SERIALNO $a"; echo "S SERIALNO $b"; echo OK ;;
+	"SCD SWITCHCARD $a") cur=$a; echo "S SERIALNO $cur"; echo OK ;;
+	"SCD SWITCHCARD $b") cur=$b; echo "S SERIALNO $cur"; echo OK ;;
+	"SCD GETATTR SERIALNO") echo "S SERIALNO $cur"; echo OK ;;
+	"SCD GETATTR CHV-STATUS") if [ $cur = $a ]; then echo "S CHV-STATUS +1+127+127+127+2+0+3"; else echo "S CHV-STATUS +1+127+127+127+3+0+3"; fi; echo OK ;;
+	/bye) exit 0 ;;
+	*) exit 9 ;;
+	esac
+done
+`
+
+func TestPINTriesReadsTheCardThatAskedNotTheCurrentOne(t *testing.T) {
+	agent := t.TempDir() + "/agent"
+	if err := os.WriteFile(agent, []byte(twoCardsAgent), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	g := &GPG{AgentProgram: agent}
+	for serial, want := range map[string]int{"11111111": 2, "22222222": 3, "D2760001240103040006111111110000": 2} {
+		if n, err := g.PINTries(context.Background(), serial); err != nil || n != want {
+			t.Errorf("%s: tries %d, %v; want %d", serial, n, err, want)
+		}
+	}
+	if _, err := g.PINTries(context.Background(), "33333333"); err == nil {
+		t.Error("a card that is not plugged in")
 	}
 }

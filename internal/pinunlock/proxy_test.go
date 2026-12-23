@@ -77,13 +77,14 @@ done
 `
 
 type proxyRig struct {
-	dir  string
-	env  []string
-	p    *fakePrompter
-	in   *io.PipeWriter
-	out  *bufio.Reader
-	done chan int
-	exec chan string
+	dir   string
+	env   []string
+	p     *fakePrompter
+	in    *io.PipeWriter
+	out   *bufio.Reader
+	done  chan int
+	exec  chan string
+	agent func(int) bool
 }
 
 func newProxyRig(t *testing.T, mode string, p *fakePrompter, serve bool) *proxyRig {
@@ -129,7 +130,7 @@ func (r *proxyRig) start(t *testing.T) {
 	r.in, r.out = inW, bufio.NewReader(outR)
 	go func() {
 		code := RunWrapper(WrapperEnv{
-			Environ: r.env, Stdin: inR, Stdout: outW, Stderr: io.Discard, Self: "/nonexistent/self", PID: 42,
+			Environ: r.env, Stdin: inR, Stdout: outW, Stderr: io.Discard, Self: "/nonexistent/self", PID: 42, Agent: r.agent,
 			Exec: func(path string, _, _ []string) error { r.exec <- path; return nil },
 		})
 		_ = outW.Close()
@@ -363,4 +364,33 @@ func TestTheWrapperEndsWhenGPGAgentGoesAway(t *testing.T) {
 		t.Fatal("the wrapper stayed")
 	}
 	waitFor(t, p.canceled, "the phone request was not withdrawn")
+}
+
+func TestAnAgentNeverGetsALaptopDialog(t *testing.T) {
+	p := newPrompter("123456", false)
+	r := newProxyRig(t, "answer", p, true)
+	r.agent = func(pid int) bool { return pid == 4321 }
+	r.setup(t, userPINDesc, "PIN")
+	for cmd, want := range map[string]string{
+		"GETPIN": errCanceled, "CONFIRM": errCanceled, "CONFIRM --one-button": "OK", "MESSAGE": "OK",
+	} {
+		if a := r.send(t, cmd); a != want {
+			t.Errorf("%s: %q, want %q", cmd, a, want)
+		}
+	}
+	if a := r.send(t, "BYE"); !strings.HasPrefix(a, "OK") {
+		t.Fatalf("BYE: %q", a)
+	}
+	cmds, err := os.ReadFile(filepath.Join(r.dir, "cmds"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, shown := range []string{"GETPIN", "CONFIRM", "MESSAGE"} {
+		if strings.Contains(string(cmds), shown) {
+			t.Errorf("the real pinentry got %s", shown)
+		}
+	}
+	if len(p.asked()) != 0 {
+		t.Errorf("phone asked %+v", p.asked())
+	}
 }

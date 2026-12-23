@@ -543,7 +543,7 @@ func TestDisabledAtRuntimeDoesNotAskThePhone(t *testing.T) {
 	r := newRig(t)
 	r.svc.o.Enabled = func() bool { return false }
 	_ = r.login()
-	if r.phone.asked() != 0 || r.gpg.dialogs != 1 {
+	if r.phone.asked() != 0 || r.gpg.dialogs != 0 {
 		t.Fatalf("asked %d dialogs %d", r.phone.asked(), r.gpg.dialogs)
 	}
 }
@@ -703,14 +703,20 @@ func TestASessionIsAskedAgainAfterATimeout(t *testing.T) {
 func TestWithoutAReachablePhone(t *testing.T) {
 	r := newRig(t)
 	r.phone.err = pinremote.ErrNotApplicable
+	if err := r.login(); err == nil {
+		t.Fatal("signed")
+	}
+	if r.gpg.dialogs != 0 || len(r.needs) != 1 || r.needs[0] != actions.PINNeeded {
+		t.Fatalf("a session never gets the laptop dialog: dialogs %d needs %v", r.gpg.dialogs, r.needs)
+	}
 	_ = r.login()
-	if r.gpg.dialogs != 1 || len(r.needs) != 0 {
-		t.Fatalf("a session falls back to the laptop dialog: dialogs %d needs %v", r.gpg.dialogs, r.needs)
+	if len(r.needs) != 2 {
+		t.Fatalf("a session is asked again every time: needs %v", r.needs)
 	}
 	r.service()
 	_ = r.login()
 	_ = r.login()
-	if r.gpg.dialogs != 1 || len(r.needs) != 1 || r.needs[0] != actions.PINNeeded {
+	if r.gpg.dialogs != 0 || len(r.needs) != 3 {
 		t.Fatalf("a service notifies once and opens no dialog: dialogs %d needs %v", r.gpg.dialogs, r.needs)
 	}
 	r.phone.err = nil
@@ -742,29 +748,25 @@ func TestMissingCardNotifies(t *testing.T) {
 	}
 }
 
-func TestDataThatIsNoLoginUsesTheDialogForSessionsOnly(t *testing.T) {
+func TestDataThatIsNoLoginNeverOpensADialogForAnAgent(t *testing.T) {
 	r := newRig(t)
 	key := r.gpg.signer.PublicKey()
-	if _, err := agent.NewClient(r.dial()).Sign(key, []byte("SSHSIG something")); err == nil {
-		t.Fatal("signed")
-	}
-	if r.gpg.dialogs != 1 || r.phone.asked() != 0 {
-		t.Fatalf("dialogs %d asked %d", r.gpg.dialogs, r.phone.asked())
-	}
-	r.service()
-	if _, err := agent.NewClient(r.dial()).Sign(key, []byte("SSHSIG something")); err == nil {
-		t.Fatal("signed")
-	}
-	if r.gpg.dialogs != 1 || r.phone.asked() != 0 {
-		t.Fatalf("service: dialogs %d asked %d", r.gpg.dialogs, r.phone.asked())
+	for i, become := range []func(){func() {}, r.service} {
+		become()
+		if _, err := agent.NewClient(r.dial()).Sign(key, []byte("SSHSIG something")); err == nil {
+			t.Fatal("signed")
+		}
+		if r.gpg.dialogs != 0 || r.phone.asked() != 0 || len(r.needs) != i+1 {
+			t.Fatalf("dialogs %d asked %d needs %v", r.gpg.dialogs, r.phone.asked(), r.needs)
+		}
 	}
 }
 
-func TestAnAgentWithoutTheExtensionStillSigns(t *testing.T) {
+func TestAnAgentIsRefusedWithoutTheExtension(t *testing.T) {
 	r := newRig(t)
-	r.gpg.set(func() { r.gpg.noTag, r.gpg.unlocked = true, true })
-	if err := r.login(); err != nil {
-		t.Fatal(err)
+	r.gpg.set(func() { r.gpg.noTag = true })
+	if err := r.login(); err == nil || r.gpg.dialogs != 0 || r.gpg.signs != 0 {
+		t.Fatalf("err %v dialogs %d signs %d", err, r.gpg.dialogs, r.gpg.signs)
 	}
 }
 

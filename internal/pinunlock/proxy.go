@@ -174,12 +174,33 @@ func (p *proxy) command(line []byte) (done bool) {
 		return false
 	}
 	p.note(verb, arg, line)
+	if reply, refused := p.refuseAgent(verb, arg); refused {
+		p.replyText(reply)
+		return false
+	}
 	if verb == "GETPIN" {
 		if tries, ok := p.phoneTries(); ok {
 			return p.race(line, tries)
 		}
 	}
 	return p.forward(line) || verb == "BYE"
+}
+
+func (p *proxy) refuseAgent(verb, arg string) (string, bool) {
+	if verb != "GETPIN" && verb != "CONFIRM" && verb != "MESSAGE" {
+		return "", false
+	}
+	agent := p.e.Agent
+	if agent == nil {
+		agent = agentProcess
+	}
+	if p.owner <= 0 || !agent(p.owner) {
+		return "", false
+	}
+	if verb == "MESSAGE" || verb == "CONFIRM" && strings.Contains(arg, "--one-button") {
+		return "OK", true
+	}
+	return errCanceled, true
 }
 
 func (p *proxy) note(verb, arg string, line []byte) {

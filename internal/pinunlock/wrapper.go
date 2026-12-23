@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/cwrau/gatekeeper-mcp/internal/agentid"
 )
 
 const (
@@ -34,6 +36,7 @@ type WrapperEnv struct {
 	Exec    func(path string, argv, env []string) error
 	Dial    func(socket string) (net.Conn, error)
 	PID     int
+	Agent   func(pid int) bool
 }
 
 func lookup(environ []string, k string) string {
@@ -45,6 +48,8 @@ func lookup(environ []string, k string) string {
 	}
 	return v
 }
+
+func agentProcess(pid int) bool { return agentid.Is(agentid.Process(pid)) }
 
 func DefaultSocket(environ []string) string {
 	if s := lookup(environ, SocketEnv); s != "" {

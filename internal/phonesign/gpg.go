@@ -180,34 +180,67 @@ func (g *GPG) agentProgram() string {
 func (g *GPG) PINTries(ctx context.Context, serial string) (int, error) {
 	ctx, cancel := context.WithTimeout(ctx, gpgTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, g.agentProgram(), "--no-autostart", "SCD GETATTR SERIALNO", "SCD GETATTR CHV-STATUS", "/bye") //nolint:gosec // fixed program and arguments, no shell
+	cards, err := g.scd(ctx, "SCD SERIALNO", "SCD GETINFO card_list")
+	if err != nil {
+		return 0, err
+	}
+	aid := cardWithSerial(cards, serial)
+	if aid == "" {
+		return 0, errors.New("the card that asked for the PIN is not among the cards scdaemon reports")
+	}
+	out, err := g.scd(ctx, "SCD SWITCHCARD "+aid, "SCD GETATTR SERIALNO", "SCD GETATTR CHV-STATUS")
+	if err != nil {
+		return 0, err
+	}
+	if !sameCard(currentCard(out), serial) {
+		return 0, errors.New("the card scdaemon reports is not the card that asked for the PIN")
+	}
+	return parseCHVStatus(out)
+}
+
+func (g *GPG) scd(ctx context.Context, commands ...string) (string, error) {
+	args := append(append([]string{"--no-autostart"}, commands...), "/bye")
+	cmd := exec.CommandContext(ctx, g.agentProgram(), args...) //nolint:gosec // fixed program; the only variable argument is a card id checked to be hex, no shell
 	if g.Env != nil {
 		cmd.Env = g.Env
 	}
 	var out, errb limitedBuffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	if err := cmd.Run(); err != nil {
-		return 0, fmt.Errorf("%w: %s", err, strings.TrimSpace(errb.String()))
+		return "", fmt.Errorf("%w: %s", err, strings.TrimSpace(errb.String()))
 	}
-	if !sameCard(out.String(), serial) {
-		return 0, errors.New("the card scdaemon reports is not the card that asked for the PIN")
-	}
-	return parseCHVStatus(out.String())
+	return out.String(), nil
 }
 
-func sameCard(out, serial string) bool {
-	if serial == "" {
-		return false
-	}
+func serialNumbers(out string) []string {
+	var ids []string
 	for l := range strings.Lines(out) {
-		aid, ok := strings.CutPrefix(strings.TrimSpace(l), "S SERIALNO ")
-		if !ok {
-			continue
+		if v, ok := strings.CutPrefix(strings.TrimSpace(l), "S SERIALNO "); ok {
+			ids = append(ids, strings.TrimSpace(v))
 		}
-		aid = strings.TrimSpace(aid)
-		return strings.EqualFold(aid, serial) || pinunlock.CardSerial(aid) == strings.ToUpper(serial)
 	}
-	return false
+	return ids
+}
+
+func sameCard(aid, serial string) bool {
+	return serial != "" && aid != "" && (strings.EqualFold(aid, serial) || pinunlock.CardSerial(aid) == strings.ToUpper(serial))
+}
+
+func cardWithSerial(out, serial string) string {
+	for _, id := range serialNumbers(out) {
+		if _, err := hex.DecodeString(id); err == nil && sameCard(id, serial) {
+			return id
+		}
+	}
+	return ""
+}
+
+func currentCard(out string) string {
+	ids := serialNumbers(out)
+	if len(ids) == 0 {
+		return ""
+	}
+	return ids[len(ids)-1]
 }
 
 func parseCHVStatus(out string) (int, error) {

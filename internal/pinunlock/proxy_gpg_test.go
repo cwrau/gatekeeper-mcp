@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/cwrau/gatekeeper-mcp/internal/agentid"
 )
 
 const wrapperHelperEnv = "GATEKEEPER_TEST_WRAPPER"
@@ -72,7 +74,7 @@ func TestARealGPGAgentSignsThroughTheProxy(t *testing.T) {
 	}
 	env := []string{
 		"HOME=" + home, "GNUPGHOME=" + home, "PATH=" + os.Getenv("PATH"), "LC_ALL=C",
-		wrapperHelperEnv + "=1", RealPinentry + "=" + stub, SocketEnv + "=" + socket,
+		wrapperHelperEnv + "=1", agentid.Env + "=0", RealPinentry + "=" + stub, SocketEnv + "=" + socket,
 	}
 	run := func(name string, args ...string) {
 		t.Helper()
