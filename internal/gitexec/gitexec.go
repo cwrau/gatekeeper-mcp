@@ -1163,6 +1163,12 @@ func linkShadow(shadow string, repo Repo, head string, packed bool) error {
 // entries and copied repo keys, possibly multi-valued) are added.
 func writeConfig(ctx context.Context, shadow, base string, kv, extra [][2]string) error {
 	path := filepath.Join(shadow, "config")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		return fmt.Errorf("create shadow config: %w", osCause(err))
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		return fmt.Errorf("chmod shadow config: %w", osCause(err))
+	}
 	env := append(SafeEnv(osEnviron()), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CEILING_DIRECTORIES="+base)
 	write := func(add bool, e [2]string) error {
 		args := []string{"config", "--file", path}
