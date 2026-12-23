@@ -1,6 +1,7 @@
 package de.cwrau.gatekeeper.sign
 
 import de.cwrau.gatekeeper.api.PinUnlock
+import de.cwrau.gatekeeper.api.PinView
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -24,6 +25,8 @@ class PinVaultTest {
         override fun remove(serial: String) {
             entries.remove(serial)
         }
+
+        override fun clear() = entries.clear()
     }
 
     private class SoftKeys : PinKeys {
@@ -45,6 +48,8 @@ class PinVaultTest {
         override fun delete(serial: String) {
             keys.remove(serial)
         }
+
+        override fun deleteAll() = keys.clear()
     }
 
     private val store = MemoryStore()
@@ -53,7 +58,7 @@ class PinVaultTest {
     private val card = "12345678"
     private val other = "87654321"
 
-    private fun remember(serial: String, pin: String, name: String = "") = vault.worked(serial, vault.seal(serial, PinUnlock.pad(pin.toCharArray()), name))
+    private fun remember(serial: String, pin: String, name: String = "") = vault.keep(serial, vault.seal(serial, PinUnlock.pad(pin.toCharArray()), name))
 
     private fun open(serial: String): String = String(PinUnlock.unpad(vault.open(serial, vault.opener(serial)!!)))
 
@@ -61,7 +66,7 @@ class PinVaultTest {
     fun aPinIsKeptOnlyAfterItWorked() {
         val c = vault.seal(card, PinUnlock.pad("pä\$€123".toCharArray()), "work")
         assertFalse(vault.has(card))
-        vault.worked(card, c)
+        vault.keep(card, c)
         assertTrue(vault.has(card))
         assertEquals("work", vault.all().getValue(card).name)
         assertEquals("pä\$€123", open(card))
@@ -78,7 +83,8 @@ class PinVaultTest {
     fun aWrongPinIsForgottenWithItsKey() {
         remember(card, "111111")
         remember(other, "222222")
-        vault.wrong(card)
+        vault.using(card)
+        vault.settle(card, PinUse.REFUSED)
         assertFalse(vault.has(card))
         assertNull(vault.opener(card))
         assertNull(keys.keys[card])
@@ -106,7 +112,7 @@ class PinVaultTest {
     @Test
     fun aDamagedBlobIsForgotten() {
         remember(card, "111111")
-        store.entries[card] = StoredPin(ByteArray(256) { 1 }, "", null)
+        store.entries[card] = StoredPin(ByteArray(256) { 1 }, "")
         assertThrows(PinUnusableException::class.java) { vault.open(card, vault.opener(card)!!) }
         assertFalse(vault.has(card))
     }
@@ -122,21 +128,61 @@ class PinVaultTest {
     }
 
     @Test
-    fun aPinWhoseUseEndedUnknownIsForgottenWhenATryIsMissing() {
+    fun aPinInUseIsNotOfferedButKept() {
         remember(card, "111111")
-        vault.using(card, 3)
-        assertTrue(vault.usable(card, 3))
-        assertFalse(vault.usable(card, 2))
+        assertTrue(vault.usable(card))
+        vault.using(card)
+        assertFalse(vault.usable(card))
+        assertTrue(vault.has(card))
+    }
+
+    @Test
+    fun aPinWhoseUseEndedUnknownIsForgotten() {
+        remember(card, "111111")
+        vault.using(card)
+        vault.release(card, PinUse.UNKNOWN)
+        assertFalse(vault.usable(card))
         assertFalse(vault.has(card))
     }
 
     @Test
-    fun aPinThatWorkedIsNotSuspectAnyMore() {
+    fun aPinInUseWhenTheAppDiedIsForgotten() {
         remember(card, "111111")
-        vault.using(card, 3)
-        vault.worked(card, null)
-        assertTrue(vault.usable(card, 2))
-        assertEquals("111111", open(card))
+        vault.using(card)
+        val restarted = PinVault(store, keys)
+        assertFalse(restarted.usable(card))
+        assertFalse(restarted.has(card))
+    }
+
+    @Test
+    fun aPinThatWasNotRefusedStaysUsable() {
+        for (use in listOf(PinUse.ACCEPTED, PinUse.NOT_REFUSED)) {
+            remember(card, "111111")
+            vault.using(card)
+            vault.settle(card, use)
+            vault.release(card, PinUse.UNKNOWN)
+            assertTrue(vault.usable(card))
+            assertEquals("111111", open(card))
+        }
+    }
+
+    @Test
+    fun onlyAPinTheCardCheckedCountsAsAccepted() {
+        fun view(state: String, used: Boolean?, after: Int?) =
+            PinView("0123456789ab", "", "", "", "", card, "", 3, 0, emptyList(), ByteArray(0), ByteArray(0), state, after, "", pinUsed = used)
+        val want = listOf(
+            view("unlocked", true, 3) to PinUse.ACCEPTED,
+            view("unlocked", false, 3) to PinUse.NOT_REFUSED,
+            view("unlocked", null, 3) to PinUse.UNKNOWN,
+            view("wrong_pin", true, 2) to PinUse.REFUSED,
+            view("wrong_pin", null, null) to PinUse.REFUSED,
+            view("failed", false, null) to PinUse.NOT_REFUSED,
+            view("failed", true, 3) to PinUse.NOT_REFUSED,
+            view("failed", true, 2) to PinUse.UNKNOWN,
+            view("failed", true, null) to PinUse.UNKNOWN,
+            view("closed", null, null) to PinUse.UNKNOWN,
+        )
+        for ((v, use) in want) assertEquals("${v.state} ${v.pinUsed} ${v.triesAfter}", use, PinUse.of(v, 3))
     }
 
     @Test
@@ -149,11 +195,24 @@ class PinVaultTest {
     }
 
     @Test
-    fun workedWithoutACandidateStoresNothing() {
-        vault.using(card, 3)
-        vault.worked(card, null)
+    fun aPinSealedBeforeForgettingIsNotKept() {
+        for (forget in listOf({ vault.forget(card) }, { vault.forgetAll() })) {
+            remember(card, "111111")
+            val c = vault.seal(card, PinUnlock.pad("222222".toCharArray()), "")
+            forget()
+            assertFalse(vault.keep(card, c))
+            assertFalse(vault.has(card))
+        }
+    }
+
+    @Test
+    fun aPinForgottenWhileInUseStaysForgotten() {
+        remember(card, "111111")
+        vault.using(card)
+        vault.forget(card)
+        vault.settle(card, PinUse.ACCEPTED)
         assertFalse(vault.has(card))
-        assertFalse(vault.usable(card, 3))
+        assertFalse(vault.usable(card))
     }
 
     @Test

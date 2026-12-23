@@ -15,6 +15,7 @@ import de.cwrau.gatekeeper.sign.CardSerial
 import de.cwrau.gatekeeper.sign.PinKeys
 import de.cwrau.gatekeeper.sign.PinSeal
 import de.cwrau.gatekeeper.sign.PinStore
+import de.cwrau.gatekeeper.sign.PinUse
 import de.cwrau.gatekeeper.sign.PinVault
 import de.cwrau.gatekeeper.sign.StoredPin
 import de.cwrau.gatekeeper.sign.Visible
@@ -42,26 +43,32 @@ class PrefsPinStore(context: Context) : PinStore {
 
     private fun parse(s: String): StoredPin = try {
         val o = JSONObject(s)
-        StoredPin(Base64.getDecoder().decode(o.getString("blob")), o.optString("name", ""), if (o.has("tries")) o.getInt("tries") else null)
+        StoredPin(Base64.getDecoder().decode(o.getString("blob")), o.optString("name", ""), o.optBoolean("unsettled", false))
     } catch (_: JSONException) {
-        StoredPin(ByteArray(0), "", null)
+        StoredPin(ByteArray(0), "")
     } catch (_: IllegalArgumentException) {
-        StoredPin(ByteArray(0), "", null)
+        StoredPin(ByteArray(0), "")
     }
 
     override fun put(serial: String, pin: StoredPin) {
         val o = JSONObject().put("blob", Base64.getEncoder().encodeToString(pin.blob)).put("name", pin.name)
-        pin.triesAtUse?.let { o.put("tries", it) }
+        if (pin.unsettled) o.put("unsettled", true)
         check(p.edit().putString(serial, o.toString()).commit()) { "the saved PIN could not be written" }
     }
 
     override fun remove(serial: String) {
         p.edit().remove(serial).apply()
     }
+
+    override fun clear() {
+        p.edit().clear().apply()
+    }
 }
 
 object KeystorePinKeys : PinKeys {
-    private fun alias(serial: String) = "gatekeeper-pin-$serial"
+    private const val PREFIX = "gatekeeper-pin-"
+
+    private fun alias(serial: String) = PREFIX + serial
 
     private fun store(): KeyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
 
@@ -90,6 +97,11 @@ object KeystorePinKeys : PinKeys {
 
     override fun delete(serial: String) {
         store().deleteEntry(alias(serial))
+    }
+
+    override fun deleteAll() {
+        val s = store()
+        for (a in s.aliases().toList()) if (a.startsWith(PREFIX)) s.deleteEntry(a)
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
@@ -121,14 +133,26 @@ object SavedPins {
     fun card(context: Context, name: String, serial: String): String =
         if (name.isEmpty()) context.getString(R.string.card_unnamed, serial) else context.getString(R.string.card_named, Visible.text(name, keepNewlines = false), serial)
 
-    fun accepted(context: Context, serial: String, saved: Boolean, keep: StoredPin?): String? {
-        if (!saved && keep == null) return null
-        return try {
-            vault(context).worked(serial, keep)
-            if (keep == null) null else context.getString(R.string.saved_pin_kept)
-        } catch (e: Exception) {
-            context.getString(R.string.saved_pin_not_kept, e.message ?: e.javaClass.simpleName)
+    fun settle(context: Context, serial: String, use: PinUse, saved: Boolean, keep: StoredPin?): String? = try {
+        when {
+            saved -> {
+                vault(context).settle(serial, use)
+                if (use == PinUse.REFUSED) context.getString(R.string.saved_pin_wrong) else null
+            }
+            keep == null || use == PinUse.REFUSED -> null
+            use == PinUse.ACCEPTED -> context.getString(if (vault(context).keep(serial, keep)) R.string.saved_pin_kept else R.string.saved_pin_forgotten)
+            else -> context.getString(R.string.saved_pin_not_kept, context.getString(R.string.saved_pin_not_checked))
         }
+    } catch (e: Exception) {
+        context.getString(R.string.saved_pin_not_kept, e.message ?: e.javaClass.simpleName)
+    }
+
+    fun finish(context: Context, serial: String, use: PinUse): String? = try {
+        val v = vault(context)
+        v.release(serial, use)
+        if (v.has(serial) && !v.usable(serial)) context.getString(R.string.saved_pin_unsettled) else null
+    } catch (e: Exception) {
+        context.getString(R.string.saved_pin_not_kept, e.message ?: e.javaClass.simpleName)
     }
 
     @RequiresApi(Build.VERSION_CODES.R)

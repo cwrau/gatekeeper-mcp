@@ -3,6 +3,7 @@ package terminalpin
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"testing"
@@ -44,13 +45,13 @@ func newRig() *rig {
 			return []byte("123456"), "id1", nil
 		},
 		Tries:  func(context.Context, string) (int, error) { return r.after, r.triesErr },
-		Report: func(id, state string, _ int) { r.reports <- id + " " + state },
+		Report: func(id, state string, used bool, _ int) { r.reports <- fmt.Sprintf("%s %s %t", id, state, used) },
 		Settle: time.Millisecond,
 	}
 	return r
 }
 
-func (r *rig) prompt(owner int) ([]byte, func(), error) {
+func (r *rig) prompt(owner int) ([]byte, func(bool), error) {
 	return r.p.Prompt(context.Background(), pinunlock.Prompt{Peer: 100, Owner: owner, Serial: "1", Tries: 3})
 }
 
@@ -95,17 +96,17 @@ func TestOnlyThePinentryOfGPGAgentForAPersonAsksThePhone(t *testing.T) {
 
 func TestTheResultIsReportedFromTheCardCounter(t *testing.T) {
 	for want, set := range map[string]func(*rig){
-		"id1 unlocked":  func(*rig) {},
-		"id1 wrong_pin": func(r *rig) { r.after = 2 },
-		"id1 failed":    func(r *rig) { r.triesErr = errors.New("no card") },
+		"id1 unlocked true":  func(*rig) {},
+		"id1 wrong_pin true": func(r *rig) { r.after = 2 },
+		"id1 failed true":    func(r *rig) { r.triesErr = errors.New("no card") },
 	} {
 		r := newRig()
 		set(r)
-		_, delivered, err := r.prompt(200)
+		_, handed, err := r.prompt(200)
 		if err != nil {
 			t.Fatal(err)
 		}
-		delivered()
+		handed(true)
 		select {
 		case got := <-r.reports:
 			if got != want {
@@ -114,6 +115,79 @@ func TestTheResultIsReportedFromTheCardCounter(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("no report")
 		}
+	}
+}
+
+func (r *rig) result(t *testing.T, before, after int, between func()) string {
+	t.Helper()
+	_, handed, err := r.p.Prompt(context.Background(), pinunlock.Prompt{Peer: 100, Owner: 200, Serial: "1", Tries: before})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if between != nil {
+		between()
+	}
+	r.after = after
+	handed(true)
+	select {
+	case got := <-r.reports:
+		return got
+	case <-time.After(5 * time.Second):
+		t.Fatal("no report")
+		return ""
+	}
+}
+
+func TestARefusedPINIsNeverReportedAsAccepted(t *testing.T) {
+	const unlocked, wrong, failed = "id1 unlocked true", "id1 wrong_pin true", "id1 failed true"
+	type step struct {
+		before, after int
+		want          string
+	}
+	for name, steps := range map[string][]step{
+		"standard card":                  {{3, 3, unlocked}, {3, 2, wrong}, {2, 3, unlocked}, {2, 1, wrong}},
+		"five tries, first use refused":  {{3, 4, failed}, {3, 3, wrong}, {3, 2, wrong}, {2, 5, unlocked}, {3, 4, wrong}},
+		"five tries, first use accepted": {{3, 5, failed}, {3, 5, unlocked}, {3, 4, wrong}},
+		"the card did not check it":      {{2, 2, failed}},
+	} {
+		r := newRig()
+		for i, s := range steps {
+			if got := r.result(t, s.before, s.after, nil); got != s.want {
+				t.Errorf("%s, step %d: %q, want %q", name, i, got, s.want)
+			}
+		}
+	}
+}
+
+func TestAnotherPromptForTheCardMakesTheResultUnknown(t *testing.T) {
+	r := newRig()
+	again := func(serial string) func() {
+		return func() {
+			_, _, _ = r.p.Prompt(context.Background(), pinunlock.Prompt{Peer: 100, Owner: 200, Serial: serial, Tries: 2})
+		}
+	}
+	if got := r.result(t, 3, 3, again("1")); got != "id1 failed true" {
+		t.Errorf("same card: %q", got)
+	}
+	if got := r.result(t, 3, 3, again("2")); got != "id1 unlocked true" {
+		t.Errorf("another card: %q", got)
+	}
+}
+
+func TestAPINThatCameTooLateIsReportedAsUnused(t *testing.T) {
+	r := newRig()
+	_, handed, err := r.prompt(200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handed(false)
+	select {
+	case got := <-r.reports:
+		if got != "id1 failed false" {
+			t.Fatalf("%q", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no report")
 	}
 }
 

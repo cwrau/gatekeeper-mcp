@@ -102,6 +102,7 @@ type View struct {
 	ContentSHA256 string            `json:"content_sha256"`
 	State         string            `json:"state"`
 	TriesAfter    *int              `json:"tries_after,omitempty"`
+	PINUsed       *bool             `json:"pin_used,omitempty"`
 	Device        string            `json:"device,omitempty"`
 }
 
@@ -135,6 +136,7 @@ type request struct {
 	device     string
 	state      string
 	triesAfter *int
+	pinUsed    *bool
 	closeAt    time.Time
 	actionID   string
 	done       chan outcome
@@ -417,7 +419,7 @@ func (s *Service) viewLocked(r *request) View {
 	return View{
 		ID: r.id, Kind: r.kind(), SSH: r.ssh, Terminal: r.terminal, CreatedAt: r.created, ExpiresAt: r.expires, Repo: r.desc.Ctx.Repo, Session: r.desc.Ctx.Session, Host: r.desc.Ctx.Host,
 		Serial: r.serial, Fingerprint: r.fpr, TriesLeft: r.tries, Start: r.desc.Start, Entries: r.desc.Entries, Payload: r.payload,
-		ContentSHA256: hex.EncodeToString(r.content[:]), State: r.state, TriesAfter: r.triesAfter, Device: r.device,
+		ContentSHA256: hex.EncodeToString(r.content[:]), State: r.state, TriesAfter: r.triesAfter, PINUsed: r.pinUsed, Device: r.device,
 	}
 }
 
@@ -500,7 +502,7 @@ func (s *Service) Refuse(id, device, reason string) error {
 	return nil
 }
 
-func (s *Service) Report(id, state string, triesAfter int) {
+func (s *Service) Report(id, state string, used bool, triesAfter int) {
 	switch state {
 	case StateUnlocked, StateWrongPIN, StateFailed:
 	default:
@@ -513,8 +515,9 @@ func (s *Service) Report(id, state string, triesAfter int) {
 		return
 	}
 	r.state = state
+	r.pinUsed = &used
 	decision := state
-	facts := map[string]string{"request_id": id}
+	facts := map[string]string{"request_id": id, "pin_used": strconv.FormatBool(used)}
 	if triesAfter >= 0 {
 		t := triesAfter
 		r.triesAfter = &t

@@ -22,6 +22,8 @@ type fakePrompter struct {
 	block    bool
 	canceled chan struct{}
 	reported chan struct{}
+	late     bool
+	handed   bool
 }
 
 func newPrompter(pin string, block bool) *fakePrompter {
@@ -32,19 +34,21 @@ func newPrompter(pin string, block bool) *fakePrompter {
 	return f
 }
 
-func (f *fakePrompter) Prompt(ctx context.Context, p Prompt) ([]byte, func(), error) {
+func (f *fakePrompter) Prompt(ctx context.Context, p Prompt) ([]byte, func(bool), error) {
 	f.mu.Lock()
 	f.calls = append(f.calls, p)
 	f.mu.Unlock()
 	if f.block {
 		<-ctx.Done()
 		close(f.canceled)
-		return nil, nil, ctx.Err()
+		if !f.late {
+			return nil, nil, ctx.Err()
+		}
 	}
 	if f.pin == nil {
 		return nil, nil, context.DeadlineExceeded
 	}
-	return slices.Clone(f.pin), func() { close(f.reported) }, nil
+	return slices.Clone(f.pin), func(ok bool) { f.handed = ok; close(f.reported) }, nil
 }
 
 func (f *fakePrompter) asked() []Prompt {
@@ -223,6 +227,9 @@ func TestPhoneAnswerWinsAndClosesTheLaptopDialog(t *testing.T) {
 		t.Fatalf("answer %q", ok)
 	}
 	waitFor(t, p.reported, "the delivery was not followed up")
+	if !p.handed {
+		t.Fatal("the PIN counts as not handed over")
+	}
 	if c := p.asked()[0]; c.Tries != 2 {
 		t.Fatalf("tries %d", c.Tries)
 	}
@@ -236,6 +243,29 @@ func TestPhoneAnswerWinsAndClosesTheLaptopDialog(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the wrapper did not end")
+	}
+}
+
+func TestAPhonePINAfterTheLaptopDialogEndedCountsAsNotHandedOver(t *testing.T) {
+	p := newPrompter("123456", true)
+	p.late = true
+	r := newProxyRig(t, "hang", p, true)
+	r.setup(t, userPINDesc, "PIN")
+	if _, err := io.WriteString(r.in, "GETPIN\n"); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.After(5 * time.Second)
+	for len(p.asked()) == 0 {
+		select {
+		case <-deadline:
+			t.Fatal("phone not asked")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	_ = r.in.Close()
+	waitFor(t, p.reported, "the late PIN was not followed up")
+	if p.handed {
+		t.Fatal("the PIN counts as handed over")
 	}
 }
 

@@ -37,7 +37,7 @@ var (
 
 type Unlocker interface {
 	UnlockSSH(ctx context.Context, c pinremote.SSHCall) ([]byte, string, error)
-	Report(id, state string, triesAfter int)
+	Report(id, state string, used bool, triesAfter int)
 }
 
 type Options struct {
@@ -323,20 +323,20 @@ func (s *Service) unlock(call pinremote.SSHCall, msg []byte) ([]byte, error) {
 	}
 	before := s.triesLeft(call.Serial)
 	if before < pinremote.MinTries {
-		s.o.PIN.Report(id, pinremote.StateFailed, before)
+		s.o.PIN.Report(id, pinremote.StateFailed, false, before)
 		return nil, fmt.Errorf("the card PIN was not used: the card has %d PIN tries left or they could not be read", before)
 	}
-	resp, _, err := s.attempt(msg, pin, call.Serial)
+	resp, seen, err := s.attempt(msg, pin, call.Serial)
 	after := s.triesLeft(call.Serial)
 	switch {
 	case err == nil && signed(resp):
-		s.o.PIN.Report(id, pinremote.StateUnlocked, after)
+		s.o.PIN.Report(id, pinremote.StateUnlocked, seen.Handed, after)
 		return resp, nil
 	case after >= 0 && after < before:
-		s.o.PIN.Report(id, pinremote.StateWrongPIN, after)
+		s.o.PIN.Report(id, pinremote.StateWrongPIN, seen.Handed, after)
 		return nil, errors.New("the card refused the PIN entered on the phone")
 	}
-	s.o.PIN.Report(id, pinremote.StateFailed, after)
+	s.o.PIN.Report(id, pinremote.StateFailed, seen.Handed, after)
 	if err != nil {
 		return nil, fmt.Errorf("using the PIN entered on the phone: %w", err)
 	}

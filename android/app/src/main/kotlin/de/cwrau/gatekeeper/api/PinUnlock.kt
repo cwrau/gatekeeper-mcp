@@ -65,6 +65,7 @@ data class PinView(
     val aoe: AoeSession? = null,
     val cardName: String = "",
     val terminal: TerminalPrompt? = null,
+    val pinUsed: Boolean? = null,
 ) {
     fun problem(): String? {
         if (terminal != null) return if (entries.isEmpty() && payload.isEmpty()) null else "a terminal request lists commits"
@@ -146,6 +147,7 @@ data class PinView(
                 aoe = AoeSession.parse(o),
                 cardName = o.optString("card_name", ""),
                 terminal = terminal,
+                pinUsed = if (o.has("pin_used")) o.getBoolean("pin_used") else null,
             )
         }
     }

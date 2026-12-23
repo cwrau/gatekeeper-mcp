@@ -133,6 +133,7 @@ type fakePhone struct {
 	mu      sync.Mutex
 	calls   []pinremote.SSHCall
 	reports []string
+	used    []bool
 	pin     string
 	err     error
 	gate    chan struct{}
@@ -156,10 +157,11 @@ func (p *fakePhone) UnlockSSH(ctx context.Context, c pinremote.SSHCall) ([]byte,
 	return []byte(pin), "req", nil
 }
 
-func (p *fakePhone) Report(_, state string, _ int) {
+func (p *fakePhone) Report(_, state string, used bool, _ int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.reports = append(p.reports, state)
+	p.used = append(p.used, used)
 }
 
 func (p *fakePhone) asked() int {
@@ -348,8 +350,25 @@ func TestLockedCardAsksThePhoneAndSigns(t *testing.T) {
 	if len(r.phone.calls) != 1 || r.phone.calls[0] != want {
 		t.Fatalf("calls %+v", r.phone.calls)
 	}
-	if len(r.phone.reports) != 1 || r.phone.reports[0] != pinremote.StateUnlocked || r.gpg.dialogs != 0 {
-		t.Fatalf("reports %v dialogs %d", r.phone.reports, r.gpg.dialogs)
+	if len(r.phone.reports) != 1 || r.phone.reports[0] != pinremote.StateUnlocked || !r.phone.used[0] || r.gpg.dialogs != 0 {
+		t.Fatalf("reports %v used %v dialogs %d", r.phone.reports, r.phone.used, r.gpg.dialogs)
+	}
+}
+
+func TestAPINTheCardNeverSawIsReportedAsUnused(t *testing.T) {
+	r := newRig(t)
+	gate := make(chan struct{})
+	r.phone.gate, r.phone.pin = gate, "999999"
+	done := make(chan error, 1)
+	go func() { done <- r.login() }()
+	r.waitAsked(1)
+	r.gpg.set(func() { r.gpg.unlocked = true })
+	close(gate)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if len(r.phone.reports) != 1 || r.phone.reports[0] != pinremote.StateUnlocked || r.phone.used[0] {
+		t.Fatalf("reports %v used %v", r.phone.reports, r.phone.used)
 	}
 }
 

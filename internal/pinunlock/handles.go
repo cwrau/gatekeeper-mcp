@@ -35,6 +35,7 @@ var (
 
 type Seen struct {
 	GetPIN, Confirm, Timeout bool
+	Handed                   bool
 	Serial                   string
 }
 
@@ -169,5 +170,6 @@ func (h *Handles) Answer(handle string, ev Event, serial string) []byte {
 	if serial == "" || serial != st.serial || !h.now().Before(st.until) {
 		return nil
 	}
+	st.seen.Handed = true
 	return bytes.Clone(st.pin)
 }

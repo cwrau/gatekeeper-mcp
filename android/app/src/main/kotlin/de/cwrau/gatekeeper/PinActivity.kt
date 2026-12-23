@@ -24,10 +24,13 @@ import de.cwrau.gatekeeper.api.PinView
 import de.cwrau.gatekeeper.sign.CardSerial
 import de.cwrau.gatekeeper.sign.Pin
 import de.cwrau.gatekeeper.sign.PinUnusableException
+import de.cwrau.gatekeeper.sign.PinUse
 import de.cwrau.gatekeeper.sign.StoredPin
 import de.cwrau.gatekeeper.sign.Visible
 import java.io.IOException
+import java.net.ConnectException
 import java.net.URI
+import java.net.UnknownHostException
 import java.time.Duration
 import java.time.Instant
 import java.time.OffsetDateTime
@@ -222,7 +225,7 @@ class PinActivity : Activity() {
         val card = card(v)
         content.addView(text(if (terminal != null) getString(R.string.card_pin_for_terminal, card) else getString(R.string.card_pin_for, card, v.fingerprint), bold = true))
         val serial = CardSerial.of(v.serial)
-        if (serial != null && SavedPins.vault(this).usable(serial, v.triesLeft)) {
+        if (serial != null && SavedPins.vault(this).usable(serial)) {
             content.addView(button(getString(R.string.saved_pin_use, card), ready) { useSaved(v, serial) })
             content.addView(button(getString(R.string.saved_pin_forget, card), true) {
                 if (!step.form) return@button
@@ -255,7 +258,7 @@ class PinActivity : Activity() {
 
     private fun card(v: PinView): String = SavedPins.card(this, v.cardName, v.serial)
 
-    private class Secret(val padded: ByteArray, val saved: String?, val keep: StoredPin?, val note: String?)
+    private class Secret(val padded: ByteArray, val card: String, val saved: Boolean, val keep: StoredPin?, val note: String?)
 
     private fun useTyped(v: PinView, chars: CharArray, keepFor: String?) {
         val padded = try {
@@ -268,14 +271,14 @@ class PinActivity : Activity() {
         }
         begin(R.string.confirming)
         if (keepFor == null) {
-            confirmAndSend(v, Secret(padded, null, null, null))
+            confirmAndSend(v, Secret(padded, v.serial, false, null, null))
             return
         }
         worker.execute {
             val secret = try {
-                Secret(padded, null, SavedPins.vault(this).seal(keepFor, padded, v.cardName), null)
+                Secret(padded, keepFor, false, SavedPins.vault(this).seal(keepFor, padded, v.cardName), null)
             } catch (e: Exception) {
-                Secret(padded, null, null, getString(R.string.saved_pin_not_kept, e.message ?: e.javaClass.simpleName))
+                Secret(padded, keepFor, false, null, getString(R.string.saved_pin_not_kept, e.message ?: e.javaClass.simpleName))
             }
             runOnUiThread { confirmAndSend(v, secret) }
         }
@@ -302,7 +305,7 @@ class PinActivity : Activity() {
             worker.execute {
                 try {
                     val padded = vault.open(serial, c)
-                    runOnUiThread { confirmAndSend(v, Secret(padded, serial, null, null)) }
+                    runOnUiThread { confirmAndSend(v, Secret(padded, serial, true, null, null)) }
                 } catch (_: PinUnusableException) {
                     runOnUiThread { done(getString(R.string.saved_pin_lost), false) }
                 } catch (e: Exception) {
@@ -330,9 +333,9 @@ class PinActivity : Activity() {
             return
         }
         val title = getString(R.string.pin_confirm_title)
-        if (secret.saved != null) status.text = getString(R.string.saved_pin_confirming)
+        if (secret.saved) status.text = getString(R.string.saved_pin_confirming)
         val prompt = BiometricPrompt.Builder(this)
-            .setTitle(if (secret.saved == null) title else getString(R.string.second_touch, title))
+            .setTitle(if (secret.saved) getString(R.string.second_touch, title) else title)
             .setSubtitle(card(v))
             .setDescription(getString(R.string.pin_confirm_text))
             .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.DEVICE_CREDENTIAL)
@@ -370,18 +373,20 @@ class PinActivity : Activity() {
             return
         }
         status.text = getString(R.string.pin_sending)
-        worker.execute {
+        deliveries.execute {
+            var use = PinUse.UNKNOWN
             val (msg, end) = try {
                 val sealed = try {
                     PinUnlock.seal(key, padded, PinUnlock.info(v, device))
                 } finally {
                     padded.fill(0)
                 }
-                secret.saved?.let { SavedPins.vault(this).using(it, v.triesLeft) }
+                if (secret.saved) SavedPins.vault(this).using(secret.card)
                 client.answerPin(v.id, sealed, by)
-                runOnUiThread { delivered(v.id) }
-                outcome(client, v.id, secret)
+                runOnUiThread { if (alive) delivered(v.id) else Notifications.cancelLogin(this, v.id) }
+                outcome(client, v.id, v.triesLeft, secret)
             } catch (e: ApiException) {
+                if (e.status == 404 || e.status == 422) use = PinUse.NOT_REFUSED
                 when (e.status) {
                     404 -> getString(R.string.pin_gone) to true
                     409 -> getString(R.string.pin_answered_elsewhere) to true
@@ -389,27 +394,27 @@ class PinActivity : Activity() {
                     else -> getString(R.string.pin_error, e.message ?: "") to false
                 }
             } catch (e: Exception) {
+                if (e is ConnectException || e is UnknownHostException) use = PinUse.NOT_REFUSED
                 getString(R.string.pin_error, e.message ?: e.javaClass.simpleName) to false
             }
-            runOnUiThread { done(msg, end) }
+            val shown = listOfNotNull(msg, if (secret.saved) SavedPins.finish(this, secret.card, use) else null).joinToString("\n")
+            runOnUiThread { if (alive) done(shown, end) }
         }
     }
 
-    private fun accepted(v: PinView, secret: Secret): String {
-        val note = SavedPins.accepted(this, secret.saved ?: v.serial, secret.saved != null, secret.keep) ?: secret.note
-        return listOfNotNull(getString(R.string.pin_unlocked), note).joinToString("\n")
+    private fun settle(v: PinView, triesBefore: Int, secret: Secret): String {
+        val msg = when (v.state) {
+            PinUnlock.STATE_UNLOCKED -> getString(if (v.pinUsed == false) R.string.pin_unlocked_unused else R.string.pin_unlocked)
+            PinUnlock.STATE_WRONG_PIN -> v.triesAfter?.let { getString(R.string.pin_wrong, it) } ?: getString(R.string.pin_wrong_unknown)
+            else -> getString(R.string.pin_failed, v.state)
+        }
+        val note = SavedPins.settle(this, secret.card, PinUse.of(v, triesBefore), secret.saved, secret.keep) ?: secret.note
+        return listOfNotNull(msg, note).joinToString("\n")
     }
 
-    private fun wrong(v: PinView, secret: Secret): String {
-        val msg = v.triesAfter?.let { getString(R.string.pin_wrong, it) } ?: getString(R.string.pin_wrong_unknown)
-        val saved = secret.saved ?: return msg
-        SavedPins.vault(this).wrong(saved)
-        return msg + "\n" + getString(R.string.saved_pin_wrong)
-    }
-
-    private fun outcome(client: de.cwrau.gatekeeper.api.Client, reqId: String, secret: Secret): Pair<String, Boolean> {
+    private fun outcome(client: de.cwrau.gatekeeper.api.Client, reqId: String, triesBefore: Int, secret: Secret): Pair<String, Boolean> {
         val until = System.currentTimeMillis() + RESULT_WAIT_MS
-        while (alive && System.currentTimeMillis() < until) {
+        while (System.currentTimeMillis() < until) {
             val v = try {
                 client.pinRequest(reqId)
             } catch (e: ApiException) {
@@ -422,12 +427,8 @@ class PinActivity : Activity() {
                 Thread.sleep(POLL_MS)
                 continue
             }
-            when (v.state) {
-                PinUnlock.STATE_UNLOCKED -> return accepted(v, secret) to true
-                PinUnlock.STATE_WRONG_PIN -> return wrong(v, secret) to true
-                PinUnlock.STATE_DELIVERED -> Thread.sleep(POLL_MS)
-                else -> return getString(R.string.pin_failed, v.state) to true
-            }
+            if (v.state != PinUnlock.STATE_DELIVERED) return settle(v, triesBefore, secret) to true
+            Thread.sleep(POLL_MS)
         }
         return getString(R.string.pin_result_unknown) to true
     }
@@ -480,5 +481,6 @@ class PinActivity : Activity() {
         const val EXTRA_ID = "pin_id"
         private const val RESULT_WAIT_MS = 90_000L
         private const val POLL_MS = 2_000L
+        private val deliveries = Executors.newCachedThreadPool()
     }
 }

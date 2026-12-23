@@ -25,7 +25,7 @@ type Prompt struct {
 }
 
 type Prompter interface {
-	Prompt(ctx context.Context, p Prompt) (pin []byte, delivered func(), err error)
+	Prompt(ctx context.Context, p Prompt) (pin []byte, handed func(ok bool), err error)
 }
 
 func (s *Server) SetPrompter(p Prompter, timeout time.Duration) {
@@ -53,7 +53,7 @@ func (s *Server) servePrompt(conn net.Conn, peer int, req request) {
 		_, _ = io.Copy(io.Discard, conn)
 		cancel()
 	}()
-	pin, delivered, err := p.Prompt(ctx, Prompt{Peer: peer, Owner: req.PID, Serial: req.Serial, Tries: req.Tries})
+	pin, handed, err := p.Prompt(ctx, Prompt{Peer: peer, Owner: req.PID, Serial: req.Serial, Tries: req.Tries})
 	defer clear(pin)
 	if err != nil || pin == nil {
 		if err != nil {
@@ -63,8 +63,8 @@ func (s *Server) servePrompt(conn net.Conn, peer int, req request) {
 		return
 	}
 	err = writeAnswer(conn, pin)
-	if delivered != nil && err == nil {
-		delivered()
+	if handed != nil {
+		handed(err == nil)
 	}
 }
 

@@ -66,7 +66,10 @@ func (f *fakePIN) Unlock(_ context.Context, c pinremote.Call) ([]byte, string, e
 	return []byte(f.pin), "req1", nil
 }
 
-func (f *fakePIN) Report(id, state string, tries int) {
+func (f *fakePIN) Report(id, state string, used bool, tries int) {
+	if used {
+		state += " used"
+	}
 	f.reports <- fmt.Sprintf("%s %s %d", id, state, tries)
 }
 
@@ -147,6 +150,10 @@ func TestUnlockPINGoesToTheMatchingCardOnly(t *testing.T) {
 	ans := g.Sign(context.Background(), run.run.Handle(), "KEY", []byte("payload"))
 	if pin := h.Answer(ans.Retry, pinunlock.EventGetPIN, "12345678"); string(pin) != "123456" {
 		t.Fatalf("pin %q", pin)
+	}
+	g.Result(ans.Retry, pinunlock.Result{OK: true})
+	if r := p.report(t); r != "req1 unlocked used 3" {
+		t.Fatalf("report %q", r)
 	}
 }
 

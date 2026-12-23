@@ -98,6 +98,8 @@ class PinUnlockTest {
         assertThrows(IllegalArgumentException::class.java) { PinView.parse(viewJson().put("serial", "12 34")) }
         assertThrows(IllegalArgumentException::class.java) { PinView.parse(viewJson().put("content_sha256", "ab")) }
         assertEquals(2, PinView.parse(viewJson().put("tries_after", 2)).triesAfter)
+        assertNull(v.pinUsed)
+        assertEquals(false, PinView.parse(viewJson().put("pin_used", false)).pinUsed)
     }
 
     private fun tagViewJson(payload: String): JSONObject {

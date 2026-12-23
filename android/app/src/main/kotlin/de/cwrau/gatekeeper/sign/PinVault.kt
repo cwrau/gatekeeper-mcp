@@ -1,6 +1,7 @@
 package de.cwrau.gatekeeper.sign
 
 import de.cwrau.gatekeeper.api.PinUnlock
+import de.cwrau.gatekeeper.api.PinView
 import java.security.GeneralSecurityException
 import java.security.KeyFactory
 import java.security.MessageDigest
@@ -12,7 +13,28 @@ import javax.crypto.Cipher
 import javax.crypto.spec.OAEPParameterSpec
 import javax.crypto.spec.PSource
 
-class StoredPin(val blob: ByteArray, val name: String, val triesAtUse: Int?)
+class StoredPin(val blob: ByteArray, val name: String, val unsettled: Boolean = false, val forgets: Int = 0)
+
+enum class PinUse {
+    ACCEPTED,
+    REFUSED,
+    NOT_REFUSED,
+    UNKNOWN,
+    ;
+
+    companion object {
+        fun of(v: PinView, triesBefore: Int): PinUse {
+            val after = v.triesAfter
+            return when {
+                v.state == PinUnlock.STATE_WRONG_PIN -> REFUSED
+                v.state == PinUnlock.STATE_UNLOCKED && v.pinUsed == true -> ACCEPTED
+                v.pinUsed == false -> NOT_REFUSED
+                v.pinUsed == true && after != null && after >= triesBefore -> NOT_REFUSED
+                else -> UNKNOWN
+            }
+        }
+    }
+}
 
 class PinUnusableException : IllegalStateException("the saved PIN cannot be read")
 
@@ -20,12 +42,14 @@ interface PinStore {
     fun load(): Map<String, StoredPin>
     fun put(serial: String, pin: StoredPin)
     fun remove(serial: String)
+    fun clear()
 }
 
 interface PinKeys {
     fun publicKey(serial: String): PublicKey
     fun opener(serial: String): Cipher?
     fun delete(serial: String)
+    fun deleteAll()
 }
 
 object CardSerial {
@@ -47,23 +71,28 @@ object PinSeal {
 }
 
 class PinVault(private val store: PinStore, private val keys: PinKeys) {
+    private val inUse = HashSet<String>()
+    private var forgets = 0
+
     fun all(): Map<String, StoredPin> = store.load()
 
     fun has(serial: String): Boolean = serial in store.load()
 
     @Synchronized
-    fun usable(serial: String, triesLeft: Int): Boolean {
+    fun usable(serial: String): Boolean {
         val p = store.load()[serial] ?: return false
-        if (p.triesAtUse == null || triesLeft >= p.triesAtUse) return true
+        if (serial in inUse) return false
+        if (!p.unsettled) return true
         forget(serial)
         return false
     }
 
+    @Synchronized
     fun seal(serial: String, padded: ByteArray, name: String): StoredPin {
         require(padded.size == PinUnlock.PAD_LEN) { "invalid PIN" }
         val plain = binding(serial) + padded
         try {
-            return StoredPin(PinSeal.encrypt(keys.publicKey(serial), plain), name, null)
+            return StoredPin(PinSeal.encrypt(keys.publicKey(serial), plain), name, forgets = forgets)
         } finally {
             plain.fill(0)
         }
@@ -102,27 +131,49 @@ class PinVault(private val store: PinStore, private val keys: PinKeys) {
     }
 
     @Synchronized
-    fun using(serial: String, triesLeft: Int) {
+    fun using(serial: String) {
         val p = store.load()[serial] ?: return
-        store.put(serial, StoredPin(p.blob, p.name, triesLeft))
+        store.put(serial, StoredPin(p.blob, p.name, unsettled = true))
+        inUse.add(serial)
     }
 
     @Synchronized
-    fun worked(serial: String, candidate: StoredPin?) {
-        val p = candidate ?: store.load()[serial] ?: return
-        store.put(serial, StoredPin(p.blob, p.name, null))
+    fun settle(serial: String, use: PinUse) {
+        inUse.remove(serial)
+        when (use) {
+            PinUse.ACCEPTED, PinUse.NOT_REFUSED -> store.load()[serial]?.let { store.put(serial, StoredPin(it.blob, it.name)) }
+            PinUse.REFUSED -> forget(serial)
+            PinUse.UNKNOWN -> Unit
+        }
     }
 
-    fun wrong(serial: String) = forget(serial)
+    @Synchronized
+    fun release(serial: String, use: PinUse) {
+        if (serial in inUse) settle(serial, use)
+    }
+
+    @Synchronized
+    fun keep(serial: String, candidate: StoredPin): Boolean {
+        if (candidate.forgets != forgets) return false
+        inUse.remove(serial)
+        store.put(serial, StoredPin(candidate.blob, candidate.name))
+        return true
+    }
 
     @Synchronized
     fun forget(serial: String) {
+        forgets++
+        inUse.remove(serial)
         store.remove(serial)
         keys.delete(serial)
     }
 
+    @Synchronized
     fun forgetAll() {
-        for (serial in store.load().keys) forget(serial)
+        forgets++
+        inUse.clear()
+        store.clear()
+        keys.deleteAll()
     }
 
     private fun binding(serial: String): ByteArray = MessageDigest.getInstance("SHA-256").digest("gatekeeper saved pin v1\u0000$serial".toByteArray(Charsets.UTF_8))

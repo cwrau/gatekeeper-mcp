@@ -169,17 +169,17 @@ func TestUnlockDeliversThePINOnceAndReportsTheResult(t *testing.T) {
 	if err := h.s.Submit(id, "phone", true, enc, ct); !errors.Is(err, ErrAnswered) {
 		t.Fatalf("second answer: %v", err)
 	}
-	h.s.Report(id, StateWaiting, 1)
-	if v, _ = h.s.Get(id, "phone"); v.State != StateDelivered {
+	h.s.Report(id, StateWaiting, true, 1)
+	if v, _ = h.s.Get(id, "phone"); v.State != StateDelivered || v.PINUsed != nil {
 		t.Fatalf("a non-result state is ignored: %+v", v)
 	}
-	h.s.Report(id, StateWrongPIN, 2)
+	h.s.Report(id, StateWrongPIN, true, 2)
 	v, _ = h.s.Get(id, "phone")
-	if v.State != StateWrongPIN || v.TriesAfter == nil || *v.TriesAfter != 2 {
+	if v.State != StateWrongPIN || v.TriesAfter == nil || *v.TriesAfter != 2 || v.PINUsed == nil || !*v.PINUsed {
 		t.Fatalf("after report %+v", v)
 	}
-	h.s.Report(id, StateUnlocked, 3)
-	if v, _ = h.s.Get(id, "phone"); v.State != StateWrongPIN {
+	h.s.Report(id, StateUnlocked, false, 3)
+	if v, _ = h.s.Get(id, "phone"); v.State != StateWrongPIN || !*v.PINUsed {
 		t.Fatal("a result is reported once")
 	}
 	if !h.has("requested") || !h.has("delivered") || !h.has("wrong_pin") || h.acts.raised[0].Kind != actions.PINUnlock || h.acts.closed["act1"] != actions.Done {
@@ -291,7 +291,7 @@ func TestOneOpenRequestPerCard(t *testing.T) {
 	if _, _, err := h.s.Unlock(context.Background(), call); !errors.Is(err, ErrNotApplicable) {
 		t.Fatalf("second request while delivered: %v", err)
 	}
-	h.s.Report(id, StateWrongPIN, 2)
+	h.s.Report(id, StateWrongPIN, true, 2)
 	ctx, cancel := context.WithCancel(context.Background())
 	out, _ = h.start(ctx)
 	cancel()

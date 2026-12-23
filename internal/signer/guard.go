@@ -33,7 +33,7 @@ type Phone interface {
 
 type PINUnlocker interface {
 	Unlock(ctx context.Context, c pinremote.Call) ([]byte, string, error)
-	Report(id, state string, triesAfter int)
+	Report(id, state string, used bool, triesAfter int)
 }
 
 type Guard struct {
@@ -131,8 +131,9 @@ func (r *Run) End() {
 	}
 	r.g.rmu.Unlock()
 	for _, rt := range left {
+		used := rt.run.Seen().Handed
 		rt.run.End()
-		r.g.PIN.Report(rt.id, pinremote.StateFailed, -1)
+		r.g.PIN.Report(rt.id, pinremote.StateFailed, used, -1)
 	}
 	r.cancel()
 	r.run.End()
@@ -215,7 +216,7 @@ func (g *Guard) triesLeft(serial string) int {
 
 func (g *Guard) retry(r *Run, id string, pin []byte, serial string) (string, error) {
 	if t := g.triesLeft(serial); t < pinremote.MinTries {
-		g.PIN.Report(id, pinremote.StateFailed, t)
+		g.PIN.Report(id, pinremote.StateFailed, false, t)
 		return "", fmt.Errorf("the card PIN was not used: the card has %d PIN tries left or they could not be read", t)
 	}
 	nr, err := g.Handles.Begin()
@@ -225,14 +226,14 @@ func (g *Guard) retry(r *Run, id string, pin []byte, serial string) (string, err
 		}
 	}
 	if err != nil {
-		g.PIN.Report(id, pinremote.StateFailed, -1)
+		g.PIN.Report(id, pinremote.StateFailed, false, -1)
 		return "", fmt.Errorf("handing the PIN to gpg: %w", err)
 	}
 	g.rmu.Lock()
 	defer g.rmu.Unlock()
 	if g.runs[r.run.Handle()] != r {
 		nr.End()
-		g.PIN.Report(id, pinremote.StateFailed, -1)
+		g.PIN.Report(id, pinremote.StateFailed, false, -1)
 		return "", errors.New("the signing run ended")
 	}
 	if g.retries == nil {
@@ -250,6 +251,7 @@ func (g *Guard) Result(handle string, res pinunlock.Result) {
 	if rt == nil {
 		return
 	}
+	used := rt.run.Seen().Handed
 	rt.run.End()
 	state := pinremote.StateFailed
 	switch {
@@ -272,7 +274,7 @@ func (g *Guard) Result(handle string, res pinunlock.Result) {
 		r.phoneErr = errors.New("gpg failed to sign with the PIN entered on the phone")
 	}
 	r.mu.Unlock()
-	go func() { g.PIN.Report(rt.id, state, g.triesLeft(rt.serial)) }()
+	go func() { g.PIN.Report(rt.id, state, used, g.triesLeft(rt.serial)) }()
 }
 
 func (g *Guard) phoneSign(ctx context.Context, r *Run, key string, payload []byte) pinunlock.SignAnswer {

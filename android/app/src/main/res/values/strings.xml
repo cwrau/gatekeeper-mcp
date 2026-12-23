@@ -170,6 +170,7 @@
     <string name="pin_sending">Sending the sealed PIN…</string>
     <string name="pin_delivered">Delivered. Waiting for the laptop to use it…</string>
     <string name="pin_unlocked">The card accepted the PIN and signed.</string>
+    <string name="pin_unlocked_unused">Signed. The card was already unlocked, so it did not check the PIN.</string>
     <string name="pin_wrong">The card refused the PIN. PIN tries left: %1$d.</string>
     <string name="pin_wrong_unknown">The card refused the PIN.</string>
     <string name="pin_failed">The laptop could not use the PIN (%1$s).</string>
@@ -200,6 +201,8 @@
     <string name="saved_pin_lost">The saved PIN cannot be opened any more, for example because the fingerprints on this phone changed. It was deleted. Type the PIN.</string>
     <string name="saved_pin_kept">The PIN is saved on this phone.</string>
     <string name="saved_pin_not_kept">The PIN could not be saved: %1$s</string>
+    <string name="saved_pin_unsettled">It is not known whether the card accepted the saved PIN, so it was deleted. Type the PIN next time.</string>
+    <string name="saved_pin_not_checked">the card did not confirm it (it may have been unlocked already)</string>
     <string name="saved_pin_other_card">another card is plugged in than the one this PIN is for; the PIN was not tried</string>
     <string name="saved_pin_wrong">The saved PIN was deleted.</string>
     <string name="second_touch">Touch 2 of 2: %1$s</string>

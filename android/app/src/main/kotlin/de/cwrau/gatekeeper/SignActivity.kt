@@ -31,6 +31,7 @@ import de.cwrau.gatekeeper.sign.ClientSignApi
 import de.cwrau.gatekeeper.sign.CommitObject
 import de.cwrau.gatekeeper.sign.Entry
 import de.cwrau.gatekeeper.sign.PinUnusableException
+import de.cwrau.gatekeeper.sign.PinUse
 import de.cwrau.gatekeeper.sign.SignEngine
 import de.cwrau.gatekeeper.sign.SignView
 import de.cwrau.gatekeeper.sign.StoredPin
@@ -170,6 +171,7 @@ class SignActivity : Activity() {
         runOnUiThread {
             device = dev
             plugged = null
+            remember = false
             cardText = getString(R.string.card_reading)
             render()
         }
@@ -251,7 +253,7 @@ class SignActivity : Activity() {
         val serial = card?.serial?.takeIf { key != null }
         val name = card?.let { cardName(v, it.serial, it.shown) }.orEmpty()
         if (key != null) content.addView(text(getString(R.string.card_pin_for, name, key.fingerprint), bold = true))
-        if (card != null && serial != null && SavedPins.vault(this).usable(serial, card.tries)) {
+        if (card != null && serial != null && SavedPins.vault(this).usable(serial)) {
             content.addView(button(getString(R.string.saved_pin_use, name), canSign) { useSaved(v, serial, name) })
             content.addView(button(getString(R.string.saved_pin_forget, name), true) {
                 if (!step.form) return@button
@@ -420,9 +422,9 @@ class SignActivity : Activity() {
                 val engine = SignEngine(ClientSignApi(client) { alive }, v)
                 if (secret.saved && secret.card != null) {
                     engine.cardKey(card)
-                    SavedPins.vault(this).using(secret.card, card.pinTriesLeft())
+                    SavedPins.vault(this).using(secret.card)
                 }
-                val accepted = { if (secret.card != null) note = SavedPins.accepted(this, secret.card, secret.saved, secret.keep) ?: note }
+                val accepted = { if (secret.card != null) note = SavedPins.settle(this, secret.card, PinUse.ACCEPTED, secret.saved, secret.keep) ?: note }
                 val p = engine.run(card, pin, confirm, accepted) { p ->
                     runOnUiThread { status.text = getString(R.string.sign_progress, p.signed, p.total, p.counter) }
                 }
@@ -436,15 +438,13 @@ class SignActivity : Activity() {
             } catch (e: BadCommitException) {
                 getString(R.string.sign_stopped, e.message ?: "")
             } catch (e: com.yubico.yubikit.core.application.InvalidPinException) {
-                if (secret.saved && secret.card != null) {
-                    SavedPins.vault(this).wrong(secret.card)
-                    note = getString(R.string.saved_pin_wrong)
-                }
+                if (secret.card != null) note = SavedPins.settle(this, secret.card, PinUse.REFUSED, secret.saved, secret.keep)
                 getString(R.string.sign_wrong_pin, e.attemptsRemaining)
             } catch (e: Exception) {
                 getString(R.string.sign_error, e.message ?: e.javaClass.simpleName)
             } finally {
                 pin.fill('\u0000')
+                if (secret.saved && secret.card != null) note = SavedPins.finish(this, secret.card, PinUse.UNKNOWN) ?: note
             }
             val shown = listOfNotNull(msg, note).joinToString("\n")
             runOnUiThread { done(shown, true) }

@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -23,6 +24,7 @@ const (
 	maxProgram   = 64
 	triesTimeout = 30 * time.Second
 	agentTimeout = 5 * time.Second
+	shownBelow   = 3
 )
 
 var cardPrograms = []string{"gpg", "gpg2", "gpgsm", "ssh"}
@@ -43,11 +45,33 @@ type Prompter struct {
 	AgentPID func(context.Context) (int, error)
 	Unlock   func(context.Context, pinremote.TerminalCall) ([]byte, string, error)
 	Tries    func(ctx context.Context, serial string) (int, error)
-	Report   func(id, state string, triesAfter int)
+	Report   func(id, state string, used bool, triesAfter int)
 	Settle   time.Duration
+
+	mu    sync.Mutex
+	cards map[string]card
 }
 
-func (p *Prompter) Prompt(ctx context.Context, req pinunlock.Prompt) ([]byte, func(), error) {
+type card struct {
+	prompts int
+	most    int
+}
+
+func (p *Prompter) card(serial string, change func(*card)) card {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.cards == nil {
+		p.cards = map[string]card{}
+	}
+	c := p.cards[serial]
+	was := c
+	change(&c)
+	p.cards[serial] = c
+	return was
+}
+
+func (p *Prompter) Prompt(ctx context.Context, req pinunlock.Prompt) ([]byte, func(bool), error) {
+	turn := p.card(req.Serial, func(c *card) { c.prompts++ }).prompts + 1
 	prompt, err := p.describe(ctx, req)
 	if err != nil {
 		return nil, nil, err
@@ -56,7 +80,13 @@ func (p *Prompter) Prompt(ctx context.Context, req pinunlock.Prompt) ([]byte, fu
 	if err != nil {
 		return nil, nil, err
 	}
-	return pin, func() { go p.report(id, req.Serial, req.Tries) }, nil
+	return pin, func(ok bool) {
+		if !ok {
+			p.Report(id, pinremote.StateFailed, false, -1)
+			return
+		}
+		go p.report(id, req.Serial, req.Tries, turn)
+	}, nil
 }
 
 func (p *Prompter) describe(ctx context.Context, req pinunlock.Prompt) (pinremote.TerminalPrompt, error) {
@@ -94,18 +124,26 @@ func (p *Prompter) describe(ctx context.Context, req pinunlock.Prompt) (pinremot
 	}, nil
 }
 
-func (p *Prompter) report(id, serial string, before int) {
+func (p *Prompter) report(id, serial string, before, turn int) {
 	time.Sleep(p.Settle)
 	ctx, cancel := context.WithTimeout(context.Background(), triesTimeout)
 	defer cancel()
 	after, err := p.Tries(ctx, serial)
+	if err != nil {
+		p.Report(id, pinremote.StateFailed, true, -1)
+		return
+	}
+	seen := p.card(serial, func(c *card) { c.most = max(c.most, after) })
+	atLeast := before >= shownBelow
 	switch {
-	case err != nil:
-		p.Report(id, pinremote.StateFailed, -1)
-	case after < before:
-		p.Report(id, pinremote.StateWrongPIN, after)
+	case after < before || atLeast && after < seen.most:
+		p.Report(id, pinremote.StateWrongPIN, true, after)
+	case seen.prompts != turn, atLeast && seen.most == 0 && after > shownBelow:
+		p.Report(id, pinremote.StateFailed, true, -1)
+	case after < shownBelow:
+		p.Report(id, pinremote.StateFailed, true, after)
 	default:
-		p.Report(id, pinremote.StateUnlocked, after)
+		p.Report(id, pinremote.StateUnlocked, true, after)
 	}
 }
 
