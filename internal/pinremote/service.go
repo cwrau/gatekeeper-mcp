@@ -87,6 +87,7 @@ type View struct {
 	ID            string            `json:"id"`
 	Kind          string            `json:"kind"`
 	SSH           *SSHLogin         `json:"ssh,omitempty"`
+	Terminal      *TerminalPrompt   `json:"terminal,omitempty"`
 	CreatedAt     time.Time         `json:"created_at"`
 	ExpiresAt     time.Time         `json:"expires_at"`
 	Repo          string            `json:"repo,omitempty"`
@@ -128,6 +129,7 @@ type request struct {
 	tries      int
 	desc       phonesign.Description
 	ssh        *SSHLogin
+	terminal   *TerminalPrompt
 	payload    []byte
 	content    [32]byte
 	device     string
@@ -324,9 +326,12 @@ func (s *Service) open(n *request, name string) error {
 	if len(n.desc.Entries) > 0 && n.desc.Entries[0].Kind == phonesign.KindTag {
 		facts["kind"] = phonesign.KindTag
 	}
-	if n.ssh != nil {
+	switch {
+	case n.terminal != nil:
+		facts["program"], facts["caller"], facts["repo"] = n.terminal.Program, n.terminal.Caller, n.terminal.Directory
+	case n.ssh != nil:
 		facts["target"], facts["caller"], facts["host_key"] = n.ssh.Target(), n.ssh.Caller, n.ssh.HostKey
-	} else {
+	default:
 		facts["repo"], facts["caller"] = n.desc.Ctx.Repo, n.desc.Ctx.Session
 	}
 	s.record(audit.Record{Decision: "requested", Facts: facts})
@@ -335,6 +340,9 @@ func (s *Service) open(n *request, name string) error {
 }
 
 func (r *request) kind() string {
+	if r.terminal != nil {
+		return KindTerminal
+	}
 	if r.ssh != nil {
 		return KindSSH
 	}
@@ -342,6 +350,9 @@ func (r *request) kind() string {
 }
 
 func (r *request) target() string {
+	if r.terminal != nil {
+		return r.terminal.Program
+	}
 	if r.ssh != nil {
 		return r.ssh.Target()
 	}
@@ -404,7 +415,7 @@ func (s *Service) Pending() []Item {
 
 func (s *Service) viewLocked(r *request) View {
 	return View{
-		ID: r.id, Kind: r.kind(), SSH: r.ssh, CreatedAt: r.created, ExpiresAt: r.expires, Repo: r.desc.Ctx.Repo, Session: r.desc.Ctx.Session, Host: r.desc.Ctx.Host,
+		ID: r.id, Kind: r.kind(), SSH: r.ssh, Terminal: r.terminal, CreatedAt: r.created, ExpiresAt: r.expires, Repo: r.desc.Ctx.Repo, Session: r.desc.Ctx.Session, Host: r.desc.Ctx.Host,
 		Serial: r.serial, Fingerprint: r.fpr, TriesLeft: r.tries, Start: r.desc.Start, Entries: r.desc.Entries, Payload: r.payload,
 		ContentSHA256: hex.EncodeToString(r.content[:]), State: r.state, TriesAfter: r.triesAfter, Device: r.device,
 	}

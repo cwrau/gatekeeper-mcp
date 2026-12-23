@@ -16,9 +16,12 @@ import (
 	"github.com/cwrau/gatekeeper-mcp/internal/pinunlock"
 	"github.com/cwrau/gatekeeper-mcp/internal/signer"
 	"github.com/cwrau/gatekeeper-mcp/internal/sshagent"
+	"github.com/cwrau/gatekeeper-mcp/internal/terminalpin"
 )
 
 const phoneWaitBound = 9*time.Minute + 30*time.Second
+
+const cardSettle = 3 * time.Second
 
 func siblingExecutable(name string) string {
 	var candidates []string
@@ -183,6 +186,10 @@ func (a *app) startSigning(adminSocket string, phone *phonesign.Service, pin *pi
 	}
 	r := &pinentryRunner{server: pinunlock.NewServer(handles), done: make(chan error, 1)}
 	r.server.SetSigner(guard, phoneWaitBound)
+	r.server.SetPrompter(&terminalpin.Prompter{
+		Enabled: func() bool { return a.policy().Signing.PhoneEnabled() }, Self: os.Getpid(), Look: terminalpin.Look, AgentPID: terminalpin.AgentPID,
+		Unlock: pin.UnlockTerminal, Tries: g.PINTries, Report: pin.Report, Settle: cardSettle,
+	}, phoneWaitBound)
 	go func() { r.done <- r.server.Serve(ln) }()
 	r.close = func() error {
 		err := ln.Close()

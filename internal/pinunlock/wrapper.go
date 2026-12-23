@@ -67,6 +67,9 @@ func RunWrapper(e WrapperEnv) int {
 	if !ours {
 		path, err := realPinentry(e.Environ, e.Self)
 		if err == nil {
+			if socket := DefaultSocket(e.Environ); canDial(e, socket) && runProxy(e, path, socket) {
+				return 0
+			}
 			err = e.Exec(path, append([]string{path}, e.Args...), e.Environ)
 		}
 		fmt.Fprintln(e.Stderr, WrapperName+": cannot run the real pinentry:", err)

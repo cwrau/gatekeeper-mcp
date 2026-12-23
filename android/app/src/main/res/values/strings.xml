@@ -159,6 +159,11 @@
     <string name="pin_ssh_host_key">Server key %1$s</string>
     <string name="pin_ssh_warning">The card at the laptop stays unlocked for up to 10 minutes after its last use, at most 2 hours. Until then any program running as you on the laptop can use it without asking again: SSH logins to any server, signing commits, decryption.</string>
     <string name="pin_ssh_refused">Refused. The SSH login fails on the computer.</string>
+    <string name="pin_terminal_where">Gatekeeper %1$s\n%2$s in your terminal needs the card\nDirectory %3$s\nStarted by %4$s</string>
+    <string name="pin_terminal_card">Card %1$s\nPIN tries left: %2$d</string>
+    <string name="pin_terminal_warning">The PIN dialog on the laptop is open at the same time; the first answer wins. Gatekeeper cannot show what gets signed. The card then stays unlocked for up to 10 minutes after its last use, at most 2 hours, for any program running as you on the laptop.</string>
+    <string name="pin_terminal_refused">Refused on the phone. The PIN dialog on the laptop stays open.</string>
+    <string name="pin_notification_terminal">Terminal: %1$s. Tap to review.</string>
     <string name="pin_send">Send the PIN to the laptop</string>
     <string name="pin_confirm_title">Confirm sending the card PIN</string>
     <string name="pin_not_confirmed">Not confirmed: %1$s</string>
@@ -181,6 +186,7 @@
     <string name="card_named">%1$s (card %2$s)</string>
     <string name="card_unnamed">card %1$s</string>
     <string name="card_pin_for">PIN for: %1$s\nKey %2$s</string>
+    <string name="card_pin_for_terminal">PIN for: %1$s</string>
     <string name="saved_pin_use">Use the saved PIN of %1$s</string>
     <string name="saved_pin_remember">Remember this PIN for %1$s if it works. Only your fingerprint opens it.</string>
     <string name="saved_pin_forget">Forget the saved PIN of %1$s</string>

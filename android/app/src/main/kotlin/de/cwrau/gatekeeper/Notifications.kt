@@ -43,7 +43,7 @@ object Notifications {
         val n = Notification.Builder(ctx, CH_PIN)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(ctx.getString(R.string.pin_notification_title))
-            .setContentText(ctx.getString(if (item.ssh) R.string.pin_notification_ssh else R.string.pin_notification_text, Visible.text(item.label, keepNewlines = false)))
+            .setContentText(ctx.getString(if (item.ssh) R.string.pin_notification_ssh else if (item.terminal) R.string.pin_notification_terminal else R.string.pin_notification_text, Visible.text(item.label, keepNewlines = false)))
             .setContentIntent(pi)
             .setAutoCancel(true)
             .setVisibility(Notification.VISIBILITY_PRIVATE)

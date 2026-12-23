@@ -190,4 +190,33 @@ class PinUnlockTest {
         assertNull(PinUnlock.parseKey("!!"))
         assertNull(Client.parseQueue(JSONObject().put("version", "v").put("browser_logins", JSONArray())).pinKey)
     }
+
+    private fun terminalJson(): JSONObject = JSONObject()
+        .put("id", "0123456789ab").put("kind", "terminal").put("created_at", "2026-12-23T10:00:00Z").put("expires_at", "2026-12-23T10:05:00Z")
+        .put("repo", "/home/u/example").put("serial", "12345678").put("fingerprint", "").put("tries_left", 3).put("start", 0)
+        .put("entries", JSONArray()).put("payload", "").put("content_sha256", "ab".repeat(32)).put("state", "waiting")
+        .put("terminal", JSONObject().put("program", "git").put("command", "git commit").put("directory", "/home/u/example").put("caller", "app.scope"))
+
+    @Test
+    fun aTerminalRequestShowsTheCommandAndCarriesNothingElse() {
+        val v = PinView.parse(terminalJson())
+        assertEquals(TerminalPrompt("git", "git commit", "/home/u/example", "app.scope"), v.terminal)
+        assertNull(v.ssh)
+        assertNull(v.problem())
+        assertThrows(IllegalArgumentException::class.java) { PinView.parse(terminalJson().put("fingerprint", "3617E57AA4B7CD3637A93DCD80EC99A7F9B1BBF7")) }
+        assertThrows(org.json.JSONException::class.java) { PinView.parse(terminalJson().apply { remove("terminal") }) }
+        assertNotNull(PinView.parse(terminalJson().put("payload", Base64.getEncoder().encodeToString("tree x".toByteArray()))).problem())
+    }
+
+    @Test
+    fun aTerminalRequestIsListedByItsProgram() {
+        val items = PinUnlock.parseItems(
+            JSONArray().put(
+                JSONObject().put("id", "0123456789ab").put("kind", "terminal").put("target", "git").put("created_at", "c")
+                    .put("expires_at", "e").put("repo", "/home/u/example").put("state", "waiting"),
+            ),
+        )
+        assertEquals("git in /home/u/example", items.single().label)
+    }
 }
+

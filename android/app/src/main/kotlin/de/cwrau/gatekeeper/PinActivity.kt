@@ -175,7 +175,11 @@ class PinActivity : Activity() {
         }
         val origin = prefs.origin?.let { runCatching { URI(it).host }.getOrNull() }.orEmpty()
         val ssh = v.ssh
-        if (ssh == null) {
+        val terminal = v.terminal
+        if (terminal != null) {
+            content.addView(text(getString(R.string.pin_terminal_where, origin, Visible.text(terminal.program, keepNewlines = false), Visible.text(terminal.directory, keepNewlines = false), Visible.text(terminal.caller, keepNewlines = false)), bold = true))
+            content.addView(text(Visible.text(terminal.command, keepNewlines = false), mono = true))
+        } else if (ssh == null) {
             val host = Visible.text(v.host, keepNewlines = false)
             val repo = Visible.text(v.repo, keepNewlines = false)
             content.addView(text(if (v.aoe != null) getString(R.string.pin_where_aoe, origin, host, repo) else getString(R.string.pin_where, origin, host, repo, Visible.text(v.session, keepNewlines = false))))
@@ -193,15 +197,21 @@ class PinActivity : Activity() {
         if (ssh != null) {
             content.addView(text(getString(R.string.pin_ssh_host_key, if (ssh.hostKey.isEmpty()) "-" else Visible.text(ssh.hostKey, keepNewlines = false)), mono = true))
         }
-        content.addView(text(getString(R.string.pin_card, v.serial, v.fingerprint, v.triesLeft), mono = true))
+        val details = if (terminal != null) getString(R.string.pin_terminal_card, v.serial, v.triesLeft) else getString(R.string.pin_card, v.serial, v.fingerprint, v.triesLeft)
+        content.addView(text(details, mono = true))
         val expired = isExpired(v)
         shownExpired = expired
         countdown = null
         if (step.form) {
             content.addView(text(remaining(v), bold = true).also { countdown = it })
         }
-        content.addView(text(getString(if (ssh == null) R.string.pin_warning else R.string.pin_ssh_warning), bold = true))
-        if (ssh == null) content.addView(text(EntryViews.countText(this, v.entries), bold = true))
+        val warning = when {
+            terminal != null -> R.string.pin_terminal_warning
+            ssh != null -> R.string.pin_ssh_warning
+            else -> R.string.pin_warning
+        }
+        content.addView(text(getString(warning), bold = true))
+        if (ssh == null && terminal == null) content.addView(text(EntryViews.countText(this, v.entries), bold = true))
         for ((i, e) in v.entries.withIndex()) content.addView(EntryViews.entry(this, v.start + i, e))
         blocked?.let { content.addView(text(it, bold = true)) }
         if (step.close) {
@@ -210,7 +220,7 @@ class PinActivity : Activity() {
         }
         val ready = blocked == null && !expired
         val card = card(v)
-        content.addView(text(getString(R.string.card_pin_for, card, v.fingerprint), bold = true))
+        content.addView(text(if (terminal != null) getString(R.string.card_pin_for_terminal, card) else getString(R.string.card_pin_for, card, v.fingerprint), bold = true))
         val serial = CardSerial.of(v.serial)
         if (serial != null && SavedPins.vault(this).usable(serial, v.triesLeft)) {
             content.addView(button(getString(R.string.saved_pin_use, card), ready) { useSaved(v, serial) })
@@ -224,7 +234,7 @@ class PinActivity : Activity() {
         val field = pinField ?: PinField(this).also { pinField = it }
         content.addView(field)
         if (typing) field.focusInput()
-        if (serial != null && SavedPins.supported(this)) {
+        if (serial != null && terminal == null && SavedPins.supported(this)) {
             content.addView(CheckBox(this).apply {
                 text = getString(R.string.saved_pin_remember, card)
                 isChecked = remember
@@ -430,7 +440,13 @@ class PinActivity : Activity() {
         worker.execute {
             val msg = try {
                 client.refusePin(v.id, "refused on the phone")
-                getString(if (v.ssh == null) R.string.pin_refused else R.string.pin_ssh_refused)
+                getString(
+                    when {
+                        v.terminal != null -> R.string.pin_terminal_refused
+                        v.ssh != null -> R.string.pin_ssh_refused
+                        else -> R.string.pin_refused
+                    },
+                )
             } catch (e: Exception) {
                 getString(R.string.pin_error, e.message ?: e.javaClass.simpleName)
             }

@@ -34,6 +34,8 @@ type request struct {
 	Key     string  `json:"key,omitempty"`
 	Payload []byte  `json:"payload,omitempty"`
 	Result  *Result `json:"result,omitempty"`
+	PID     int     `json:"pid,omitempty"`
+	Tries   int     `json:"tries,omitempty"`
 }
 
 type response struct {
@@ -54,11 +56,14 @@ type Server struct {
 	conns map[net.Conn]struct{}
 	done  bool
 
-	ctx         context.Context
-	cancel      context.CancelFunc
-	signer      Signer
-	opens       atomic.Int32
-	signTimeout time.Duration
+	ctx           context.Context
+	cancel        context.CancelFunc
+	signer        Signer
+	prompter      Prompter
+	promptTimeout time.Duration
+	prompts       atomic.Int32
+	opens         atomic.Int32
+	signTimeout   time.Duration
 }
 
 func NewServer(a Answerer) *Server {
@@ -105,6 +110,13 @@ func (s *Server) Serve(ln net.Listener) error {
 }
 
 func validRequest(req request) bool {
+	if req.Event == EventPrompt {
+		return req.V == protoVersion && req.Handle == "" && req.Key == "" && req.Payload == nil && req.Result == nil &&
+			req.Serial != "" && len(req.Serial) <= maxSerial && req.PID > 0 && req.Tries > 0
+	}
+	if req.PID != 0 || req.Tries != 0 {
+		return false
+	}
 	if req.Event == EventOpen {
 		return req.V == protoVersion && req.Handle == "" && req.Serial == "" && req.Key == "" && req.Payload == nil && req.Result == nil
 	}
@@ -151,6 +163,9 @@ func (s *Server) handle(conn net.Conn) {
 		return
 	}
 	switch req.Event {
+	case EventPrompt:
+		s.servePrompt(conn, pid, req)
+		return
 	case EventOpen:
 		s.serveOpen(conn, pid)
 		return
