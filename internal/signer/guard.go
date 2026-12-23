@@ -296,7 +296,11 @@ func (g *Guard) phoneSign(ctx context.Context, r *Run, key string, payload []byt
 		return pinunlock.SignAnswer{Error: err.Error()}
 	}
 	r.phoneDone = true
-	slog.Info("commit signed on the phone", "device", res.Device, "request", res.RequestID)
+	what := "commit"
+	if _, e, err := phonesign.ParsePayload(payload); err == nil && e.Kind == phonesign.KindTag {
+		what = phonesign.KindTag
+	}
+	slog.Info(what+" signed on the phone", "device", res.Device, "request", res.RequestID)
 	return pinunlock.SignAnswer{Armor: res.Armor, Status: res.Status}
 }
 

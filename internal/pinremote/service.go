@@ -321,6 +321,9 @@ func (s *Service) open(n *request, name string) error {
 	}
 	s.reqs[id] = n
 	facts := map[string]string{"request_id": id, "kind": n.kind(), "serial": n.serial, "fingerprint": n.fpr, "tries_left": strconv.Itoa(n.tries)}
+	if len(n.desc.Entries) > 0 && n.desc.Entries[0].Kind == phonesign.KindTag {
+		facts["kind"] = phonesign.KindTag
+	}
 	if n.ssh != nil {
 		facts["target"], facts["caller"], facts["host_key"] = n.ssh.Target(), n.ssh.Caller, n.ssh.HostKey
 	} else {

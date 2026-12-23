@@ -413,6 +413,13 @@ func (s *Service) Sign(ctx context.Context, call Call) (Result, error) {
 	return out.res, out.err
 }
 
+func kindOf(e Entry) string {
+	if e.Kind == KindTag {
+		return KindTag
+	}
+	return "commit"
+}
+
 func (s *Service) enqueueLocked(call Call, c Commit, single Entry, keys []pgpsig.Key) (*current, *request, error) {
 	if s.stopped {
 		return nil, nil, ErrStopped
@@ -460,6 +467,7 @@ func (s *Service) enqueueLocked(call Call, c Commit, single Entry, keys []pgpsig
 		}
 	}
 	s.reqs[id] = r
+	s.record(audit.Record{Decision: "requested", Facts: map[string]string{"request_id": id, "kind": kindOf(single), "repo": r.ctx.Repo, "caller": r.ctx.Session}})
 	s.notifyLocked()
 	return cur, r, nil
 }

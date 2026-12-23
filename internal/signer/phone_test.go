@@ -1,8 +1,11 @@
 package signer
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
+	"strings"
 	"testing"
 
 	"github.com/cwrau/gatekeeper-mcp/internal/actions"
@@ -140,5 +143,30 @@ func TestPhoneBatchEntryIsPassed(t *testing.T) {
 	g.Sign(context.Background(), run.run.Handle(), "KEY", []byte("p"))
 	if p.calls[0].Batch != b || p.calls[0].Index != 0 {
 		t.Fatalf("call %+v", p.calls[0])
+	}
+}
+
+func TestTheServiceLogNamesWhatWasSignedOnThePhone(t *testing.T) {
+	for want, payload := range map[string]string{
+		"commit signed on the phone": "tree x\n\nm",
+		"tag signed on the phone":    "object 1111111111111111111111111111111111111111\ntype commit\ntag v1\ntagger T <t@example.com> 1 +0000\n\nm",
+	} {
+		t.Run(want, func(t *testing.T) {
+			var log bytes.Buffer
+			old := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+			defer slog.SetDefault(old)
+			g, h := phoneGuard(&fakePhone{res: phonesign.Result{Armor: "ARMOR", Status: "STATUS\n"}})
+			run, err := g.Begin()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer run.End()
+			h.Answer(run.run.Handle(), pinunlock.EventConfirm, "")
+			g.Sign(context.Background(), run.run.Handle(), "KEY", []byte(payload))
+			if !strings.Contains(log.String(), want) {
+				t.Fatalf("log %q", log.String())
+			}
+		})
 	}
 }

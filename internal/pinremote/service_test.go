@@ -380,3 +380,29 @@ func TestACommitFromAnAbsoluteUglyDirectoryGetsAValidActionNameAndAnAuditedCalle
 	}
 	t.Fatal("no requested record")
 }
+
+func TestATagPINRequestIsAuditedAsATagAndStaysACommitForTheApp(t *testing.T) {
+	h := newHarness(t)
+	h.s.o.Describe = func(_ context.Context, c phonesign.Call) (phonesign.Description, error) {
+		return phonesign.Description{Ctx: c.Ctx, Entries: []phonesign.Entry{{Kind: phonesign.KindTag, Tag: "v1.0", Author: "T", Message: "m"}}}, nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	out, id := h.start(ctx)
+	v, err := h.s.Get(id, "")
+	if err != nil || v.Kind != KindCommit {
+		t.Fatalf("view kind %q, %v", v.Kind, err)
+	}
+	cancel()
+	<-out
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, r := range h.audit {
+		if r.Decision == "requested" {
+			if r.Facts["kind"] != "tag" {
+				t.Fatalf("audit facts %+v", r.Facts)
+			}
+			return
+		}
+	}
+	t.Fatal("no requested record")
+}

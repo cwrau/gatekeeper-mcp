@@ -594,3 +594,23 @@ func TestAnAbsoluteUglyDirectoryGetsAValidActionName(t *testing.T) {
 	f.s.Stop()
 	<-ch
 }
+
+func TestARaisedRequestIsAuditedWithItsKindCallerAndDirectory(t *testing.T) {
+	for kind, p := range map[string][]byte{"commit": payload(treeA, nil, "", "m\n"), "tag": tagPayload(parentA, "commit", "v1.0", taggerr, "m\n")} {
+		t.Run(kind, func(t *testing.T) {
+			f := newFixture(t)
+			ch := f.start(Call{KeyArg: "card", Payload: p, Ctx: Context{Repo: "example/repo", Session: "aoe session abc"}})
+			v := f.waitPending(t, 0)
+			f.mu.Lock()
+			records := slices.Clone(f.records)
+			f.mu.Unlock()
+			if len(records) != 1 || records[0].Decision != "requested" || records[0].Tool != auditTool ||
+				records[0].Facts["request_id"] != v.ID || records[0].Facts["kind"] != kind ||
+				records[0].Facts["repo"] != "example/repo" || records[0].Facts["caller"] != "aoe session abc" {
+				t.Fatalf("records %+v", records)
+			}
+			f.s.Stop()
+			<-ch
+		})
+	}
+}
