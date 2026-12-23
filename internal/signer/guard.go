@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -41,9 +43,12 @@ type Guard struct {
 	Phone   Phone
 	PIN     PINUnlocker
 	Tries   func(ctx context.Context, serial string) (int, error)
+	Who     func(pid int) Who
+	Now     func() time.Time
 
-	mu   sync.Mutex
-	last string
+	mu    sync.Mutex
+	last  string
+	quiet map[string]time.Time
 
 	rmu     sync.Mutex
 	runs    map[string]*Run
@@ -57,12 +62,24 @@ type retry struct {
 	serial string
 }
 
-const triesTimeout = 15 * time.Second
+const (
+	triesTimeout = 15 * time.Second
+	QuietFor     = time.Hour
+	maxQuiet     = 256
+)
+
+var errQuiet = errors.New("the card PIN was asked for on the phone within the last hour and not entered")
 
 type RunOptions struct {
-	Ctx   phonesign.Context
-	Batch *phonesign.Batch
-	Index int
+	Ctx        phonesign.Context
+	Batch      *phonesign.Batch
+	Index      int
+	QuietGroup string
+}
+
+type Who struct {
+	Label string
+	Group string
 }
 
 type Run struct {
@@ -147,6 +164,10 @@ func (g *Guard) unlock(ctx context.Context, r *Run, serial, key string, payload 
 		r.mu.Unlock()
 		return fallback
 	}
+	if q := r.opts.QuietGroup; q != "" && g.isQuiet(q) {
+		r.mu.Unlock()
+		return pinunlock.SignAnswer{Error: errQuiet.Error()}
+	}
 	r.unlocking = true
 	r.mu.Unlock()
 	ctx, cancel := context.WithCancel(ctx)
@@ -160,13 +181,16 @@ func (g *Guard) unlock(ctx context.Context, r *Run, serial, key string, payload 
 		r.unlocking = false
 		r.mu.Unlock()
 		slog.Info("the PIN cannot be asked on the phone", "reason", err)
-		return fallback
+		return pinunlock.SignAnswer{Fallback: true, Note: err.Error()}
 	}
 	handle := ""
 	if err == nil {
 		handle, err = g.retry(r, id, pin, serial)
 	}
 	if err != nil {
+		if q := r.opts.QuietGroup; q != "" {
+			g.hush(q)
+		}
 		r.mu.Lock()
 		r.phoneErr = err
 		r.mu.Unlock()
@@ -239,6 +263,9 @@ func (g *Guard) Result(handle string, res pinunlock.Result) {
 	switch state {
 	case pinremote.StateUnlocked:
 		r.phoneDone = true
+		if q := r.opts.QuietGroup; q != "" {
+			g.wake(q)
+		}
 	case pinremote.StateWrongPIN:
 		r.phoneErr = errors.New("the card refused the PIN entered on the phone")
 	default:
@@ -419,4 +446,64 @@ func (r *runner) openpgpProgram(ctx context.Context, dir string, env, args []str
 		}
 	}
 	return "gpg", true
+}
+
+func (g *Guard) now() time.Time {
+	if g.Now != nil {
+		return g.Now()
+	}
+	return time.Now()
+}
+
+func (g *Guard) isQuiet(key string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	until, ok := g.quiet[key]
+	if ok && !g.now().Before(until) {
+		delete(g.quiet, key)
+		return false
+	}
+	return ok
+}
+
+func (g *Guard) hush(key string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := g.now()
+	if g.quiet == nil {
+		g.quiet = map[string]time.Time{}
+	}
+	if len(g.quiet) >= maxQuiet {
+		for k, until := range g.quiet {
+			if !now.Before(until) {
+				delete(g.quiet, k)
+			}
+		}
+	}
+	g.quiet[key] = now.Add(QuietFor)
+}
+
+func (g *Guard) wake(key string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	delete(g.quiet, key)
+}
+
+func (g *Guard) Open(pid int) (string, func(), error) {
+	var who Who
+	if g != nil && g.Who != nil {
+		who = g.Who(pid)
+	}
+	ctx := phonesign.Context{Session: who.Label}
+	if cwd, err := os.Readlink("/proc/" + strconv.Itoa(pid) + "/cwd"); err == nil {
+		ctx.Repo = cwd
+	}
+	run, err := g.BeginWith(RunOptions{Ctx: ctx, QuietGroup: who.Group})
+	if err != nil {
+		return "", nil, err
+	}
+	if run.run == nil {
+		return "", nil, errors.New("signing runs are not available")
+	}
+	return run.run.Handle(), run.End, nil
 }

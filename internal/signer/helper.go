@@ -25,8 +25,7 @@ const (
 	PhoneWait   = 10 * time.Minute
 	killTimeout = 2 * time.Second
 
-	sessionHint = HelperName + ": not signed. Agent sessions never open a PIN dialog, so this fails while the card is missing or its PIN is not cached.\n" +
-		HelperName + ": use the git_commit tool of the gatekeeper MCP server instead, it asks the user on the phone. Do not turn signing off."
+	noDialog = "No PIN dialog was opened on the laptop."
 )
 
 type HelperEnv struct {
@@ -91,6 +90,10 @@ func RunHelper(e HelperEnv) int {
 		code, _ := runGPG(e, prog, bound, io.MultiReader(bytes.NewReader(payload), e.Stdin), e.Stdout, e.Stderr)
 		return code
 	}
+	return signViaHandle(e, prog, bound, key, payload, "")
+}
+
+func signViaHandle(e HelperEnv, prog string, bound time.Duration, key string, payload []byte, unreached string) int {
 	var out, errb bytes.Buffer
 	code, timeout := runGPG(e, prog, bound, bytes.NewReader(payload), &out, &errb)
 	flush := func() {
@@ -116,9 +119,18 @@ func RunHelper(e HelperEnv) int {
 	case ok && ans.Error != "":
 		flush()
 		fmt.Fprintf(e.Stderr, "%s: signing on the phone failed: %s\n", HelperName, ans.Error)
+		if unreached != "" {
+			fmt.Fprintln(e.Stderr, HelperName+": "+noDialog)
+		}
 		return code
 	}
 	flush()
+	if unreached != "" {
+		fmt.Fprintln(e.Stderr, unreached)
+		if ok && ans.Note != "" {
+			fmt.Fprintf(e.Stderr, "%s: gatekeeper: %s\n", HelperName, ans.Note)
+		}
+	}
 	return code
 }
 
@@ -144,15 +156,68 @@ func runSession(e HelperEnv, bound time.Duration) int {
 		fmt.Fprintln(e.Stderr, HelperName+":", err)
 		return 2
 	}
-	_, signs := phoneEligible(e.Args)
-	if signs {
-		e.Args = append([]string{"--pinentry-mode=cancel"}, e.Args...)
+	key, signs := phoneEligible(e.Args)
+	if !signs {
+		code, _ := runGPG(e, prog, bound, e.Stdin, e.Stdout, e.Stderr)
+		return code
 	}
-	code, _ := runGPG(e, prog, bound, e.Stdin, e.Stdout, e.Stderr)
-	if signs && code != 0 {
-		fmt.Fprintln(e.Stderr, sessionHint)
+	payload, err := io.ReadAll(io.LimitReader(e.Stdin, pinunlock.MaxSignPayload+1))
+	if err != nil {
+		fmt.Fprintln(e.Stderr, HelperName+": reading the payload:", err)
+		return 2
 	}
-	return code
+	cancel := e
+	cancel.Args = append([]string{"--pinentry-mode=cancel"}, e.Args...)
+	var out, errb bytes.Buffer
+	code, timeout := runGPG(cancel, prog, bound, io.MultiReader(bytes.NewReader(payload), e.Stdin), &out, &errb)
+	flush := func() {
+		_, _ = e.Stdout.Write(out.Bytes())
+		_, _ = e.Stderr.Write(errb.Bytes())
+	}
+	if code == 0 || timeout || len(payload) > pinunlock.MaxSignPayload {
+		flush()
+		if code != 0 && !timeout {
+			fmt.Fprintf(e.Stderr, "%s: not signed: the commit is larger than the %d bytes the phone shows. %s\n", HelperName, pinunlock.MaxSignPayload, noDialog)
+		}
+		return code
+	}
+	fail := func(why string) int {
+		flush()
+		fmt.Fprintf(e.Stderr, "%s: not signed: gpg failed, the card may need its PIN or to be plugged in, %s %s\n", HelperName, why, noDialog)
+		return code
+	}
+	if !wrapperConfigured(e.Environ) {
+		return fail("and " + pinunlock.WrapperName + " is not the pinentry-program of gpg-agent, so gatekeeper cannot ask the phone.")
+	}
+	handle, closeRun, ok := pinunlock.Open(e.Dial, e.Environ)
+	if !ok {
+		return fail("and gatekeeper is not reachable to ask the phone.")
+	}
+	defer closeRun()
+	e.Environ = append(without(e.Environ, pinunlock.EnvUserData), pinunlock.EnvUserData+"="+pinunlock.UserDataPrefix+handle)
+	return signViaHandle(e, prog, bound, key, payload, HelperName+": not signed: gpg failed, the card may need its PIN or to be plugged in, and gatekeeper could not ask the phone (no device can take it, the card is not in signing.card_keys, or another PIN request is waiting). "+noDialog)
+}
+
+func wrapperConfigured(environ []string) bool {
+	home := lookup(environ, "GNUPGHOME")
+	if home == "" {
+		h := lookup(environ, "HOME")
+		if h == "" {
+			return false
+		}
+		home = filepath.Join(h, ".gnupg")
+	}
+	b, err := os.ReadFile(filepath.Join(home, "gpg-agent.conf"))
+	if err != nil {
+		return false
+	}
+	program := ""
+	for l := range strings.Lines(string(b)) {
+		if f := strings.Fields(l); len(f) == 2 && f[0] == "pinentry-program" {
+			program = f[1]
+		}
+	}
+	return filepath.Base(program) == pinunlock.WrapperName
 }
 
 func retryGPG(e HelperEnv, prog string, bound time.Duration, handle string, payload []byte) int {

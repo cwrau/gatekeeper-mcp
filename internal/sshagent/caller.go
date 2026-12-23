@@ -22,6 +22,8 @@ type Caller struct {
 
 func (c Caller) own() bool { return !c.Agent && !c.Service }
 
+func (c Caller) Group() string { return c.group() }
+
 func (c Caller) group() string {
 	if transientUnit.MatchString(c.Name) {
 		return "run-*.service"

@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -36,7 +37,8 @@ type request struct {
 }
 
 type response struct {
-	PIN []byte `json:"pin,omitempty"`
+	PIN    []byte `json:"pin,omitempty"`
+	Handle string `json:"handle,omitempty"`
 }
 
 type Answerer interface {
@@ -55,6 +57,7 @@ type Server struct {
 	ctx         context.Context
 	cancel      context.CancelFunc
 	signer      Signer
+	opens       atomic.Int32
 	signTimeout time.Duration
 }
 
@@ -102,6 +105,9 @@ func (s *Server) Serve(ln net.Listener) error {
 }
 
 func validRequest(req request) bool {
+	if req.Event == EventOpen {
+		return req.V == protoVersion && req.Handle == "" && req.Serial == "" && req.Key == "" && req.Payload == nil && req.Result == nil
+	}
 	if req.V != protoVersion || !ValidHandle(req.Handle) || len(req.Serial) > maxSerial {
 		return false
 	}
@@ -131,7 +137,7 @@ func (s *Server) handle(conn net.Conn) {
 		}
 	}()
 	_ = conn.SetDeadline(time.Now().Add(connTimeout))
-	_, uid, err := s.peer(conn)
+	pid, uid, err := s.peer(conn)
 	if err != nil || uid != os.Getuid() {
 		return
 	}
@@ -145,6 +151,9 @@ func (s *Server) handle(conn net.Conn) {
 		return
 	}
 	switch req.Event {
+	case EventOpen:
+		s.serveOpen(conn, pid)
+		return
 	case EventSign:
 		s.serveSign(conn, req)
 		return

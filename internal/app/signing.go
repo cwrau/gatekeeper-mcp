@@ -156,6 +156,15 @@ func (a *app) newPhoneSigner(al *audit.Log, g *phonesign.GPG) *phonesign.Service
 	})
 }
 
+func callerOf(pid int) signer.Who {
+	c := sshagent.CallerOf(pid)
+	w := signer.Who{Label: c.Name}
+	if c.Service {
+		w.Group = c.Group()
+	}
+	return w
+}
+
 func (a *app) startSigning(adminSocket string, phone *phonesign.Service, pin *pinremote.Service, g *phonesign.GPG) (*signer.Guard, func() error) {
 	handles := pinunlock.NewHandles()
 	helper := siblingExecutable(signer.HelperName)
@@ -164,7 +173,7 @@ func (a *app) startSigning(adminSocket string, phone *phonesign.Service, pin *pi
 	}
 	guard := &signer.Guard{
 		Handles: handles, Actions: signRaiser{Registry: a.actions, wake: a.devices.Wake},
-		Helper: func() string { return helper }, Phone: phone, PIN: pin, Tries: g.PINTries,
+		Helper: func() string { return helper }, Phone: phone, PIN: pin, Tries: g.PINTries, Who: callerOf,
 	}
 	sock := pinentrySocket(adminSocket)
 	ln, err := admin.Listen(sock)

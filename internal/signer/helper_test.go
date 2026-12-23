@@ -92,7 +92,7 @@ func TestSessionHelperOnlyChangesSigning(t *testing.T) {
 				Args: c.args, Environ: []string{"PATH=" + dir + ":/usr/bin:/bin", "RC=" + c.rc, agentid.Env + "=1"},
 				Stdin: strings.NewReader("payload"), Stdout: &out, Stderr: &errb, Self: "/nonexistent",
 			})
-			if strconv.Itoa(code) != c.rc || out.String() != c.out || strings.Contains(errb.String(), "git_commit") != c.hint {
+			if strconv.Itoa(code) != c.rc || out.String() != c.out || strings.Contains(errb.String(), "No PIN dialog") != c.hint {
 				t.Fatalf("code %d out %q err %q", code, out.String(), errb.String())
 			}
 		})
@@ -168,7 +168,7 @@ func TestAPlainCommitInASessionFailsWithoutADialog(t *testing.T) {
 	must("git", "init", "-q", "repo")
 	commit := []string{"-C", "repo", "-c", "user.name=T", "-c", "user.email=test@example.com", "-c", "user.signingkey=test@example.com", "commit", "-q", "-S", "--allow-empty", "-m", "x"}
 	out, err := run("git", commit...)
-	if err == nil || !strings.Contains(out, "git_commit tool of the gatekeeper MCP server") {
+	if err == nil || !strings.Contains(out, "No PIN dialog was opened") {
 		t.Fatalf("locked key: %v %s", err, out)
 	}
 	if _, err := os.Stat(dialogs); !os.IsNotExist(err) {
@@ -176,7 +176,7 @@ func TestAPlainCommitInASessionFailsWithoutADialog(t *testing.T) {
 	}
 	session := env
 	env = append(slices.Clone(env), agentid.Env+"=0")
-	if out, err := run("git", commit...); err == nil || strings.Contains(out, "gatekeeper MCP server") {
+	if out, err := run("git", commit...); err == nil || strings.Contains(out, "No PIN dialog") {
 		t.Fatalf("your own commit with a cancelled dialog: %v %s", err, out)
 	}
 	if _, err := os.Stat(dialogs); err != nil {

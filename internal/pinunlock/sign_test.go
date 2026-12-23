@@ -1,10 +1,13 @@
 package pinunlock
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -22,6 +25,9 @@ type fakeSigner struct {
 	block   chan struct{}
 	ctxErr  error
 	results []string
+	openErr error
+	opened  []int
+	ended   chan struct{}
 }
 
 func (f *fakeSigner) Result(handle string, r Result) {
@@ -179,5 +185,120 @@ func TestCloseCancelsWaitingSign(t *testing.T) {
 	defer f.mu.Unlock()
 	if f.ctxErr == nil {
 		t.Fatal("signer context not cancelled on close")
+	}
+}
+
+func (f *fakeSigner) Open(pid int) (string, func(), error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.openErr != nil {
+		return "", nil, f.openErr
+	}
+	f.opened = append(f.opened, pid)
+	f.ended = make(chan struct{})
+	ended := f.ended
+	return strings.Repeat("c", handleLen), func() { close(ended) }, nil
+}
+
+func openEnv(sock string) []string { return []string{SocketEnv + "=" + sock} }
+
+func TestOpenGivesAHandleUntilTheConnectionCloses(t *testing.T) {
+	f := &fakeSigner{}
+	_, sock := signServer(t, f)
+	handle, closeRun, ok := Open(nil, openEnv(sock))
+	if !ok || handle != strings.Repeat("c", handleLen) {
+		t.Fatalf("handle %q ok %v", handle, ok)
+	}
+	f.mu.Lock()
+	ended := f.ended
+	pids := slices.Clone(f.opened)
+	f.mu.Unlock()
+	if len(pids) != 1 || pids[0] != os.Getpid() {
+		t.Fatalf("opened for %v", pids)
+	}
+	select {
+	case <-ended:
+		t.Fatal("the run ended while the helper still holds the connection")
+	case <-time.After(50 * time.Millisecond):
+	}
+	closeRun()
+	select {
+	case <-ended:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the run did not end after the connection closed")
+	}
+}
+
+func TestOpenWithoutSocketSignerOrRoom(t *testing.T) {
+	if _, _, ok := Open(nil, nil); ok {
+		t.Fatal("opened without a socket")
+	}
+	if _, _, ok := Open(nil, openEnv(filepath.Join(t.TempDir(), "none.sock"))); ok {
+		t.Fatal("opened without a server")
+	}
+	f := &fakeSigner{openErr: errors.New("full")}
+	_, sock := signServer(t, f)
+	if _, _, ok := Open(nil, openEnv(sock)); ok {
+		t.Fatal("opened although the signer refused")
+	}
+	sock2 := filepath.Join(t.TempDir(), "p.sock")
+	ln, err := net.Listen("unix", sock2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := NewServer(NewHandles())
+	done := make(chan error, 1)
+	go func() { done <- s.Serve(ln) }()
+	defer func() { _ = ln.Close(); s.Close(); <-done }()
+	if _, _, ok := Open(nil, openEnv(sock2)); ok {
+		t.Fatal("opened on a server without a signer")
+	}
+}
+
+func TestOpenIsLimitedAndServerCloseEndsRuns(t *testing.T) {
+	f := &fakeSigner{}
+	s, sock := signServer(t, f)
+	var closers []func()
+	for range maxOpens {
+		_, c, ok := Open(nil, openEnv(sock))
+		if !ok {
+			t.Fatal("open refused below the limit")
+		}
+		closers = append(closers, c)
+	}
+	if _, _, ok := Open(nil, openEnv(sock)); ok {
+		t.Fatal("opened above the limit")
+	}
+	f.mu.Lock()
+	ended := f.ended
+	f.mu.Unlock()
+	s.Close()
+	select {
+	case <-ended:
+	case <-time.After(2 * time.Second):
+		t.Fatal("close did not end the open runs")
+	}
+	for _, c := range closers {
+		c()
+	}
+}
+
+func TestOpenRejectsOtherFieldsAndBadHandles(t *testing.T) {
+	f := &fakeSigner{}
+	_, sock := signServer(t, f)
+	conn, err := net.Dial("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	_, _ = conn.Write([]byte(`{"v":1,"event":"open","handle":"` + strings.Repeat("a", handleLen) + `"}` + "\n"))
+	line, _ := bufio.NewReader(conn).ReadString('\n')
+	if strings.Contains(line, "handle") {
+		t.Fatalf("answered %q", line)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.opened) != 0 {
+		t.Fatal("opened with a handle in the request")
 	}
 }

@@ -241,3 +241,14 @@ func TestNoUnlockerFallsBack(t *testing.T) {
 		t.Fatalf("answer %+v", ans)
 	}
 }
+
+func TestUnlockNotApplicableTellsTheHelperWhy(t *testing.T) {
+	p := &fakePIN{err: fmt.Errorf("%w: the key is not one of signing.card_keys", pinremote.ErrNotApplicable), reports: make(chan string, 4)}
+	g, h := unlockGuard(p)
+	run := pinPrompted(t, g, h)
+	defer run.End()
+	ans := g.Sign(context.Background(), run.run.Handle(), "KEY", []byte("payload"))
+	if !ans.Fallback || !strings.Contains(ans.Note, "signing.card_keys") {
+		t.Fatalf("answer %+v", ans)
+	}
+}

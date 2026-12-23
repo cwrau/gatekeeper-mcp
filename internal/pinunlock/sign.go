@@ -1,6 +1,7 @@
 package pinunlock
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -12,10 +13,13 @@ import (
 const (
 	EventSign      Event = "sign"
 	EventResult    Event = "result"
+	EventOpen      Event = "open"
 	MaxSignPayload       = 64 << 10
 	maxSignKey           = 256
 	maxSignAnswer        = 16 << 10
 	signMargin           = 30 * time.Second
+	maxOpens             = 4
+	openMax              = 20 * time.Minute
 )
 
 type SignAnswer struct {
@@ -23,6 +27,7 @@ type SignAnswer struct {
 	Status   string `json:"status,omitempty"`
 	Error    string `json:"error,omitempty"`
 	Fallback bool   `json:"fallback,omitempty"`
+	Note     string `json:"note,omitempty"`
 	Retry    string `json:"retry,omitempty"`
 }
 
@@ -34,6 +39,66 @@ type Result struct {
 type Signer interface {
 	Sign(ctx context.Context, handle, key string, payload []byte) SignAnswer
 	Result(handle string, r Result)
+	Open(pid int) (handle string, end func(), err error)
+}
+
+func (s *Server) serveOpen(conn net.Conn, pid int) {
+	s.mu.Lock()
+	sg := s.signer
+	s.mu.Unlock()
+	if sg == nil || s.opens.Add(1) > maxOpens {
+		if sg != nil {
+			s.opens.Add(-1)
+		}
+		_, _ = conn.Write([]byte("{}\n"))
+		return
+	}
+	defer s.opens.Add(-1)
+	handle, end, err := sg.Open(pid)
+	if err != nil {
+		_, _ = conn.Write([]byte("{}\n"))
+		return
+	}
+	defer end()
+	b, err := json.Marshal(response{Handle: handle})
+	if err != nil {
+		return
+	}
+	_ = conn.SetDeadline(time.Now().Add(openMax))
+	if _, err := conn.Write(append(b, '\n')); err != nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, conn)
+}
+
+func Open(dial func(string) (net.Conn, error), environ []string) (handle string, closeRun func(), ok bool) {
+	sock := DefaultSocket(environ)
+	if sock == "" {
+		return "", nil, false
+	}
+	if dial == nil {
+		dial = DialSocket
+	}
+	conn, err := dial(sock)
+	if err != nil {
+		return "", nil, false
+	}
+	_ = conn.SetDeadline(time.Now().Add(answerTimeout))
+	b, err := json.Marshal(request{V: protoVersion, Event: EventOpen})
+	if err == nil {
+		_, err = conn.Write(append(b, '\n'))
+	}
+	var line []byte
+	if err == nil {
+		line, err = bufio.NewReaderSize(conn, maxAnswer+1).ReadSlice('\n')
+	}
+	var resp response
+	if err != nil || json.Unmarshal(line, &resp) != nil || !ValidHandle(resp.Handle) {
+		_ = conn.Close()
+		return "", nil, false
+	}
+	_ = conn.SetDeadline(time.Time{})
+	return resp.Handle, func() { _ = conn.Close() }, true
 }
 
 func (s *Server) SetSigner(sg Signer, timeout time.Duration) {
