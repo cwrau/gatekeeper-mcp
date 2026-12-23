@@ -33,6 +33,7 @@ class SignEngine(private val api: SignApi, private val first: SignView) {
     init {
         require(!first.accepted) { "this request was already accepted on ${first.device.ifEmpty { "another device" }}" }
         require(total > 0) { "the request lists no commits" }
+        require(total == 1 || first.entries.none { it.isTag }) { "a tag cannot be part of a list" }
     }
 
     fun cardKey(card: Card): CardKey {
@@ -61,13 +62,14 @@ class SignEngine(private val api: SignApi, private val first: SignView) {
             if (view.id != first.id || view.signedAt != first.signedAt) throw BadCommitException("the request changed while signing")
             val cur = view.current
             if (cur != null && cur.index == expected) {
-                val c = CommitObject.parse(cur.payload)
-                batch.check(cur.index, c)
+                val entry = first.entries.getOrNull(cur.index - first.start)
+                val tag = entry?.isTag == true
+                if (tag) TagObject.parse(cur.payload).requireMatches(entry!!) else batch.check(cur.index, CommitObject.parse(cur.payload))
                 val sig = card.sign(PgpSig.digest(cur.payload, hashed))
                 val armor = PgpSig.assemble(fpr, key.publicKey, hashed, cur.payload, sig)
                 val counter = card.signatureCounter()
                 api.answer(first.id, cur.index, key.fingerprint, sig, counter, if (signed == 0) confirm else null)
-                batch.done(cur.index, cur.payload, armor, sha256)
+                if (!tag) batch.done(cur.index, cur.payload, armor, sha256)
                 signed++
                 expected++
                 last = Progress(signed, total, cur.index, counter)

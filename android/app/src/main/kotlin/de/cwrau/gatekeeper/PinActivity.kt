@@ -195,7 +195,7 @@ class PinActivity : Activity() {
             content.addView(text(remaining(v), bold = true).also { countdown = it })
         }
         content.addView(text(getString(if (ssh == null) R.string.pin_warning else R.string.pin_ssh_warning), bold = true))
-        if (ssh == null) content.addView(text(resources.getQuantityString(R.plurals.sign_count, v.entries.size, v.entries.size), bold = true))
+        if (ssh == null) content.addView(text(EntryViews.countText(this, v.entries), bold = true))
         for ((i, e) in v.entries.withIndex()) content.addView(EntryViews.entry(this, v.start + i, e))
         blocked?.let { content.addView(text(it, bold = true)) }
         if (step.close) {

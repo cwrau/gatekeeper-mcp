@@ -11,6 +11,7 @@ import de.cwrau.gatekeeper.sign.BadCommitException
 import de.cwrau.gatekeeper.sign.CommitObject
 import de.cwrau.gatekeeper.sign.Entry
 import de.cwrau.gatekeeper.sign.SignView
+import de.cwrau.gatekeeper.sign.TagObject
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -59,6 +60,14 @@ data class PinView(
     fun problem(): String? {
         if (ssh != null) return if (entries.isEmpty() && payload.isEmpty()) null else "an SSH login request lists commits"
         val e = entries.firstOrNull() ?: return "the request lists no commits"
+        if (e.isTag) {
+            return try {
+                TagObject.parse(payload).requireMatches(e)
+                null
+            } catch (ex: BadCommitException) {
+                ex.message
+            }
+        }
         val c = try {
             CommitObject.parse(payload)
         } catch (ex: BadCommitException) {

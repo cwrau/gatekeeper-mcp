@@ -96,6 +96,11 @@
         <item quantity="one">Sign %1$d commit</item>
         <item quantity="other">Sign all %1$d commits</item>
     </plurals>
+    <string name="sign_count_tag">1 tag to sign</string>
+    <string name="sign_button_tag">Sign tag</string>
+    <string name="sign_tag">Tag %1$s</string>
+    <string name="sign_tag_target">Points at %1$s %2$s</string>
+    <string name="sign_tagger">Tagger %1$s</string>
     <string name="sign_author">Author %1$s</string>
     <string name="sign_committer">Committer of every commit: %1$s</string>
     <string name="sign_parents">Parents %1$s</string>

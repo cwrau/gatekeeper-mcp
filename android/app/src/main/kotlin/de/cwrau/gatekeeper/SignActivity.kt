@@ -26,8 +26,10 @@ import de.cwrau.gatekeeper.sign.Batch
 import de.cwrau.gatekeeper.sign.CardRefusedException
 import de.cwrau.gatekeeper.sign.ClientSignApi
 import de.cwrau.gatekeeper.sign.CommitObject
+import de.cwrau.gatekeeper.sign.Entry
 import de.cwrau.gatekeeper.sign.SignEngine
 import de.cwrau.gatekeeper.sign.SignView
+import de.cwrau.gatekeeper.sign.TagObject
 import de.cwrau.gatekeeper.sign.Visible
 import de.cwrau.gatekeeper.sign.YubiCard
 import java.time.Instant
@@ -134,12 +136,23 @@ class SignActivity : Activity() {
         }
     }
 
+    private fun countText(entries: List<Entry>): String = EntryViews.countText(this, entries)
+
+    private fun buttonText(entries: List<Entry>): String =
+        if (entries.firstOrNull()?.isTag == true) getString(R.string.sign_button_tag) else resources.getQuantityString(R.plurals.sign_button, entries.size, entries.size)
+
     private fun check(v: SignView): Pair<String?, String?> {
         if (v.accepted) return getString(R.string.sign_accepted_elsewhere, v.device) to null
         val cur = v.current ?: return getString(R.string.sign_nothing_waiting) to null
         if (cur.index != v.start) return getString(R.string.sign_nothing_waiting) to null
         return try {
-            val who = Batch(v.start, v.entries).apply { check(cur.index, CommitObject.parse(cur.payload)) }.committer
+            val entry = v.entry(cur.index)
+            val who = if (entry?.isTag == true) {
+                TagObject.parse(cur.payload).requireMatches(entry)
+                null
+            } else {
+                Batch(v.start, v.entries).apply { check(cur.index, CommitObject.parse(cur.payload)) }.committer
+            }
             (if (!ConfirmKey.supported || ConfirmKey.publicKeyDer() == null) getString(R.string.sign_needs_confirm_key) else null) to who
         } catch (e: IllegalArgumentException) {
             e.message to null
@@ -204,7 +217,7 @@ class SignActivity : Activity() {
         }
         content.addView(text(getString(R.string.sign_when, time(v.signedAt), v.expiresAt)))
         committer?.let { content.addView(text(getString(R.string.sign_committer, Visible.text(it, keepNewlines = false)))) }
-        content.addView(text(resources.getQuantityString(R.plurals.sign_count, v.entries.size, v.entries.size), bold = true))
+        content.addView(text(countText(v.entries), bold = true))
         for ((i, e) in v.entries.withIndex()) content.addView(EntryViews.entry(this, v.start + i, e))
         val problem = blocked
         if (problem != null) {
@@ -219,7 +232,7 @@ class SignActivity : Activity() {
         content.addView(field)
         if (typing) field.focusInput()
         val canSign = problem == null && device != null
-        content.addView(button(resources.getQuantityString(R.plurals.sign_button, v.entries.size, v.entries.size), canSign) {
+        content.addView(button(buttonText(v.entries), canSign) {
             if (!step.form) return@button
             val chars = field.take()
             if (chars.isEmpty()) {
@@ -263,7 +276,7 @@ class SignActivity : Activity() {
         begin(R.string.confirming)
         val prompt = BiometricPrompt.Builder(this)
             .setTitle(getString(R.string.sign_confirm_title))
-            .setSubtitle(resources.getQuantityString(R.plurals.sign_count, v.entries.size, v.entries.size))
+            .setSubtitle(countText(v.entries))
             .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.DEVICE_CREDENTIAL)
             .build()
         prompt.authenticate(BiometricPrompt.CryptoObject(sig), CancellationSignal(), mainExecutor, object : BiometricPrompt.AuthenticationCallback() {

@@ -88,3 +88,60 @@ func TestEntryMatches(t *testing.T) {
 		}
 	}
 }
+
+const taggerr = "T A Gger <t@example.com> 1797465800 +0100"
+
+func tagPayload(object, typ, name, tagger, msg string) []byte {
+	return []byte("object " + object + "\ntype " + typ + "\ntag " + name + "\ntagger " + tagger + "\n\n" + msg)
+}
+
+func TestParseTag(t *testing.T) {
+	tg, err := ParseTag(tagPayload(parentA, "commit", "v1.2.3", taggerr, "release\n\nnotes\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tg.Object != parentA || tg.Type != "commit" || tg.Name != "v1.2.3" || tg.Tagger != taggerr || tg.Message != "release\n\nnotes\n" {
+		t.Fatalf("tag %+v", tg)
+	}
+	if _, err := ParseTag(tagPayload(parentA, "commit", "v1", taggerr, "")); err != nil {
+		t.Fatalf("empty message: %v", err)
+	}
+}
+
+func TestParseTagRefusals(t *testing.T) {
+	for name, p := range map[string]string{
+		"no separator":     "object " + parentA + "\ntype commit\ntag v1\ntagger " + taggerr + "\n",
+		"short object":     "object abc\ntype commit\ntag v1\ntagger " + taggerr + "\n\nm",
+		"unknown type":     "object " + parentA + "\ntype ref\ntag v1\ntagger " + taggerr + "\n\nm",
+		"empty name":       "object " + parentA + "\ntype commit\ntag \ntagger " + taggerr + "\n\nm",
+		"control in name":  "object " + parentA + "\ntype commit\ntag v\x011\ntagger " + taggerr + "\n\nm",
+		"no tagger":        "object " + parentA + "\ntype commit\ntag v1\n\nm",
+		"wrong order":      "type commit\nobject " + parentA + "\ntag v1\ntagger " + taggerr + "\n\nm",
+		"extra header":     "object " + parentA + "\ntype commit\ntag v1\ntagger " + taggerr + "\nencoding x\n\nm",
+		"already signed":   "object " + parentA + "\ntype commit\ntag v1\ntagger " + taggerr + "\ngpgsig x\n\nm",
+		"nul byte":         "object " + parentA + "\ntype commit\ntag v1\ntagger " + taggerr + "\n\nm\x00",
+		"a commit":         string(payload(treeA, nil, "", "m")),
+		"empty tagger":     "object " + parentA + "\ntype commit\ntag v1\ntagger \n\nm",
+		"newline in names": "object " + parentA + "\ntype commit\ntag v1\ntag v2\ntagger " + taggerr + "\n\nm",
+	} {
+		if _, err := ParseTag([]byte(p)); !errors.Is(err, ErrBadCommit) {
+			t.Errorf("%s: err = %v", name, err)
+		}
+	}
+}
+
+func TestACommitIsNoTagAndATagIsNoCommit(t *testing.T) {
+	if _, err := ParseCommit(tagPayload(parentA, "commit", "v1", taggerr, "m")); !errors.Is(err, ErrBadCommit) {
+		t.Fatalf("tag as commit: %v", err)
+	}
+	if _, _, err := ParsePayload(payload(treeA, nil, "", "m")); err != nil {
+		t.Fatal(err)
+	}
+	_, e, err := ParsePayload(tagPayload(parentA, "commit", "v1", taggerr, "m"))
+	if err != nil || e.Kind != KindTag || e.Object != parentA || e.ObjectType != "commit" || e.Tag != "v1" || e.Author != taggerr || e.Message != "m" || e.Parents == nil || e.Tree != "" {
+		t.Fatalf("entry %+v, %v", e, err)
+	}
+	if e.Match(Commit{Tree: treeA}, nil) == nil {
+		t.Fatal("a tag entry matched a commit")
+	}
+}

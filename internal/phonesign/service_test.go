@@ -548,3 +548,37 @@ func TestBatchEntriesShowTheirChangedFiles(t *testing.T) {
 	}
 	<-ch
 }
+
+func TestTagSignedOnThePhone(t *testing.T) {
+	f := newFixture(t)
+	p := tagPayload(parentA, "commit", "v1.0", taggerr, "release\n")
+	ch := f.start(Call{KeyArg: "card", Payload: p, Ctx: Context{Repo: "example/repo", Session: "s1", Host: "laptop"}})
+	v := f.waitPending(t, 0)
+	if len(v.Entries) != 1 || v.Entries[0].Kind != KindTag || v.Entries[0].Tag != "v1.0" || v.Entries[0].Object != parentA || v.Entries[0].Changes != nil || !bytes.Equal(v.Current.Payload, p) {
+		t.Fatalf("view %+v", v)
+	}
+	sig := f.sign(t, v.ID, p)
+	if err := f.s.Submit(context.Background(), Answer{ID: v.ID, Device: "phone", Confirmed: true, Index: 0, Key: f.fpr(), Signature: sig, Counter: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if out := <-ch; out.err != nil || out.res.Armor == "" {
+		t.Fatalf("result %+v err %v", out.res, out.err)
+	}
+}
+
+func TestATagDescribesAndNeverJoinsABatch(t *testing.T) {
+	f := newFixture(t)
+	p := tagPayload(parentA, "commit", "v1.0", taggerr, "release\n")
+	d, err := f.s.Describe(context.Background(), Call{KeyArg: "card", Payload: p, Ctx: Context{Repo: "example/repo"}})
+	if err != nil || len(d.Entries) != 1 || d.Entries[0].Kind != KindTag || d.Entries[0].Changes != nil {
+		t.Fatalf("describe %+v, %v", d, err)
+	}
+	entries, _ := chain(t)
+	b, err := f.s.NewBatch(context.Background(), Context{Repo: "example/repo"}, entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.Sign(context.Background(), Call{KeyArg: "card", Payload: p, Batch: b, Index: 0}); err == nil {
+		t.Fatal("a tag was signed inside a batch")
+	}
+}

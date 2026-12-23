@@ -18,7 +18,26 @@ object EntryViews {
         if (mono) typeface = Typeface.MONOSPACE
     }
 
+    fun countText(a: Activity, entries: List<Entry>): String =
+        if (entries.firstOrNull()?.isTag == true) a.getString(R.string.sign_count_tag) else a.resources.getQuantityString(R.plurals.sign_count, entries.size, entries.size)
+
+    private fun tag(a: Activity, index: Int, e: Entry): View {
+        val box = LinearLayout(a).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(a, 10), 0, dp(a, 10))
+        }
+        val subject = e.message.substringBefore('\n')
+        val body = e.message.substringAfter('\n', "").trim('\n')
+        box.addView(text(a, a.getString(R.string.sign_tag, Visible.text(e.tag, keepNewlines = false)), bold = true))
+        box.addView(text(a, a.getString(R.string.sign_tag_target, Visible.text(e.objectType, keepNewlines = false), Visible.text(e.objectId.take(12), keepNewlines = false))))
+        box.addView(text(a, a.getString(R.string.sign_tagger, Visible.text(e.author, keepNewlines = false))))
+        if (subject.isNotEmpty()) box.addView(text(a, Visible.text(subject, keepNewlines = false), bold = true))
+        if (body.isNotEmpty()) box.addView(text(a, Visible.text(body)))
+        return box
+    }
+
     fun entry(a: Activity, index: Int, e: Entry): View {
+        if (e.isTag) return tag(a, index, e)
         val box = LinearLayout(a).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(0, dp(a, 10), 0, dp(a, 10))

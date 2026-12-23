@@ -47,3 +47,40 @@ data class CommitObject(
         }
     }
 }
+
+data class TagObject(
+    val objectId: String,
+    val type: String,
+    val name: String,
+    val tagger: String,
+    val message: String,
+) {
+    fun requireMatches(e: Entry) {
+        if (!e.isTag || e.objectId != objectId || e.objectType != type || e.tag != name || e.author != tagger || e.message != message) {
+            throw BadCommitException("the tag gpg signs differs from the listed one in target, name, tagger or message")
+        }
+    }
+
+    companion object {
+        private val ID = Regex("^([0-9a-f]{40}|[0-9a-f]{64})$")
+        val TYPES = setOf("commit", "tree", "blob", "tag")
+
+        fun parse(payload: ByteArray): TagObject {
+            if (payload.any { it.toInt() == 0 }) throw BadCommitException("the tag contains a NUL byte")
+            val text = String(payload, Charsets.UTF_8)
+            if (!text.toByteArray(Charsets.UTF_8).contentEquals(payload)) throw BadCommitException("the tag is not valid UTF-8")
+            val sep = text.indexOf("\n\n")
+            if (sep < 0) throw BadCommitException("the tag has no message separator")
+            val lines = text.substring(0, sep).split("\n")
+            if (lines.size != 4) throw BadCommitException("a tag has the headers object, type, tag and tagger, nothing else; sign it at the laptop")
+            val v = listOf("object", "type", "tag", "tagger").mapIndexed { i, key ->
+                lines[i].removePrefix("$key ").takeIf { lines[i].startsWith("$key ") && it.isNotEmpty() }
+                    ?: throw BadCommitException("the tag header $key is missing or out of order")
+            }
+            if (!ID.matches(v[0])) throw BadCommitException("the tagged object is not an object id")
+            if (v[1] !in TYPES) throw BadCommitException("unknown object type ${v[1].take(20)}")
+            if (v[2].any { it < ' ' || it == '\u007f' }) throw BadCommitException("the tag name has a control character")
+            return TagObject(v[0], v[1], v[2], v[3], text.substring(sep + 2))
+        }
+    }
+}

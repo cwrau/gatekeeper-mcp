@@ -40,11 +40,15 @@ type Changes struct {
 }
 
 type Entry struct {
-	Tree    string   `json:"tree"`
-	Parents []Parent `json:"parents"`
-	Author  string   `json:"author"`
-	Message string   `json:"message"`
-	Changes *Changes `json:"changes,omitempty"`
+	Tree       string   `json:"tree"`
+	Parents    []Parent `json:"parents"`
+	Author     string   `json:"author"`
+	Message    string   `json:"message"`
+	Changes    *Changes `json:"changes,omitempty"`
+	Kind       string   `json:"kind,omitempty"`
+	Object     string   `json:"object,omitempty"`
+	ObjectType string   `json:"object_type,omitempty"`
+	Tag        string   `json:"tag,omitempty"`
 }
 
 func objectID(s string) bool {
@@ -119,6 +123,9 @@ func truncate(s string) string {
 }
 
 func (e Entry) Match(c Commit, signed map[int]string) error {
+	if e.Kind != "" {
+		return errors.New("the confirmed entry is not a commit")
+	}
 	if c.Tree != e.Tree || c.Author != e.Author || c.Message != e.Message || len(c.Extra) != 0 {
 		return errors.New("the commit differs from the confirmed entry in tree, author, message or headers")
 	}
@@ -142,4 +149,68 @@ func (e Entry) Match(c Commit, signed map[int]string) error {
 		}
 	}
 	return nil
+}
+
+const KindTag = "tag"
+
+type Tag struct {
+	Object  string
+	Type    string
+	Name    string
+	Tagger  string
+	Message string
+}
+
+func ParseTag(p []byte) (Tag, error) {
+	if bytes.IndexByte(p, 0) >= 0 {
+		return Tag{}, bad("NUL byte")
+	}
+	head, msg, ok := strings.Cut(string(p), "\n\n")
+	if !ok {
+		return Tag{}, bad("no message separator")
+	}
+	lines := strings.Split(head, "\n")
+	if len(lines) != 4 {
+		return Tag{}, bad("a tag has the headers object, type, tag and tagger, nothing else")
+	}
+	var vals [4]string
+	for i, key := range []string{"object", "type", "tag", "tagger"} {
+		v, ok := strings.CutPrefix(lines[i], key+" ")
+		if !ok || v == "" {
+			return Tag{}, bad("the header %q is missing or out of order", key)
+		}
+		vals[i] = v
+	}
+	t := Tag{Object: vals[0], Type: vals[1], Name: vals[2], Tagger: vals[3], Message: msg}
+	if !objectID(t.Object) {
+		return Tag{}, bad("the tagged object is not an object id")
+	}
+	if !slices.Contains([]string{"commit", "tree", "blob", "tag"}, t.Type) {
+		return Tag{}, bad("unknown object type %q", truncate(t.Type))
+	}
+	for _, r := range t.Name {
+		if r < ' ' || r == 0x7f {
+			return Tag{}, bad("the tag name has a control character")
+		}
+	}
+	return t, nil
+}
+
+func tagEntry(t Tag) Entry {
+	return Entry{Kind: KindTag, Parents: []Parent{}, Author: t.Tagger, Message: t.Message, Object: t.Object, ObjectType: t.Type, Tag: t.Name}
+}
+
+func ParsePayload(p []byte) (Commit, Entry, error) {
+	if bytes.HasPrefix(p, []byte("object ")) {
+		t, err := ParseTag(p)
+		if err != nil {
+			return Commit{}, Entry{}, err
+		}
+		return Commit{}, tagEntry(t), nil
+	}
+	c, err := ParseCommit(p)
+	if err != nil {
+		return Commit{}, Entry{}, err
+	}
+	return c, entryOf(c), nil
 }

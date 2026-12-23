@@ -99,6 +99,23 @@ class PinUnlockTest {
         assertEquals(2, PinView.parse(viewJson().put("tries_after", 2)).triesAfter)
     }
 
+    private fun tagViewJson(payload: String): JSONObject {
+        val obj = "1".repeat(40)
+        val entry = JSONObject().put("tree", "").put("parents", JSONArray()).put("author", "T <t@example.com> 1 +0000").put("message", "release\n")
+            .put("kind", "tag").put("object", obj).put("object_type", "commit").put("tag", "v1.0")
+        return viewJson(payload).put("entries", JSONArray().put(entry))
+    }
+
+    @Test
+    fun checksATagPayload() {
+        val obj = "1".repeat(40)
+        val good = "object $obj\ntype commit\ntag v1.0\ntagger T <t@example.com> 1 +0000\n\nrelease\n"
+        assertNull(PinView.parse(tagViewJson(good)).problem())
+        assertNotNull(PinView.parse(tagViewJson(good.replace("v1.0", "v2.0"))).problem())
+        assertNotNull(PinView.parse(tagViewJson("tree $obj\nauthor A <a@example.com> 1 +0000\ncommitter A <a@example.com> 1 +0000\n\nrelease\n")).problem())
+        assertNotNull(PinView.parse(viewJson(good)).problem())
+    }
+
     private fun sshJson(): JSONObject = JSONObject()
         .put("id", "0123456789ab").put("kind", "ssh").put("created_at", "2026-12-17T22:10:29Z").put("expires_at", "2026-12-17T22:15:29Z")
         .put("serial", "12345678").put("fingerprint", "SHA256:uNiVztksCsDhcc0u9e8BrWXR5CjHGl7jd5vHAzgKwcE")

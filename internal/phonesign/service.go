@@ -329,9 +329,15 @@ func (s *Service) Describe(ctx context.Context, call Call) (Description, error) 
 	if len(call.Payload) > MaxPayload {
 		return Description{}, fmt.Errorf("the commit has %d bytes, the phone shows at most %d", len(call.Payload), MaxPayload)
 	}
-	c, err := ParseCommit(call.Payload)
+	c, single, err := ParsePayload(call.Payload)
 	if err != nil {
 		return Description{}, err
+	}
+	if single.Kind == KindTag {
+		if call.Batch != nil {
+			return Description{}, errors.New("a tag cannot be part of a batch")
+		}
+		return Description{Ctx: call.Ctx, Entries: []Entry{single}}, nil
 	}
 	if b := call.Batch; b != nil {
 		s.mu.Lock()
@@ -344,7 +350,6 @@ func (s *Service) Describe(ctx context.Context, call Call) (Description, error) 
 		}
 		return Description{Ctx: b.ctx, Start: call.Index, Entries: b.remainingLocked(call.Index)}, nil
 	}
-	single := entryOf(c)
 	from := ""
 	if len(c.Parents) > 0 {
 		from = c.Parents[0]
@@ -369,12 +374,14 @@ func (s *Service) Sign(ctx context.Context, call Call) (Result, error) {
 	if len(call.Payload) > MaxPayload {
 		return Result{}, fmt.Errorf("the commit has %d bytes, the phone shows at most %d", len(call.Payload), MaxPayload)
 	}
-	c, err := ParseCommit(call.Payload)
+	c, single, err := ParsePayload(call.Payload)
 	if err != nil {
 		return Result{}, err
 	}
-	single := entryOf(c)
-	if call.Batch == nil {
+	if single.Kind == KindTag && call.Batch != nil {
+		return Result{}, errors.New("a tag cannot be part of a batch")
+	}
+	if call.Batch == nil && single.Kind == "" {
 		from := ""
 		if len(c.Parents) > 0 {
 			from = c.Parents[0]

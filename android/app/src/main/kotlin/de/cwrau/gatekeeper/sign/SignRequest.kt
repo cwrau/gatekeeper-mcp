@@ -13,7 +13,23 @@ data class Changes(val files: List<FileChange>, val fileCount: Int, val added: I
 
 data class Parent(val sha: String?, val entry: Int?)
 
-data class Entry(val tree: String, val parents: List<Parent>, val author: String, val message: String, val changes: Changes?)
+data class Entry(
+    val tree: String,
+    val parents: List<Parent>,
+    val author: String,
+    val message: String,
+    val changes: Changes?,
+    val kind: String = "",
+    val objectId: String = "",
+    val objectType: String = "",
+    val tag: String = "",
+) {
+    val isTag: Boolean get() = kind == KIND_TAG
+
+    companion object {
+        const val KIND_TAG = "tag"
+    }
+}
 
 data class CardKey(val fingerprint: String, val publicKey: ByteArray) {
     val fingerprintBytes: ByteArray get() = PgpSig.unhex(fingerprint)
@@ -71,7 +87,15 @@ data class SignView(
                 val p = ps.getJSONObject(it)
                 Parent(if (p.has("sha")) p.getString("sha") else null, if (p.has("entry")) p.getInt("entry") else null)
             }
-            return Entry(o.getString("tree"), parents, o.getString("author"), o.getString("message"), parseChanges(o.optJSONObject("changes")))
+            val kind = o.optString("kind", "")
+            require(kind == "" || kind == Entry.KIND_TAG) { "unknown kind of entry, update the app" }
+            val objectId = o.optString("object", "")
+            val objectType = o.optString("object_type", "")
+            if (kind == Entry.KIND_TAG) require(Regex("^([0-9a-f]{40}|[0-9a-f]{64})\$").matches(objectId) && objectType in TagObject.TYPES) { "invalid tag entry" }
+            return Entry(
+                o.getString("tree"), parents, o.getString("author"), o.getString("message"), parseChanges(o.optJSONObject("changes")),
+                kind, objectId, objectType, o.optString("tag", ""),
+            )
         }
 
         fun parse(o: JSONObject): SignView {

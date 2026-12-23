@@ -147,6 +147,42 @@ class SignEngineTest {
         assertEquals(0, card.signatures + other.signatures)
     }
 
+    private fun tagPayload(msg: String = "release\n") = "object $base\ntype commit\ntag v1.0\ntagger $author\n\n$msg".toByteArray()
+
+    private fun tagEntry() = Entry("", emptyList(), author, "release\n", null, kind = "tag", objectId = base, objectType = "commit", tag = "v1.0")
+
+    @Test
+    fun signsATagWithOnePinAndOneConfirmation() {
+        val card = FakeCard(Ed25519Sign.KeyPair.newKeyPair())
+        val s = Server(card, listOf(tagEntry())) { _, _ -> tagPayload() }
+        val p = SignEngine(s, s.view(0)!!).run(card, "1".toCharArray(), Confirm)
+        assertEquals(1, p.signed)
+        assertEquals(listOf(0 to Confirm), s.answers)
+    }
+
+    @Test
+    fun stopsAtATagThatIsNotTheListedOne() {
+        val card = FakeCard(Ed25519Sign.KeyPair.newKeyPair())
+        val s = Server(card, listOf(tagEntry())) { _, _ -> tagPayload("other\n") }
+        assertThrows(BadCommitException::class.java) { SignEngine(s, s.view(0)!!).run(card, "1".toCharArray(), Confirm) }
+        assertEquals(0, card.signatures)
+    }
+
+    @Test
+    fun stopsAtACommitWhereATagIsListed() {
+        val card = FakeCard(Ed25519Sign.KeyPair.newKeyPair())
+        val s = Server(card, listOf(tagEntry())) { _, parent -> payload(parent, "release\n") }
+        assertThrows(BadCommitException::class.java) { SignEngine(s, s.view(0)!!).run(card, "1".toCharArray(), Confirm) }
+        assertEquals(0, card.signatures)
+    }
+
+    @Test
+    fun refusesATagInsideAChain() {
+        val card = FakeCard(Ed25519Sign.KeyPair.newKeyPair())
+        val s = Server(card, listOf(tagEntry(), tagEntry())) { _, _ -> tagPayload() }
+        assertThrows(IllegalArgumentException::class.java) { SignEngine(s, s.view(0)!!) }
+    }
+
     @Test
     fun refusesARequestAlreadyAcceptedElsewhere() {
         val card = FakeCard(Ed25519Sign.KeyPair.newKeyPair())
