@@ -113,16 +113,17 @@ type Config struct {
 	GitHooks string `yaml:"git_hooks"`
 	// GitHTTPS moves pushes and fetches of every host gh or glab is logged in to (forge
 	// detection) from ssh to https with that CLI's login; see gitexec.Repo.HTTPS.
-	GitHTTPS          bool                 `yaml:"git_https"`
-	Upstreams         UpstreamSettings     `yaml:"upstreams"`
-	BrowserRelay      BrowserRelaySettings `yaml:"browser_relay"`
-	Signing           SigningSettings      `yaml:"signing"`
-	Version           Int                  `yaml:"version"`
-	Default           *Tier                `yaml:"default"`
-	MCPDefault        *Tier                `yaml:"mcp_default"`
-	FourEyes          *bool                `yaml:"four_eyes"`
-	ProtectedFallback []string             `yaml:"protected_fallback"`
-	Rules             []Rule               `yaml:"rules"`
+	GitHTTPS          bool                   `yaml:"git_https"`
+	Upstreams         UpstreamSettings       `yaml:"upstreams"`
+	OAuthClients      map[string]OAuthClient `yaml:"oauth_clients"`
+	BrowserRelay      BrowserRelaySettings   `yaml:"browser_relay"`
+	Signing           SigningSettings        `yaml:"signing"`
+	Version           Int                    `yaml:"version"`
+	Default           *Tier                  `yaml:"default"`
+	MCPDefault        *Tier                  `yaml:"mcp_default"`
+	FourEyes          *bool                  `yaml:"four_eyes"`
+	ProtectedFallback []string               `yaml:"protected_fallback"`
+	Rules             []Rule                 `yaml:"rules"`
 
 	webKey     string
 	remembered []Remembered
@@ -518,6 +519,9 @@ const (
 func (c *Config) validate() error {
 	if c.GitHooks != GitHooksHost && c.GitHooks != GitHooksNone {
 		return fmt.Errorf("git_hooks must be host or none, got %q", c.GitHooks)
+	}
+	if err := c.validateOAuthClients(); err != nil {
+		return err
 	}
 	for name, v := range map[string]string{
 		"listen.mcp": c.Listen.MCP, "listen.web (or its old name listen.approval)": c.Listen.Web,

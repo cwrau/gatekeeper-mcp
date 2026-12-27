@@ -31,6 +31,13 @@ sessions_path: /home/me/.local/state/gatekeeper/sessions.json
 #   idle_timeout: 30m   # 0s disables stopping idle stdio upstreams
 #   max_processes: 32
 #   path: /home/me/.local/bin:/usr/bin   # PATH for stdio upstreams
+# OAuth clients registered by hand, for login servers without client registration (GitHub).
+# The key is the upstream URL. This file then holds a secret: keep it mode 0600. Needs a restart.
+# oauth_clients:
+#   https://api.githubcopilot.com/mcp/x/all:
+#     client_id: <client id>
+#     client_secret: <client secret>
+#     scope: repo workflow read:org read:user user:email gist notifications project write:packages
 # Remote hosts (see README "Remote hosts"). listen.hosts is loopback only and needs a restart.
 # listen.hosts goes into the listen block at the top (see the commented line there).
 # Rules that name `repo_path` never match calls of remote hosts (there is no local path): write them on

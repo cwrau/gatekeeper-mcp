@@ -106,7 +106,8 @@ func (m *Manager) Relogin(id string) (string, error) {
 	}
 	t := ts[i]
 	up, defined := m.targetFor(t)
-	if !defined && t.ClientID != m.clientID {
+	configured, _ := m.withClient(up)
+	if !defined && t.ClientID != m.clientID && configured.ClientID != t.ClientID {
 		c, ok, err := m.cfg.Store.OAuthClient(t.Issuer, m.redirect)
 		if err != nil {
 			return "", storeFailed(err)
@@ -174,6 +175,7 @@ func (m *Manager) InsufficientScope(_ context.Context, up Upstream, used, wwwAut
 	if !ok || ch.err != "insufficient_scope" || used == "" {
 		return errNotOAuth
 	}
+	up, _ = m.withClient(up)
 	l := m.lockFor(up.URL)
 	l.Lock()
 	defer l.Unlock()
@@ -193,7 +195,7 @@ func (m *Manager) InsufficientScope(_ context.Context, up Upstream, used, wwwAut
 		return again
 	}
 	if up.Scope != "" && len(without(wanted, strings.Fields(up.Scope))) > 0 {
-		return fmt.Errorf("upstream %s refused the call because its login lacks a permission that the scope in its definition does not include", up.Name)
+		return fmt.Errorf("upstream %s refused the call because its login lacks a permission that the scope fixed in its definition or in oauth_clients does not include", up.Name)
 	}
 	missing := without(wanted, strings.Fields(t.Scope))
 	if len(without(missing, strings.Fields(t.RequestedScope))) == 0 {
@@ -241,8 +243,8 @@ func without(list, drop []string) []string {
 }
 
 func (m *Manager) loginScope(p pendingLogin, hint challenge, prm prmDoc, meta asMeta) (string, error) {
-	if p.up.Scope != "" {
-		return p.up.Scope, nil
+	if up, _ := m.withClient(p.up); up.Scope != "" {
+		return up.Scope, nil
 	}
 	base := strings.Fields(hint.scope)
 	if len(base) == 0 {
@@ -255,7 +257,7 @@ func (m *Manager) loginScope(p pendingLogin, hint challenge, prm prmDoc, meta as
 	var granted []string
 	if ok {
 		granted = strings.Fields(t.Scope)
-		if len(meta.ScopesSupported) > 0 {
+		if resourceScopes(meta, prm) {
 			granted = slices.DeleteFunc(granted, func(s string) bool { return !slices.Contains(meta.ScopesSupported, s) })
 		}
 	}

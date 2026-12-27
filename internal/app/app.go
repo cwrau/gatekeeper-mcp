@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -227,7 +228,7 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	// Created after the audit log opened, so every return from here on closes
 	// it (an earlier return has no pool to leak).
 	a.toolNotify = mcpserver.NewToolNotifier()
-	a.oauth = newOAuth(cfg.Web.Origin, a.sessions, a.actions, al, a.toolNotify.UpstreamURLChanged)
+	a.oauth = newOAuth(cfg.Web.Origin, a.sessions, a.actions, al, a.toolNotify.UpstreamURLChanged, oauthClients(cfg))
 	a.pool = upstream.NewPool(a.poolOptions(cfg))
 	// Runs on every return. The pool closes after the background closers it
 	// was handed to (stopBackground waits for them) and before the audit log
@@ -514,16 +515,27 @@ func loginTargets(store *session.Store, resource string) []oauth.Upstream {
 	return out
 }
 
-func newOAuth(origin string, store *session.Store, acts *actions.Registry, al *audit.Log, onLogin func(string)) *oauth.Manager {
+func newOAuth(origin string, store *session.Store, acts *actions.Registry, al *audit.Log, onLogin func(string), clients func(string) (oauth.Client, bool)) *oauth.Manager {
 	if origin == "" {
 		return nil
 	}
-	m, err := oauth.New(oauth.Config{Origin: origin, Store: store, Actions: acts, Audit: al, OnLogin: onLogin, Targets: func(resource string) []oauth.Upstream { return loginTargets(store, resource) }})
+	m, err := oauth.New(oauth.Config{Origin: origin, Store: store, Actions: acts, Audit: al, OnLogin: onLogin, Clients: clients, Targets: func(resource string) []oauth.Upstream { return loginTargets(store, resource) }})
 	if err != nil {
 		slog.Warn("OAuth logins of upstreams are off", "error", err)
 		return nil
 	}
 	return m
+}
+
+func oauthClients(cfg *policy.Config) func(string) (oauth.Client, bool) {
+	byURL := map[string]oauth.Client{}
+	for resource, c := range cfg.OAuthClients {
+		byURL[strings.TrimSuffix(resource, "/")] = oauth.Client{ID: c.ClientID, Secret: c.ClientSecret, Scope: c.Scope}
+	}
+	return func(resource string) (oauth.Client, bool) {
+		c, ok := byURL[strings.TrimSuffix(resource, "/")]
+		return c, ok
+	}
 }
 
 // adminAPI is the admin API as served: revoking a session closes its upstreams,
@@ -755,6 +767,7 @@ func restartOnly(prev, next *policy.Config) []string {
 		{"upstreams.idle_timeout", !durPtrEqual(prev.Upstreams.IdleTimeout, next.Upstreams.IdleTimeout)},
 		{"upstreams.max_processes", prev.Upstreams.MaxProcesses != next.Upstreams.MaxProcesses},
 		{"upstreams.path", prev.Upstreams.Path != next.Upstreams.Path},
+		{"oauth_clients", !maps.Equal(prev.OAuthClients, next.OAuthClients)},
 		{"notify_command", !slices.Equal(prev.NotifyCommand, next.NotifyCommand)},
 		{"approval.timeout", prev.Approval.Timeout != next.Approval.Timeout},
 		{"approval.base_url", prev.Approval.BaseURL != next.Approval.BaseURL},

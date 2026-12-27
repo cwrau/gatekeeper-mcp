@@ -98,6 +98,7 @@ type Config struct {
 	Now        func() time.Time
 	OnLogin    func(resource string)
 	Targets    func(resource string) []Upstream
+	Clients    func(resource string) (Client, bool)
 }
 
 type Manager struct {
@@ -630,6 +631,9 @@ func (m *Manager) revokeAtServer(ctx context.Context, t session.OAuthToken) bool
 	} else if ok && c.ClientID == t.ClientID {
 		cl = storedClient(c)
 	}
+	if up, configured := m.withClient(Upstream{URL: t.Resource}); configured && up.ClientID == t.ClientID {
+		cl = m.definedClient(up, meta)
+	}
 	allOK := true
 	for _, tok := range []struct{ v, hint string }{{t.RefreshToken, "refresh_token"}, {t.AccessToken, "access_token"}} {
 		if tok.v == "" {
@@ -761,13 +765,6 @@ func secretMethod(meta asMeta) string {
 	return "client_secret_post"
 }
 
-func definedClient(up Upstream, meta asMeta) client {
-	if up.ClientSecret == "" {
-		return client{id: up.ClientID, method: "none"}
-	}
-	return client{id: up.ClientID, secret: up.ClientSecret, method: secretMethod(meta)}
-}
-
 func storedClient(c session.OAuthClient) client {
 	return client{id: c.ClientID, secret: c.ClientSecret, method: c.AuthMethod}
 }
@@ -777,8 +774,9 @@ func (m *Manager) documentClient() client {
 }
 
 func (m *Manager) clientFor(ctx context.Context, up Upstream, issuer string, meta asMeta) (client, error) {
+	up, _ = m.withClient(up)
 	if up.ClientID != "" {
-		return definedClient(up, meta), nil
+		return m.definedClient(up, meta), nil
 	}
 	if meta.ClientIDMetadataDocument && meta.IssParameterSupported {
 		return m.documentClient(), nil
@@ -835,9 +833,10 @@ func (m *Manager) register(ctx context.Context, issuer string, meta asMeta) (cli
 }
 
 func (m *Manager) clientForToken(up Upstream, t session.OAuthToken, meta asMeta) (client, error) {
+	up, _ = m.withClient(up)
 	switch {
 	case up.ClientID != "" && t.ClientID == up.ClientID:
-		return definedClient(up, meta), nil
+		return m.definedClient(up, meta), nil
 	case up.ClientID != "":
 		return client{}, errors.New("the definition's client changed")
 	case t.ClientID == m.clientID:
@@ -924,11 +923,18 @@ func (m *Manager) tokenRequest(ctx context.Context, endpoint string, cl client, 
 	if resp.StatusCode != http.StatusOK {
 		return token{}, "", fmt.Errorf("the login server answered HTTP %d", resp.StatusCode)
 	}
+	var refused struct {
+		Error       string `json:"error"`
+		AccessToken string `json:"access_token"`
+	}
+	if json.Unmarshal(body, &refused) == nil && refused.Error != "" && refused.AccessToken == "" {
+		return token{}, errorCode(refused.Error), nil
+	}
 	var tr tokenResponse
 	if err := json.Unmarshal(body, &tr); err != nil || tr.AccessToken == "" || !strings.EqualFold(tr.TokenType, "bearer") {
 		return token{}, "", errors.New("the login server's token answer is invalid")
 	}
-	out := token{AccessToken: tr.AccessToken, RefreshToken: tr.RefreshToken, Scope: tr.Scope}
+	out := token{AccessToken: tr.AccessToken, RefreshToken: tr.RefreshToken, Scope: strings.Join(strings.FieldsFunc(tr.Scope, func(r rune) bool { return r == ',' || r == ' ' }), " ")}
 	if len(tr.ExpiresIn) > 0 {
 		s := strings.Trim(string(tr.ExpiresIn), `"`)
 		if n, err := strconv.ParseInt(s, 10, 64); err == nil {

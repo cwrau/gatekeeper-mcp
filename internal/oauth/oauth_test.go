@@ -1,6 +1,7 @@
 package oauth
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -38,6 +39,8 @@ type fakeAS struct {
 	scopes          []string
 	refreshErr      string
 	tokenStatus     int
+	errorStatus     int
+	revokeForm      url.Values
 	codes           map[string]codeGrant
 	refresh         map[string]bool
 	n               int
@@ -105,6 +108,7 @@ func (f *fakeAS) serve(w http.ResponseWriter, r *http.Request) {
 	case "/revoke":
 		_ = r.ParseForm()
 		f.revoked = append(f.revoked, r.PostForm.Get("token"))
+		f.revokeForm = r.PostForm
 		w.WriteHeader(http.StatusOK)
 	default:
 		http.NotFound(w, r)
@@ -146,7 +150,7 @@ func (f *fakeAS) token(w http.ResponseWriter, r *http.Request) {
 	case "refresh_token":
 		f.refreshRequests.Add(1)
 		if f.refreshErr != "" {
-			f.writeJSON(w, 400, map[string]string{"error": f.refreshErr})
+			f.writeJSON(w, cmp.Or(f.errorStatus, 400), map[string]string{"error": f.refreshErr})
 			return
 		}
 		rt := r.PostForm.Get("refresh_token")
