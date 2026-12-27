@@ -19,7 +19,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -74,6 +73,7 @@ type Options struct {
 	OAuth       OAuth
 	ToolCache   ToolCache
 	ToolWatcher ToolWatcher
+	OnFailing   func(name, class string) bool
 }
 
 type key struct{ session, name, hash string }
@@ -90,6 +90,8 @@ type Pool struct {
 	groupProcs  map[string]int
 
 	valid map[string]map[string]string
+
+	health health
 
 	testHookBeforeCall  func()
 	testHookSweepRemove func()
@@ -144,6 +146,7 @@ type entry struct {
 	fails   int
 	nextTry time.Time
 	auth    authState
+	fault   fault
 }
 
 func (p *Pool) get(session, name string, d Def) (*entry, error) {
@@ -231,6 +234,8 @@ type headerRT struct {
 	host    string
 	headers map[string]string
 	guard   *sizeGuard
+	fault   *fault
+	sse     bool
 }
 
 var errForeignOrigin = errors.New("request to another origin refused")
@@ -244,6 +249,7 @@ func (h headerRT) RoundTrip(r *http.Request) (*http.Response, error) {
 		r.Header.Set(k, v)
 	}
 	resp, err := h.base.RoundTrip(r)
+	h.fault.observe(r, resp, err, h.sse)
 	if err == nil {
 		limitResponse(resp, h.guard)
 	}
@@ -260,7 +266,7 @@ func (p *Pool) httpClient(e *entry, g *sizeGuard) *http.Client {
 	if base == nil {
 		base = http.DefaultTransport
 	}
-	var rt http.RoundTripper = headerRT{base: base, scheme: scheme, host: host, headers: d.Headers, guard: g}
+	var rt http.RoundTripper = headerRT{base: base, scheme: scheme, host: host, headers: d.Headers, guard: g, fault: &e.fault, sse: d.Kind() == KindSSE}
 	if p.o.OAuth != nil && d.AuthMode() != AuthNone {
 		rt = oauthRT{base: rt, o: p.o.OAuth, target: d.OAuthTarget(e.k.name), state: &e.auth}
 	}
@@ -385,7 +391,7 @@ func (p *Pool) lookPath(command string) (string, error) {
 			return cand, nil
 		}
 	}
-	return "", errors.New("command not found")
+	return "", errCommandNotFound
 }
 
 // ensure returns a connected session, dialing if needed. Callers hold no locks.
@@ -415,6 +421,7 @@ func (e *entry) ensure(ctx context.Context) (cs *mcp.ClientSession, g *sizeGuard
 			}
 		}
 		_, _ = e.auth.take()
+		e.fault.reset()
 		guard := &sizeGuard{}
 		tr, cmd, derr := e.p.dial(e, guard)
 		if derr != nil {
@@ -422,7 +429,7 @@ func (e *entry) ensure(ctx context.Context) (cs *mcp.ClientSession, g *sizeGuard
 				e.p.releaseProc(grp)
 			}
 			e.backoffLocked(now)
-			slog.Warn("upstream dial failed", "session_id", e.k.session, "upstream", e.k.name)
+			e.failed("upstream dial failed", errorClass(derr), false)
 			return nil, nil, nil, ErrUnavailable
 		}
 		client := mcp.NewClient(&mcp.Implementation{Name: "gatekeeper-mcp", Version: "0"}, &mcp.ClientOptions{
@@ -439,7 +446,7 @@ func (e *entry) ensure(ctx context.Context) (cs *mcp.ClientSession, g *sizeGuard
 		cctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 		timer := time.AfterFunc(connectTimeout, cancel)
 		sess, cerr := client.Connect(cctx, tr, nil)
-		timer.Stop()
+		timedOut := !timer.Stop()
 		if cerr != nil {
 			cancel()
 		}
@@ -456,7 +463,11 @@ func (e *entry) ensure(ctx context.Context) (cs *mcp.ClientSession, g *sizeGuard
 				return nil, nil, nil, aerr
 			}
 			e.backoffLocked(now)
-			slog.Warn("upstream connect failed", "session_id", e.k.session, "upstream", e.k.name)
+			class := e.fault.classify(cerr)
+			if timedOut {
+				class = "timeout"
+			}
+			e.failed("upstream connect failed", class, false)
 			return nil, nil, nil, ErrUnavailable
 		}
 		e.cs, e.g, e.live, e.fails, e.grp = sess, guard, stdio, 0, grp
@@ -559,10 +570,19 @@ func (p *Pool) Tools(ctx context.Context, sessionID, name string, d Def) ([]*mcp
 	}
 	e.mu.Unlock()
 	e.stale.Store(false)
+	e.fault.reset()
 	var list []*mcp.Tool
 	for t, lerr := range cs.Tools(ctx, nil) {
 		if lerr != nil {
-			return p.toolsOnAuthError(d, e.fail(ctx, cs, g, call))
+			if code, ok := answered(lerr); ok && !call.refused() && !g.tripped.Load() && ctx.Err() == nil {
+				e.failed("upstream tools/list failed", e.fault.classify(lerr), true)
+				return nil, rejected(code)
+			}
+			ferr := e.fail(ctx, cs, g, call)
+			if errors.Is(ferr, ErrUnavailable) && !e.retired() {
+				e.failed("upstream tools/list failed", e.fault.classify(lerr), true)
+			}
+			return p.toolsOnAuthError(d, ferr)
 		}
 		list = append(list, t)
 	}
@@ -571,6 +591,7 @@ func (p *Pool) Tools(ctx context.Context, sessionID, name string, d Def) ([]*mcp
 		e.tools, e.toolsOK = list, true
 	}
 	e.mu.Unlock()
+	e.worked(true)
 	p.cacheTools(d, list)
 	return slices.Clone(list), nil
 }
@@ -605,14 +626,25 @@ func (p *Pool) Call(ctx context.Context, sessionID, name string, d Def, tool str
 	if len(args) > 0 {
 		arguments = args
 	}
+	e.fault.reset()
 	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: arguments})
 	if err != nil {
-		if rpcErr, ok := errors.AsType[*jsonrpc.Error](err); ok && !call.refused() {
-			return nil, fmt.Errorf("upstream rejected the call: code %d", rpcErr.Code)
+		if code, ok := answered(err); ok && !call.refused() {
+			e.worked(false)
+			return nil, rejected(code)
 		}
-		return nil, e.fail(ctx, cs, g, call)
+		ferr := e.fail(ctx, cs, g, call)
+		if errors.Is(ferr, ErrUnavailable) && !e.retired() {
+			e.failed("upstream tools/call failed", e.fault.classify(err), false)
+		}
+		return nil, ferr
 	}
+	e.worked(false)
 	return res, nil
+}
+
+func rejected(code int64) error {
+	return fmt.Errorf("upstream rejected the call: code %d", code)
 }
 
 // retireAll retires the entries concurrently: each close can take a moment

@@ -568,6 +568,31 @@ func TestAlertsAreBoundedAndStopAtShutdown(t *testing.T) {
 	}
 }
 
+func TestAFailingUpstreamAlertsThePhone(t *testing.T) {
+	a, _, _, _ := newTamperApp(t)
+	got := make(chan approval.Notification, 1)
+	a.notifier = notifierFunc(func(_ context.Context, n approval.Notification) error {
+		got <- n
+		return nil
+	})
+	cfg := &policy.Config{}
+	idle := time.Duration(0)
+	cfg.Upstreams.IdleTimeout = &idle
+	report := a.poolOptions(cfg).OnFailing
+	if report == nil {
+		t.Fatal("failing upstreams are not reported")
+	}
+	report("up", "HTTP status 500")
+	select {
+	case n := <-got:
+		if n.Kind != "alert" || n.Summary != `upstream "up" keeps failing: HTTP status 500` || n.URL != "" {
+			t.Fatalf("notification = %+v", n)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no notification")
+	}
+}
+
 type notifierFunc func(context.Context, approval.Notification) error
 
 func (f notifierFunc) Notify(ctx context.Context, n approval.Notification) error { return f(ctx, n) }

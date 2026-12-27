@@ -484,6 +484,9 @@ func (a *app) poolOptions(cfg *policy.Config) upstream.Options {
 		Group:        a.sessionHost,
 		GroupLimit:   func(host string) int { return hostProcessLimit(a.policy(), host) },
 		ExtraEnv:     browserEnv(cfg),
+		OnFailing: func(name, class string) bool {
+			return a.alert(approval.Notification{Kind: "alert", Summary: fmt.Sprintf("upstream %.64q keeps failing: %s", name, class)})
+		},
 	}
 	if a.toolNotify != nil {
 		o.ToolWatcher = a.toolNotify
@@ -960,12 +963,12 @@ func (a *app) onTamper(sess session.Session, reason string) {
 
 // alert sends n in the background, at most maxAlerts at a time (more are
 // dropped and logged); shutdown cancels and waits for them.
-func (a *app) alert(n approval.Notification) {
+func (a *app) alert(n approval.Notification) bool {
 	select {
 	case a.alertSem <- struct{}{}:
 	default:
 		slog.Warn("alert notification dropped: too many in flight", "id", n.ID)
-		return
+		return false
 	}
 	started := a.goBackground(func() {
 		defer func() { <-a.alertSem }()
@@ -984,6 +987,7 @@ func (a *app) alert(n approval.Notification) {
 		<-a.alertSem
 		slog.Warn("alert notification dropped: shutting down", "id", n.ID)
 	}
+	return started
 }
 
 func (a *app) stopBackground() {
