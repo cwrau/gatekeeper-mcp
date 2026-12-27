@@ -477,14 +477,15 @@ func upstreamDir(cfg *policy.Config) string {
 // session store, so a call racing a revoke cannot recreate an entry.
 func (a *app) poolOptions(cfg *policy.Config) upstream.Options {
 	o := upstream.Options{
-		IdleTimeout:  *cfg.Upstreams.IdleTimeout,
-		MaxProcesses: int(cfg.Upstreams.MaxProcesses),
-		Path:         cfg.Upstreams.Path,
-		StateDir:     upstreamDir(cfg),
-		Active:       a.sessions.Active,
-		Group:        a.sessionHost,
-		GroupLimit:   func(host string) int { return hostProcessLimit(a.policy(), host) },
-		ExtraEnv:     browserEnv(cfg),
+		IdleTimeout:   *cfg.Upstreams.IdleTimeout,
+		MaxProcesses:  int(cfg.Upstreams.MaxProcesses),
+		Path:          cfg.Upstreams.Path,
+		StateDir:      upstreamDir(cfg),
+		Active:        a.sessions.Active,
+		Group:         a.sessionHost,
+		GroupLimit:    func(host string) int { return hostProcessLimit(a.policy(), host) },
+		ExtraEnv:      browserEnv(cfg),
+		TokenCommands: cfg.TokenCommands,
 		OnFailing: func(name, class string, done func(bool)) {
 			a.alertThen(approval.Notification{Kind: "alert", Summary: fmt.Sprintf("upstream %.64q keeps failing: %s", name, class)}, done)
 		},
@@ -768,6 +769,7 @@ func restartOnly(prev, next *policy.Config) []string {
 		{"upstreams.max_processes", prev.Upstreams.MaxProcesses != next.Upstreams.MaxProcesses},
 		{"upstreams.path", prev.Upstreams.Path != next.Upstreams.Path},
 		{"oauth_clients", !maps.Equal(prev.OAuthClients, next.OAuthClients)},
+		{"token_commands", !maps.EqualFunc(prev.TokenCommands, next.TokenCommands, slices.Equal)},
 		{"notify_command", !slices.Equal(prev.NotifyCommand, next.NotifyCommand)},
 		{"approval.timeout", prev.Approval.Timeout != next.Approval.Timeout},
 		{"approval.base_url", prev.Approval.BaseURL != next.Approval.BaseURL},

@@ -752,6 +752,18 @@ oauth_clients:
 ```
 
   Set `scope`: the scopes GitHub's server advertises lack `workflow` (changing workflow files) and `delete_repo`.
+- `token_commands` in the config file: the bearer token of an upstream is what a command prints, instead of an OAuth login or a definition header. The key is the upstream URL, the value the program and its arguments (no shell). The token goes to exactly that URL only (same host, port and path; redirects are not followed, so an `sse` upstream, whose messages go to another path, cannot use this), is kept in memory, and the command runs again when the upstream answers 401. An `Authorization` header of a definition is left out for it. A command that fails or a refused token makes the upstream unavailable with an error that says which, and alerts like any failing upstream. Only the config file can set this, never a definition or a session, and every session that registers the URL uses the login. A change needs a restart. With GitHub CLI, organizations that restrict third-party apps need no extra approval:
+
+```yaml
+token_commands:
+  https://api.githubcopilot.com/mcp/x/all:
+    - gh
+    - auth
+    - token
+    - --hostname
+    - github.com
+```
+
 - Discovery: the 401 challenge's `resource_metadata`, else `/.well-known/oauth-protected-resource` (path form, then root). The metadata must name the upstream URL as its resource and an https login server. The login server's metadata (RFC 8414, then OpenID discovery) must name the same issuer, support PKCE with `S256` and use https endpoints.
 - The login: right after a session registers its upstreams, gatekeeper lists the tools of every `http`/`sse` upstream that may use OAuth in the background, so a needed login shows up before the first call. A call to the upstream raises an `oauth_login` [human action](#human-actions) (one per upstream URL) and waits for it, see below. Its page `<web.origin>/act/<id>` has a "Log in" button (passkey login, CSRF token, `Origin` check). It answers with a link to the login server and sets the cookie `__Host-gk_oauth` (`SameSite=Lax`, 10 minutes) that binds the answer to this browser. The authorization request carries PKCE (`S256`), a random `state` and the `resource` parameter. `/oauth/callback` accepts the answer once, only with that cookie, checks `iss` when present (and requires it when the server advertises it or the login uses the client document), exchanges the code and closes the action. Its page shows the granted scope (and the requested one when they differ) and sets `Referrer-Policy: no-referrer`. After the login, connected clients are told that the tool list changed (see [Endpoints](#endpoints)) and reload it. A client that does not listen for that has to reconnect the MCP server to see tools it listed as empty.
 - Waiting calls: a tool call that needs a login (or a login with more permissions) waits until it is finished and then runs; an approval is not asked for twice. All calls to one upstream wait for the same action. The wait ends with an error when the user refuses the login ("Don't log in" on the action page, or a refusal at the login server), when the caller cancels, or 9.5 minutes after the call started, which leaves room below the 10 minute limit of aoe's MCP gateway. Only a call the upstream refused before running it is repeated, at most 3 times. Listing tools never waits: without a login it returns the last known list or an empty one.

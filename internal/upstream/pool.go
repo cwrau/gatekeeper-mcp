@@ -68,12 +68,13 @@ type Options struct {
 	// Dial builds the transport for d. nil means the production dial. dir is the
 	// session's working directory for a stdio upstream, empty otherwise. The
 	// returned *exec.Cmd (may be nil) lets the pool kill the process group.
-	Dial        func(d Def, env []string, dir string) (mcp.Transport, *exec.Cmd, error)
-	Transport   http.RoundTripper
-	OAuth       OAuth
-	ToolCache   ToolCache
-	ToolWatcher ToolWatcher
-	OnFailing   func(name, class string, done func(delivered bool))
+	Dial          func(d Def, env []string, dir string) (mcp.Transport, *exec.Cmd, error)
+	Transport     http.RoundTripper
+	OAuth         OAuth
+	ToolCache     ToolCache
+	ToolWatcher   ToolWatcher
+	OnFailing     func(name, class string, done func(delivered bool))
+	TokenCommands map[string][]string
 }
 
 type key struct{ session, name, hash string }
@@ -92,6 +93,7 @@ type Pool struct {
 	valid map[string]map[string]string
 
 	health health
+	tokens map[string]*tokenSource
 
 	testHookBeforeCall  func()
 	testHookSweepRemove func()
@@ -104,7 +106,7 @@ func NewPool(o Options) *Pool {
 	if o.MaxProcesses <= 0 {
 		o.MaxProcesses = 32
 	}
-	return &Pool{o: o, entries: map[key]*entry{}, groupProcs: map[string]int{}, valid: map[string]map[string]string{}}
+	return &Pool{o: o, tokens: newTokenSources(o.TokenCommands), entries: map[key]*entry{}, groupProcs: map[string]int{}, valid: map[string]map[string]string{}}
 }
 
 // SetValid records the session's current (name, definition hash) set without
@@ -147,6 +149,7 @@ type entry struct {
 	nextTry time.Time
 	auth    authState
 	fault   fault
+	why     error
 }
 
 func (p *Pool) get(session, name string, d Def) (*entry, error) {
@@ -266,8 +269,15 @@ func (p *Pool) httpClient(e *entry, g *sizeGuard) *http.Client {
 	if base == nil {
 		base = http.DefaultTransport
 	}
-	var rt http.RoundTripper = headerRT{base: base, scheme: scheme, host: host, headers: d.Headers, guard: g, fault: &e.fault, sse: d.Kind() == KindSSE}
-	if p.o.OAuth != nil && d.AuthMode() != AuthNone {
+	headers, src := d.Headers, p.tokenSourceFor(d)
+	if src != nil {
+		headers = maps.Clone(headers)
+		maps.DeleteFunc(headers, func(k, _ string) bool { return strings.EqualFold(k, "Authorization") })
+	}
+	var rt http.RoundTripper = headerRT{base: base, scheme: scheme, host: host, headers: headers, guard: g, fault: &e.fault, sse: d.Kind() == KindSSE}
+	if src != nil {
+		rt = tokenRT{base: rt, url: d.URL, src: src, fault: &e.fault}
+	} else if p.o.OAuth != nil && d.AuthMode() != AuthNone {
 		rt = oauthRT{base: rt, o: p.o.OAuth, target: d.OAuthTarget(e.k.name), state: &e.auth}
 	}
 	return &http.Client{
@@ -406,7 +416,7 @@ func (e *entry) ensure(ctx context.Context) (cs *mcp.ClientSession, g *sizeGuard
 	now := e.p.o.Now()
 	if e.cs == nil {
 		if now.Before(e.nextTry) {
-			return nil, nil, nil, ErrUnavailable
+			return nil, nil, nil, cmp.Or(e.why, ErrUnavailable)
 		}
 		// Re-checked right before dialing: a revoke may have run since get.
 		if !e.p.active(e.k.session) {
@@ -468,8 +478,10 @@ func (e *entry) ensure(ctx context.Context) (cs *mcp.ClientSession, g *sizeGuard
 				class = "timeout"
 			}
 			e.failed("upstream connect failed", class, false)
-			return nil, nil, nil, ErrUnavailable
+			e.why = unavailable(class)
+			return nil, nil, nil, e.why
 		}
+		e.why = nil
 		e.cs, e.g, e.live, e.fails, e.grp = sess, guard, stdio, 0, grp
 		e.toolsOK = false
 		if cmd != nil && cmd.Process != nil {
@@ -580,7 +592,10 @@ func (p *Pool) Tools(ctx context.Context, sessionID, name string, d Def) ([]*mcp
 			}
 			ferr := e.fail(ctx, cs, g, call)
 			if errors.Is(ferr, ErrUnavailable) && !e.retired() {
-				e.failed("upstream tools/list failed", e.fault.classify(lerr), true)
+				class := e.fault.classify(lerr)
+				e.failed("upstream tools/list failed", class, true)
+				ferr = unavailable(class)
+				e.remember(ferr)
 			}
 			return p.toolsOnAuthError(d, ferr)
 		}
@@ -635,7 +650,10 @@ func (p *Pool) Call(ctx context.Context, sessionID, name string, d Def, tool str
 		}
 		ferr := e.fail(ctx, cs, g, call)
 		if errors.Is(ferr, ErrUnavailable) && !e.retired() {
-			e.failed("upstream tools/call failed", e.fault.classify(err), false)
+			class := e.fault.classify(err)
+			e.failed("upstream tools/call failed", class, false)
+			ferr = unavailable(class)
+			e.remember(ferr)
 		}
 		return nil, ferr
 	}

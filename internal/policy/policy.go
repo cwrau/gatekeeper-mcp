@@ -116,6 +116,7 @@ type Config struct {
 	GitHTTPS          bool                   `yaml:"git_https"`
 	Upstreams         UpstreamSettings       `yaml:"upstreams"`
 	OAuthClients      map[string]OAuthClient `yaml:"oauth_clients"`
+	TokenCommands     map[string][]string    `yaml:"token_commands"`
 	BrowserRelay      BrowserRelaySettings   `yaml:"browser_relay"`
 	Signing           SigningSettings        `yaml:"signing"`
 	Version           Int                    `yaml:"version"`
@@ -519,6 +520,9 @@ const (
 func (c *Config) validate() error {
 	if c.GitHooks != GitHooksHost && c.GitHooks != GitHooksNone {
 		return fmt.Errorf("git_hooks must be host or none, got %q", c.GitHooks)
+	}
+	if err := c.validateTokenCommands(); err != nil {
+		return err
 	}
 	if err := c.validateOAuthClients(); err != nil {
 		return err

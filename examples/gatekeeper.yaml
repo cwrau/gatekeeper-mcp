@@ -38,6 +38,14 @@ sessions_path: /home/me/.local/state/gatekeeper/sessions.json
 #     client_id: <client id>
 #     client_secret: <client secret>
 #     scope: repo workflow read:org read:user user:email gist notifications project write:packages
+# Or take the bearer token from a command (never a shell), sent to exactly this URL. Needs a restart.
+# token_commands:
+#   https://api.githubcopilot.com/mcp/x/all:
+#     - gh
+#     - auth
+#     - token
+#     - --hostname
+#     - github.com
 # Remote hosts (see README "Remote hosts"). listen.hosts is loopback only and needs a restart.
 # listen.hosts goes into the listen block at the top (see the commented line there).
 # Rules that name `repo_path` never match calls of remote hosts (there is no local path): write them on
