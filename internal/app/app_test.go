@@ -571,8 +571,12 @@ func TestAlertsAreBoundedAndStopAtShutdown(t *testing.T) {
 func TestAFailingUpstreamAlertsThePhone(t *testing.T) {
 	a, _, _, _ := newTamperApp(t)
 	got := make(chan approval.Notification, 1)
+	var offline atomic.Bool
 	a.notifier = notifierFunc(func(_ context.Context, n approval.Notification) error {
 		got <- n
+		if offline.Load() {
+			return errors.New("offline")
+		}
 		return nil
 	})
 	cfg := &policy.Config{}
@@ -582,14 +586,32 @@ func TestAFailingUpstreamAlertsThePhone(t *testing.T) {
 	if report == nil {
 		t.Fatal("failing upstreams are not reported")
 	}
-	report("up", "HTTP status 500")
-	select {
-	case n := <-got:
-		if n.Kind != "alert" || n.Summary != `upstream "up" keeps failing: HTTP status 500` || n.URL != "" {
-			t.Fatalf("notification = %+v", n)
+	for _, down := range []bool{false, true} {
+		offline.Store(down)
+		delivered := make(chan bool, 1)
+		report("up", "HTTP status 500", func(ok bool) { delivered <- ok })
+		select {
+		case n := <-got:
+			if n.Kind != "alert" || n.Summary != `upstream "up" keeps failing: HTTP status 500` || n.URL != "" {
+				t.Fatalf("notification = %+v", n)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("no notification")
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("no notification")
+		select {
+		case ok := <-delivered:
+			if ok == down {
+				t.Fatalf("delivered = %v with the notifier offline = %v", ok, down)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("delivery not reported")
+		}
+	}
+	a.stopBackground()
+	delivered := make(chan bool, 1)
+	report("up", "timeout", func(ok bool) { delivered <- ok })
+	if <-delivered {
+		t.Fatal("delivered after shutdown")
 	}
 }
 

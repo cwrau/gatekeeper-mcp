@@ -24,6 +24,7 @@ const (
 	failingAfter = 3
 	failingFor   = time.Minute
 	maxOutages   = 256
+	reportRetry  = 5 * time.Minute
 )
 
 const (
@@ -103,9 +104,13 @@ type outageKey struct {
 }
 
 type outage struct {
-	since, last time.Time
-	fails       int
-	reported    bool
+	since, last, tried time.Time
+	fails              int
+	sending, reported  bool
+}
+
+func (o *outage) claimed(now time.Time) bool {
+	return o != nil && (o.sending || o.reported || !o.tried.IsZero() && now.Sub(o.tried) < reportRetry)
 }
 
 type health struct {
@@ -140,15 +145,19 @@ func (e *entry) failed(what, class string, listing bool) {
 	o.fails++
 	o.last = now
 	other := h.m[e.outageKey(!listing)]
-	report := !o.reported && (other == nil || !other.reported) && o.fails >= failingAfter && now.Sub(o.since) >= failingFor
-	o.reported = o.reported || report
+	report := e.p.o.OnFailing != nil && !o.claimed(now) && !other.claimed(now) && o.fails >= failingAfter && now.Sub(o.since) >= failingFor
+	if report {
+		o.sending, o.tried = true, now
+	}
 	h.mu.Unlock()
-	if !report || e.p.o.OnFailing == nil || e.p.o.OnFailing(e.k.name, class) {
+	if !report {
 		return
 	}
-	h.mu.Lock()
-	o.reported = false
-	h.mu.Unlock()
+	e.p.o.OnFailing(e.k.name, class, func(delivered bool) {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		o.sending, o.reported = false, delivered
+	})
 }
 
 func (h *health) makeRoomLocked() {

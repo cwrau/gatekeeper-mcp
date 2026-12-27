@@ -73,7 +73,7 @@ type Options struct {
 	OAuth       OAuth
 	ToolCache   ToolCache
 	ToolWatcher ToolWatcher
-	OnFailing   func(name, class string) bool
+	OnFailing   func(name, class string, done func(delivered bool))
 }
 
 type key struct{ session, name, hash string }

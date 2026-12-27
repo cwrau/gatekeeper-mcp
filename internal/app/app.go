@@ -484,8 +484,8 @@ func (a *app) poolOptions(cfg *policy.Config) upstream.Options {
 		Group:        a.sessionHost,
 		GroupLimit:   func(host string) int { return hostProcessLimit(a.policy(), host) },
 		ExtraEnv:     browserEnv(cfg),
-		OnFailing: func(name, class string) bool {
-			return a.alert(approval.Notification{Kind: "alert", Summary: fmt.Sprintf("upstream %.64q keeps failing: %s", name, class)})
+		OnFailing: func(name, class string, done func(bool)) {
+			a.alertThen(approval.Notification{Kind: "alert", Summary: fmt.Sprintf("upstream %.64q keeps failing: %s", name, class)}, done)
 		},
 	}
 	if a.toolNotify != nil {
@@ -963,15 +963,20 @@ func (a *app) onTamper(sess session.Session, reason string) {
 
 // alert sends n in the background, at most maxAlerts at a time (more are
 // dropped and logged); shutdown cancels and waits for them.
-func (a *app) alert(n approval.Notification) bool {
+func (a *app) alert(n approval.Notification) { a.alertThen(n, func(bool) {}) }
+
+func (a *app) alertThen(n approval.Notification, done func(delivered bool)) {
 	select {
 	case a.alertSem <- struct{}{}:
 	default:
 		slog.Warn("alert notification dropped: too many in flight", "id", n.ID)
-		return false
+		done(false)
+		return
 	}
 	started := a.goBackground(func() {
 		defer func() { <-a.alertSem }()
+		delivered := false
+		defer func() { done(delivered) }()
 		defer func() {
 			if p := recover(); p != nil {
 				slog.Error("alert notifier panicked", "id", n.ID, "panic_type", fmt.Sprintf("%T", p))
@@ -981,13 +986,15 @@ func (a *app) alert(n approval.Notification) bool {
 		defer cancel()
 		if err := a.notifier.Notify(ctx, n); err != nil {
 			slog.Warn("alert notification failed", "id", n.ID, "error", err)
+			return
 		}
+		delivered = true
 	})
 	if !started {
 		<-a.alertSem
 		slog.Warn("alert notification dropped: shutting down", "id", n.ID)
+		done(false)
 	}
-	return started
 }
 
 func (a *app) stopBackground() {

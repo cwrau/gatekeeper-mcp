@@ -90,16 +90,27 @@ func (f *faultyServer) def() Def {
 }
 
 type recFailing struct {
-	mu   sync.Mutex
-	got  []string
-	busy bool
+	mu            sync.Mutex
+	got           []string
+	undeliverable bool
+	pending       bool
+	done          func(bool)
 }
 
-func (r *recFailing) record(name, class string) bool {
+func (r *recFailing) record(name, class string, done func(bool)) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.got = append(r.got, name+": "+class)
-	return !r.busy
+	r.done = done
+	if !r.pending {
+		done(!r.undeliverable)
+	}
+}
+
+func (r *recFailing) set(undeliverable bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.undeliverable = undeliverable
 }
 
 func (r *recFailing) list() []string {
@@ -296,19 +307,56 @@ func TestOneOldListFailureDoesNotCountForLaterCalls(t *testing.T) {
 	}
 }
 
-func TestADroppedReportIsTriedAgain(t *testing.T) {
+func failingPool(t *testing.T, rec *recFailing) func(times int) {
+	t.Helper()
 	captureLog(t)
 	srv := newFaultyServer(t)
 	srv.fault.Store("list-rpc")
 	clk := &clock{t: time.Unix(1_000_000, 0)}
-	rec := &recFailing{busy: true}
 	p := newTestPool(t, Options{Now: clk.Now, OnFailing: rec.record})
-	for range failingAfter + 1 {
-		clk.Add(time.Minute)
-		_, _ = p.Tools(context.Background(), "a1", "up", srv.def())
+	return func(times int) {
+		for range times {
+			clk.Add(time.Minute)
+			_, _ = p.Tools(context.Background(), "a1", "up", srv.def())
+		}
 	}
+}
+
+func TestAnUndeliveredReportIsSentAgainLater(t *testing.T) {
+	rec := &recFailing{undeliverable: true}
+	fail := failingPool(t, rec)
+	fail(failingAfter)
+	if got := rec.list(); len(got) != 1 {
+		t.Fatalf("reports = %v, want the first attempt", got)
+	}
+	minutes := int(reportRetry / time.Minute)
+	fail(minutes - 1)
+	if got := rec.list(); len(got) != 1 {
+		t.Fatalf("tried again within %s: %v", reportRetry, got)
+	}
+	rec.set(false)
+	fail(1)
 	if got := rec.list(); len(got) != 2 {
-		t.Fatalf("reports = %v, want a second try", got)
+		t.Fatalf("reports = %v, want a second attempt", got)
+	}
+	fail(3 * minutes)
+	if got := rec.list(); len(got) != 2 {
+		t.Fatalf("delivered report sent again: %v", got)
+	}
+}
+
+func TestNoSecondReportWhileOneIsBeingSent(t *testing.T) {
+	rec := &recFailing{pending: true}
+	fail := failingPool(t, rec)
+	later := failingAfter + 3*int(reportRetry/time.Minute)
+	fail(later)
+	if got := rec.list(); len(got) != 1 {
+		t.Fatalf("reports = %v, want one in flight", got)
+	}
+	rec.done(false)
+	fail(1)
+	if got := rec.list(); len(got) != 2 {
+		t.Fatalf("reports = %v, want another after the failed send", got)
 	}
 }
 

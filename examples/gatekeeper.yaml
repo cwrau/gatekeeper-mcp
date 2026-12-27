@@ -77,8 +77,14 @@ sessions_path: /home/me/.local/state/gatekeeper/sessions.json
 #                      # CLI's login, never ssh (forge detection picks the CLI; see README "Pushes over https")
 # repo_config_allow:   # repo-local git config keys beyond the built-in allowlist; allowed keys
 #   - pushrules.*      # of custom sections are also copied into the shadow config for host hooks
-notify_command:
-  - agent-notification
+notify_command:           # ~/.config/ntfy.curl (mode 0600) holds: url = "https://ntfy.sh/<topic>"
+  - bash                  # the message goes over stdin: an approval URL carries a secret and
+  - -c                    # must not show up in the process list
+  - |
+    title="gatekeeper $GATEKEEPER_KIND"
+    [ "$GATEKEEPER_TIER" = 0 ] || title="$title (tier $GATEKEEPER_TIER)"
+    printf '%s' "$GATEKEEPER_SUMMARY${GATEKEEPER_URL:+ $GATEKEEPER_URL}" |
+      curl -sSf -m 20 -K "$HOME/.config/ntfy.curl" -H "Title: $title" --data-binary @-
 version: 2
 # Anything no rule matches: deny for git and PR tools, tier 2 for proxied MCP tools.
 default: deny
