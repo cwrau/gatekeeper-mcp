@@ -486,6 +486,7 @@ func (a *app) poolOptions(cfg *policy.Config) upstream.Options {
 		GroupLimit:    func(host string) int { return hostProcessLimit(a.policy(), host) },
 		ExtraEnv:      browserEnv(cfg),
 		TokenCommands: cfg.TokenCommands,
+		Names:         loginNames(cfg),
 		OnFailing: func(name, class string, done func(bool)) {
 			a.alertThen(approval.Notification{Kind: "alert", Summary: fmt.Sprintf("upstream %.64q keeps failing: %s", name, class)}, done)
 		},
@@ -526,6 +527,25 @@ func newOAuth(origin string, store *session.Store, acts *actions.Registry, al *a
 		return nil
 	}
 	return m
+}
+
+func loginNames(cfg *policy.Config) map[string]string {
+	out := map[string]string{}
+	for resource := range cfg.TokenCommands {
+		out[strings.TrimSuffix(resource, "/")] = ""
+	}
+	for resource := range cfg.OAuthClients {
+		out[strings.TrimSuffix(resource, "/")] = ""
+	}
+	for resource, name := range cfg.UpstreamNames {
+		out[strings.TrimSuffix(resource, "/")] = name
+	}
+	for resource, name := range out {
+		if name == "" {
+			slog.Warn("a configured login is unused: upstream_names gives its URL no name", "url", resource)
+		}
+	}
+	return out
 }
 
 func oauthClients(cfg *policy.Config) func(string) (oauth.Client, bool) {
@@ -769,6 +789,7 @@ func restartOnly(prev, next *policy.Config) []string {
 		{"upstreams.max_processes", prev.Upstreams.MaxProcesses != next.Upstreams.MaxProcesses},
 		{"upstreams.path", prev.Upstreams.Path != next.Upstreams.Path},
 		{"oauth_clients", !maps.Equal(prev.OAuthClients, next.OAuthClients)},
+		{"upstream_names", !maps.Equal(prev.UpstreamNames, next.UpstreamNames)},
 		{"token_commands", !maps.EqualFunc(prev.TokenCommands, next.TokenCommands, slices.Equal)},
 		{"notify_command", !slices.Equal(prev.NotifyCommand, next.NotifyCommand)},
 		{"approval.timeout", prev.Approval.Timeout != next.Approval.Timeout},

@@ -75,6 +75,7 @@ type Options struct {
 	ToolWatcher   ToolWatcher
 	OnFailing     func(name, class string, done func(delivered bool))
 	TokenCommands map[string][]string
+	Names         map[string]string
 }
 
 type key struct{ session, name, hash string }
@@ -94,6 +95,7 @@ type Pool struct {
 
 	health health
 	tokens map[string]*tokenSource
+	names  map[string]string
 
 	testHookBeforeCall  func()
 	testHookSweepRemove func()
@@ -106,7 +108,7 @@ func NewPool(o Options) *Pool {
 	if o.MaxProcesses <= 0 {
 		o.MaxProcesses = 32
 	}
-	return &Pool{o: o, tokens: newTokenSources(o.TokenCommands), entries: map[key]*entry{}, groupProcs: map[string]int{}, valid: map[string]map[string]string{}}
+	return &Pool{o: o, tokens: newTokenSources(o.TokenCommands), names: loginNames(o.TokenCommands, o.Names), entries: map[key]*entry{}, groupProcs: map[string]int{}, valid: map[string]map[string]string{}}
 }
 
 // SetValid records the session's current (name, definition hash) set without
@@ -156,6 +158,9 @@ func (p *Pool) get(session, name string, d Def) (*entry, error) {
 	k := key{session, name, d.Hash()}
 	if !p.active(session) {
 		return nil, ErrUnavailable
+	}
+	if err := p.checkLoginName(name, d); err != nil {
+		return nil, err
 	}
 	p.mu.Lock()
 	if p.closed {
