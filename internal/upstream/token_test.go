@@ -87,8 +87,8 @@ func tokenPool(t *testing.T, srv *tokenServer, argv []string, o Options) (*Pool,
 	d := Def{Type: "http", URL: srv.URL + "/mcp", Headers: map[string]string{"Authorization": "Bearer from-the-definition"}}
 	o.Transport = srv.Client().Transport
 	o.TokenCommands = map[string][]string{srv.URL + "/mcp/": argv}
-	if o.Names == nil {
-		o.Names = map[string]string{srv.URL + "/mcp": "up"}
+	if o.MayUse == nil {
+		o.MayUse = func(_, name string) bool { return name == "up" }
 	}
 	return newTestPool(t, o), d
 }
@@ -255,7 +255,7 @@ func TestTheTokenDoesNotFollowARedirect(t *testing.T) {
 	}))
 	t.Cleanup(first.Close)
 	script := newTokenScript(t, "tok-one")
-	p := newTestPool(t, Options{Transport: first.Client().Transport, TokenCommands: map[string][]string{first.URL + "/mcp": script.argv}, Names: map[string]string{first.URL + "/mcp": "up"}})
+	p := newTestPool(t, Options{Transport: first.Client().Transport, TokenCommands: map[string][]string{first.URL + "/mcp": script.argv}, MayUse: func(string, string) bool { return true }})
 	if err := echo(t, p, Def{Type: "http", URL: first.URL + "/mcp"}); err == nil {
 		t.Fatal("expected an error")
 	}

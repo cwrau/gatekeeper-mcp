@@ -25,6 +25,7 @@ import (
 	"github.com/cwrau/gatekeeper-mcp/internal/audit"
 	"github.com/cwrau/gatekeeper-mcp/internal/session"
 	"github.com/cwrau/gatekeeper-mcp/internal/upstream"
+	"github.com/cwrau/gatekeeper-mcp/internal/urlkey"
 )
 
 const (
@@ -75,6 +76,9 @@ type Store interface {
 	OAuthTokens() ([]session.OAuthToken, error)
 	PutOAuthToken(session.OAuthToken) error
 	DeleteOAuthToken(resource string) (bool, error)
+	OAuthNames() (map[string]string, error)
+	BindOAuthName(resource, name string) error
+	UnbindOAuthName(resource string) (bool, error)
 	OAuthClient(issuer, redirectURI string) (session.OAuthClient, bool, error)
 	PutOAuthClient(session.OAuthClient) error
 }
@@ -99,6 +103,7 @@ type Config struct {
 	OnLogin    func(resource string)
 	Targets    func(resource string) []Upstream
 	Clients    func(resource string) (Client, bool)
+	MayUse     func(url, name string) bool
 }
 
 type Manager struct {
@@ -111,6 +116,7 @@ type Manager struct {
 
 	mu      sync.Mutex
 	pending map[string]pendingLogin
+	revoked map[string]int
 	flows   map[string]*flow
 	hints   map[string]challenge
 	docActs map[string]string
@@ -124,16 +130,17 @@ type challenge struct {
 }
 
 type flow struct {
-	up       Upstream
-	actionID string
-	cookie   string
-	verifier string
-	issuer   string
-	meta     asMeta
-	client   client
-	resource string
-	scope    string
-	expires  time.Time
+	up          Upstream
+	revocations int
+	actionID    string
+	cookie      string
+	verifier    string
+	issuer      string
+	meta        asMeta
+	client      client
+	resource    string
+	scope       string
+	expires     time.Time
 }
 
 type client struct {
@@ -163,7 +170,7 @@ func New(cfg Config) (*Manager, error) {
 	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &Manager{
 		cfg: cfg, origin: origin, host: u.Hostname(), clientID: origin + ClientDocumentPath, redirect: origin + CallbackPath, hc: hc,
-		pending: map[string]pendingLogin{}, flows: map[string]*flow{}, hints: map[string]challenge{}, docActs: map[string]string{}, locks: map[string]*sync.Mutex{},
+		pending: map[string]pendingLogin{}, revoked: map[string]int{}, flows: map[string]*flow{}, hints: map[string]challenge{}, docActs: map[string]string{}, locks: map[string]*sync.Mutex{},
 	}, nil
 }
 
@@ -204,6 +211,7 @@ func dedupKey(prefix, resource string) string {
 func (m *Manager) lockFor(resource string) *sync.Mutex {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	resource = urlkey.Of(resource)
 	l := m.locks[resource]
 	if l == nil {
 		l = &sync.Mutex{}
@@ -260,6 +268,9 @@ func (m *Manager) Token(ctx context.Context, up Upstream) (string, error) {
 	if err != nil {
 		return "", storeFailed(err)
 	}
+	if err := m.mayUse(up); err != nil {
+		return "", err
+	}
 	if !ok {
 		if up.Required {
 			return m.refresh(ctx, up, "")
@@ -291,6 +302,9 @@ func (m *Manager) Rejected(_ context.Context, up Upstream, used string) error {
 	if err != nil {
 		return storeFailed(err)
 	}
+	if err := m.mayUse(up); err != nil {
+		return err
+	}
 	if ok && t.AccessToken != used {
 		return upstream.ErrLoginChanged
 	}
@@ -317,6 +331,9 @@ func (m *Manager) refresh(ctx context.Context, up Upstream, used string) (string
 	t, ok, err := m.cfg.Store.OAuthToken(up.URL)
 	if err != nil {
 		return "", storeFailed(err)
+	}
+	if err := m.mayUse(up); err != nil {
+		return "", err
 	}
 	if !ok {
 		return "", m.needLogin(up)
@@ -409,6 +426,7 @@ func (m *Manager) Start(ctx context.Context, actionID string) (authURL, cookie s
 	p, ok := m.pending[actionID]
 	up := p.up
 	hint := m.hints[up.URL]
+	revocations := m.revoked[urlkey.Of(up.URL)]
 	m.mu.Unlock()
 	if !ok {
 		return "", "", ErrNoLogin
@@ -434,7 +452,7 @@ func (m *Manager) Start(ctx context.Context, actionID string) (authURL, cookie s
 		return "", "", err
 	}
 	f := &flow{
-		up: up, actionID: actionID, cookie: randomString(), verifier: randomString(), issuer: issuer, meta: meta,
+		up: up, revocations: revocations, actionID: actionID, cookie: randomString(), verifier: randomString(), issuer: issuer, meta: meta,
 		client: cl, resource: prm.Resource, scope: scope, expires: m.cfg.Now().Add(FlowTTL),
 	}
 	sum := sha256.Sum256([]byte(f.verifier))
@@ -524,7 +542,7 @@ func (m *Manager) finish(ctx context.Context, f *flow, query url.Values) (Result
 		Resource: f.up.URL, Issuer: f.issuer, ClientID: f.client.id, AccessToken: resp.AccessToken, RefreshToken: resp.RefreshToken,
 		Scope: granted, RequestedScope: f.scope, ExpiresAt: m.expiry(resp.ExpiresIn),
 	}
-	if err := m.storeLogin(f.actionID, t); err != nil {
+	if err := m.storeLogin(f, t); err != nil {
 		return Result{}, err
 	}
 	m.clearDocAction(f.up.URL)
@@ -534,16 +552,25 @@ func (m *Manager) finish(ctx context.Context, f *flow, query url.Values) (Result
 	return Result{Name: f.up.Name, Scope: granted, RequestedScope: f.scope}, nil
 }
 
-func (m *Manager) storeLogin(actionID string, t session.OAuthToken) error {
+func (m *Manager) storeLogin(f *flow, t session.OAuthToken) error {
 	l := m.lockFor(t.Resource)
 	l.Lock()
 	defer l.Unlock()
+	if m.revocations(t.Resource) != f.revocations {
+		return errors.New("the login was revoked while this one was in progress")
+	}
+	if err := m.mayUse(f.up); err != nil {
+		return err
+	}
+	if err := m.cfg.Store.BindOAuthName(t.Resource, f.up.Name); err != nil {
+		return storeFailed(err)
+	}
 	if err := m.cfg.Store.PutOAuthToken(t); err != nil {
 		return storeFailed(err)
 	}
-	m.cfg.Actions.Close(actionID, actions.Done)
+	m.cfg.Actions.Close(f.actionID, actions.Done)
 	m.mu.Lock()
-	delete(m.pending, actionID)
+	delete(m.pending, f.actionID)
 	m.mu.Unlock()
 	return nil
 }
@@ -608,9 +635,17 @@ func (m *Manager) Revoke(ctx context.Context, resource string) (atServer bool, e
 	l := m.lockFor(resource)
 	l.Lock()
 	defer l.Unlock()
+	m.dropPending(resource)
+	unbound, err := m.cfg.Store.UnbindOAuthName(resource)
+	if err != nil {
+		return false, storeFailed(err)
+	}
 	t, ok, err := m.cfg.Store.OAuthToken(resource)
 	if err != nil {
 		return false, storeFailed(err)
+	}
+	if !ok && unbound {
+		return false, nil
 	}
 	if !ok {
 		return false, ErrNoGrant

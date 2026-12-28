@@ -16,11 +16,12 @@ func TestUpstreamNamesAreRead(t *testing.T) {
 
 func TestBadUpstreamNamesAreRefused(t *testing.T) {
 	for name, extra := range map[string]string{
-		"no login for the url": "upstream_names:\n  https://api.example.com/mcp: github\n",
-		"other url":            namedToken + "upstream_names:\n  https://api.example.com/other: github\n",
-		"empty name":           namedToken + "upstream_names:\n  https://api.example.com/mcp: ''\n",
-		"bad name":             namedToken + "upstream_names:\n  https://api.example.com/mcp: Git/Hub\n",
-		"slash twice":          namedToken + "upstream_names:\n  https://api.example.com/mcp: a\n  https://api.example.com/mcp/: b\n",
+		"http url":    "upstream_names:\n  http://api.example.com/mcp: github\n",
+		"query":       "upstream_names:\n  https://api.example.com/mcp?a=1: github\n",
+		"empty name":  namedToken + "upstream_names:\n  https://api.example.com/mcp: ''\n",
+		"bad name":    namedToken + "upstream_names:\n  https://api.example.com/mcp: Git/Hub\n",
+		"slash twice": namedToken + "upstream_names:\n  https://api.example.com/mcp: a\n  https://api.example.com/mcp/: b\n",
+		"port twice":  namedToken + "upstream_names:\n  https://api.example.com/mcp: a\n  https://api.example.com:443/mcp: b\n",
 	} {
 		if _, err := loadWith(t, extra); err == nil {
 			t.Errorf("%s: accepted", name)

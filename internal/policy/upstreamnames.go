@@ -1,33 +1,29 @@
 package policy
 
 import (
+	"errors"
 	"fmt"
+	"net/url"
 	"regexp"
-	"strings"
+
+	"github.com/cwrau/gatekeeper-mcp/internal/urlkey"
 )
 
 var upstreamName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 
 func (c *Config) validateUpstreamNames() error {
-	logins := map[string]bool{}
-	for resource := range c.TokenCommands {
-		logins[strings.TrimSuffix(resource, "/")] = true
-	}
-	for resource := range c.OAuthClients {
-		logins[strings.TrimSuffix(resource, "/")] = true
-	}
 	seen := map[string]bool{}
 	for resource, name := range c.UpstreamNames {
-		base := strings.TrimSuffix(resource, "/")
-		if !logins[base] {
-			return fmt.Errorf("upstream_names %s: no token_commands or oauth_clients entry has this URL", base)
+		u, err := url.Parse(resource)
+		if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			return errors.New("upstream_names: every key must be the https URL of an upstream, without user, query or fragment")
 		}
-		if seen[base] {
-			return fmt.Errorf("upstream_names %s: listed twice, with and without the trailing slash", base)
+		if seen[urlkey.Of(resource)] {
+			return fmt.Errorf("upstream_names: %s is listed twice under different spellings", u.Host)
 		}
-		seen[base] = true
+		seen[urlkey.Of(resource)] = true
 		if !upstreamName.MatchString(name) {
-			return fmt.Errorf("upstream_names %s: the name must match [a-z0-9][a-z0-9_-]{0,63}", base)
+			return fmt.Errorf("upstream_names %s: the name must match [a-z0-9][a-z0-9_-]{0,63}", u.Host)
 		}
 	}
 	return nil

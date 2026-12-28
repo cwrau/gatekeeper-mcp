@@ -93,6 +93,11 @@ func migrate(db *sql.DB) error {
 		if err := migrateV9(tx); err != nil {
 			return err
 		}
+		fallthrough
+	case "9":
+		if err := migrateV10(tx); err != nil {
+			return err
+		}
 	default:
 		return nil
 	}

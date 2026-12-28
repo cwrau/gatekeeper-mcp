@@ -76,7 +76,11 @@ func (m *Manager) targetFor(t session.OAuthToken) (Upstream, bool) {
 	if len(targets) > 0 {
 		return targets[0], true
 	}
-	return Upstream{Name: actions.NameFor(displayURL(t.Resource), "upstream"), URL: t.Resource}, false
+	name := m.boundName(t.Resource)
+	if name == "" {
+		name = actions.NameFor(displayURL(t.Resource), "upstream")
+	}
+	return Upstream{Name: name, URL: t.Resource}, false
 }
 
 func (m *Manager) Logins() ([]Login, error) {
@@ -106,6 +110,9 @@ func (m *Manager) Relogin(id string) (string, error) {
 	}
 	t := ts[i]
 	up, defined := m.targetFor(t)
+	if !defined && m.boundName(t.Resource) == "" || m.mayUse(up) != nil {
+		return "", unnamedLogin{}
+	}
 	configured, _ := m.withClient(up)
 	if !defined && t.ClientID != m.clientID && configured.ClientID != t.ClientID {
 		c, ok, err := m.cfg.Store.OAuthClient(t.Issuer, m.redirect)
@@ -149,7 +156,7 @@ func (m *Manager) raise(kind actions.Kind, up Upstream, missing []string) (actio
 	old, had := m.pending[a.ID]
 	if !had {
 		m.trimPendingLocked()
-	} else if a.Kind == actions.OAuthRelogin && kind != actions.OAuthRelogin {
+	} else if old.up.Name != up.Name || a.Kind == actions.OAuthRelogin && kind != actions.OAuthRelogin {
 		up = old.up
 	}
 	m.pending[a.ID] = pendingLogin{up: up, missing: union(old.missing, missing)}
@@ -182,6 +189,9 @@ func (m *Manager) InsufficientScope(_ context.Context, up Upstream, used, wwwAut
 	t, ok, err := m.cfg.Store.OAuthToken(up.URL)
 	if err != nil {
 		return storeFailed(err)
+	}
+	if err := m.mayUse(up); err != nil {
+		return err
 	}
 	if !ok {
 		return m.needLogin(up)

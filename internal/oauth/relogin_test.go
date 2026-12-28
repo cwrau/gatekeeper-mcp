@@ -150,7 +150,7 @@ func TestReloginTarget(t *testing.T) {
 	up.ClientID, up.ClientSecret = "by-hand", "s3cret"
 	e.login(t, up)
 	l := e.onlyLogin(t)
-	if l.Name != "mcp" {
+	if l.Name != "docs" {
 		t.Fatalf("name without a definition %q", l.Name)
 	}
 	if _, err := e.m.Relogin(l.ID); !errors.Is(err, ErrNoDefinition) {

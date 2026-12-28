@@ -31,8 +31,8 @@ sessions_path: /home/me/.local/state/gatekeeper/sessions.json
 #   idle_timeout: 30m   # 0s disables stopping idle stdio upstreams
 #   max_processes: 32
 #   path: /home/me/.local/bin:/usr/bin   # PATH for stdio upstreams
-# A configured login (oauth_clients, token_commands) is used only by the upstream registered under
-# the name given here, so that the approval rules of that name apply. Needs a restart.
+# The one upstream name a login is used under; required for oauth_clients and token_commands URLs.
+# Browser logins are bound to the name on their login card without an entry. Needs a restart.
 # upstream_names:
 #   https://api.githubcopilot.com/mcp/x/all: github
 # OAuth clients registered by hand, for login servers without client registration (GitHub).
