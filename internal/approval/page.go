@@ -106,7 +106,8 @@ var pageTmpl = template.Must(template.New("page").Parse(`<!doctype html>
 <h1>{{.Tool}}</h1>
 <p>Approval {{.ID}}</p>
 <p>Session {{.Session}}</p>
-<p>Expires <time datetime="{{.Expires}}">{{.Expires}}</time></p>
+{{if .AgentID}}<p>Agent session {{if .AgentTitle}}<bdi>{{.AgentTitle}}</bdi> ({{.AgentID}}){{else}}{{.AgentID}}{{end}}</p>
+{{end}}<p>Expires <time datetime="{{.Expires}}">{{.Expires}}</time></p>
 <table>{{range .Facts}}<tr><th>{{.K}} ({{.Len}} chars)</th><td>{{.V}}</td></tr>{{end}}</table>
 <form method="post">
 <button name="decision" value="approve">Approve</button>
@@ -230,7 +231,7 @@ func secretFromPath(p string) (string, bool) {
 // given: a list such as "1.2.3.4, 5.6.7.8" is one key, not split.
 //
 // Page text is untrusted: see tokenize and valueHTML for how it is rendered.
-func (m *Manager) PageHandler(l *RateLimiter, clientIPHeader string) http.Handler {
+func (m *Manager) PageHandler(l *RateLimiter, clientIPHeader string, agent ...func(sessionLabel string) (title, id string)) http.Handler {
 	if l == nil {
 		panic("approval: PageHandler requires a RateLimiter")
 	}
@@ -241,7 +242,7 @@ func (m *Manager) PageHandler(l *RateLimiter, clientIPHeader string) http.Handle
 		}
 		switch r.Method {
 		case http.MethodGet, http.MethodHead:
-			m.servePage(w, r)
+			m.servePage(w, r, agent)
 		case http.MethodPost:
 			m.serveDecision(w, r)
 		default:
@@ -251,7 +252,7 @@ func (m *Manager) PageHandler(l *RateLimiter, clientIPHeader string) http.Handle
 	})
 }
 
-func (m *Manager) servePage(w http.ResponseWriter, r *http.Request) {
+func (m *Manager) servePage(w http.ResponseWriter, r *http.Request, agent []func(string) (string, string)) {
 	secret, ok := secretFromPath(r.URL.Path)
 	if !ok {
 		notFound(w)
@@ -262,7 +263,11 @@ func (m *Manager) servePage(w http.ResponseWriter, r *http.Request) {
 		notFound(w)
 		return
 	}
-	body, err := renderView(v)
+	var title, id string
+	for _, f := range agent {
+		title, id = f(v.SessionLabel)
+	}
+	body, err := renderView(v, title, id)
 	if err != nil {
 		plain(w, http.StatusInternalServerError, "internal error")
 		return
@@ -272,14 +277,14 @@ func (m *Manager) servePage(w http.ResponseWriter, r *http.Request) {
 
 // renderView renders the approval page; every untrusted string in v goes
 // through inlineHTML or valueHTML.
-func renderView(v View) ([]byte, error) {
+func renderView(v View, agentTitle, agentID string) ([]byte, error) {
 	var buf bytes.Buffer
 	remember := ""
 	if v.Remember != nil {
 		remember = v.ID
 	}
 	err := pageTmpl.Execute(&buf, map[string]any{
-		"Tool": inlineHTML(v.Desc.Tool), "ID": inlineHTML(v.ID), "Session": inlineHTML(v.SessionID),
+		"Tool": inlineHTML(v.Desc.Tool), "ID": inlineHTML(v.ID), "Session": inlineHTML(v.SessionID), "AgentTitle": optionalHTML(agentTitle), "AgentID": agentID,
 		"Expires": v.ExpiresAt.UTC().Format(time.RFC3339), "Facts": FactRows(v), "Remember": remember,
 	})
 	if err != nil {
@@ -466,4 +471,11 @@ func invisible(r rune) bool {
 	return (r >= 0x180B && r <= 0x180F) ||
 		unicode.Is(unicode.Variation_Selector, r) ||
 		unicode.Is(unicode.Other_Default_Ignorable_Code_Point, r)
+}
+
+func optionalHTML(s string) template.HTML {
+	if s == "" {
+		return ""
+	}
+	return inlineHTML(s)
 }

@@ -131,7 +131,7 @@ func New(cfg Config, approvals *approval.Manager, store Store) (*Server, error) 
 		sessions: map[[32]byte]*webSession{}, logins: map[[32]byte]*loginCeremony{}, enrolls: map[string]*enrollment{},
 		stepUps: map[string]*stepUp{},
 	}
-	s.page = approvals.PageHandler(approval.NewRateLimiter(cfg.RateLimit, limiterWindow), cfg.ClientIPHeader)
+	s.page = approvals.PageHandler(approval.NewRateLimiter(cfg.RateLimit, limiterWindow), cfg.ClientIPHeader, cfg.AoE.TitleAndID)
 	if cfg.Origin == "" {
 		return s, nil
 	}

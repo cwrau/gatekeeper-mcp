@@ -68,6 +68,9 @@ func TestPINViewNamesTheAoESession(t *testing.T) {
 	wantAoE(t, viewAoE(t, d, "/device/v1/pin/aaaaaaaaaaaa"))
 	f.view.Session, f.view.SSH = "", &pinremote.SSHLogin{Caller: "aoe session " + aoeID}
 	wantAoE(t, viewAoE(t, d, "/device/v1/pin/aaaaaaaaaaaa"))
+	f.view.SSH, f.view.Terminal = nil, &pinremote.TerminalPrompt{Caller: "aoe session " + aoeID}
+	wantAoE(t, viewAoE(t, d, "/device/v1/pin/aaaaaaaaaaaa"))
+	f.view.Terminal = nil
 	f.view.SSH = &pinremote.SSHLogin{Caller: "backup.service"}
 	if got := viewAoE(t, d, "/device/v1/pin/aaaaaaaaaaaa"); got != nil {
 		t.Fatalf("%+v", got)

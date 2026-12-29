@@ -19,7 +19,7 @@ class AoeSessionTest {
     @Test
     fun namesTheSessionByTitleAndId() {
         val s = parse(id, "Fix the build", link)!!
-        assertEquals("Fix the build ($id)", s.label)
+        assertEquals("\u2068Fix the build\u2069 ($id)", s.label)
         assertEquals("Fix the build", s.name)
         assertEquals(link, s.url)
         val bare = parse(id, null, null)!!

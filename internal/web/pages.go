@@ -19,7 +19,7 @@ const head = `<!doctype html>
 `
 
 var pages = template.Must(template.New("inbox").Parse(head + `<h1>Pending approvals</h1>
-{{if .Items}}<ul>{{range .Items}}<li><a href="/p/{{.ID}}">{{.Tool}}</a> tier {{.Tier}}, session {{.Session}}, expires <time datetime="{{.Expires}}">{{.Expires}}</time></li>{{end}}</ul>{{else}}<p>Nothing is waiting.</p>{{end}}
+{{if .Items}}<ul>{{range .Items}}<li><a href="/p/{{.ID}}">{{.Tool}}</a> tier {{.Tier}}, session {{if .AoETitle}}<bdi>{{.AoETitle}}</bdi> ({{.AoEID}}){{else}}{{.Session}}{{end}}, expires <time datetime="{{.Expires}}">{{.Expires}}</time></li>{{end}}</ul>{{else}}<p>Nothing is waiting.</p>{{end}}
 <h2>Actions needed</h2>
 {{if .Actions}}<ul>{{range .Actions}}<li><a href="/act/{{.ID}}">{{.Summary}}</a>, expires <time datetime="{{.Expires}}">{{.Expires}}</time></li>{{end}}</ul>{{else}}<p>No action needed.</p>{{end}}
 {{if .Logins}}<p><a href="/logins">Server logins</a></p>{{end}}
@@ -30,10 +30,11 @@ var pages = template.Must(template.New("inbox").Parse(head + `<h1>Pending approv
 `))
 
 func init() {
+	template.Must(pages.New("aoe").Parse(`{{if .AoETitle}}<bdi>{{.AoETitle}}</bdi> ({{.AoEID}}){{else}}{{.AoEID}}{{end}}`))
 	template.Must(pages.New("approval").Parse(head + `<h1>{{.Tool}}</h1>
 <p>Approval {{.ID}}</p>
 <p>Session {{.Session}}{{if .Label}} ({{.Label}}){{end}}</p>
-{{if .AoEName}}<p>Agent session {{if .AoEURL}}<a href="{{.AoEURL}}" rel="noreferrer noopener">{{.AoEName}}</a>{{else}}{{.AoEName}}{{end}}</p>{{end}}
+{{if .AoEID}}<p>Agent session {{if .AoEURL}}<a href="{{.AoEURL}}" rel="noreferrer noopener">{{template "aoe" .}}</a>{{else}}{{template "aoe" .}}{{end}}</p>{{end}}
 <p>Tier {{.Tier}}{{if .Rule}}, rule {{.Rule}}{{end}}</p>
 <p>Expires <time datetime="{{.Expires}}">{{.Expires}}</time></p>
 <table>{{range .Facts}}<tr><th>{{.K}} ({{.Len}} chars)</th><td>{{.V}}</td></tr>{{end}}</table>
@@ -173,11 +174,13 @@ func (s *Server) serveAction(w http.ResponseWriter, r *http.Request, id string) 
 }
 
 type inboxItem struct {
-	ID      string
-	Tool    template.HTML
-	Tier    int
-	Session template.HTML
-	Expires string
+	ID       string
+	Tool     template.HTML
+	Tier     int
+	Session  template.HTML
+	AoETitle template.HTML
+	AoEID    string
+	Expires  string
 }
 
 func (s *Server) serveInbox(w http.ResponseWriter, r *http.Request) {
@@ -192,11 +195,16 @@ func (s *Server) serveInbox(w http.ResponseWriter, r *http.Request) {
 		if label == "" {
 			label = v.SessionID
 		}
-		if as := s.cfg.AoE.Find(v.SessionLabel); as != nil {
-			label = as.Name()
+		title, id := s.cfg.AoE.TitleAndID(v.SessionLabel)
+		if id != "" {
+			label = id
+		}
+		var shown template.HTML
+		if title != "" {
+			shown = approval.InlineHTML(title)
 		}
 		items = append(items, inboxItem{
-			ID: v.ID, Tool: approval.InlineHTML(v.Desc.Tool), Tier: v.Tier, Session: approval.InlineHTML(label),
+			ID: v.ID, Tool: approval.InlineHTML(v.Desc.Tool), Tier: v.Tier, Session: approval.InlineHTML(label), AoETitle: shown, AoEID: id,
 			Expires: v.ExpiresAt.UTC().Format(time.RFC3339),
 		})
 	}
@@ -218,13 +226,16 @@ func (s *Server) serveApproval(w http.ResponseWriter, r *http.Request, id string
 		notFound(w)
 		return
 	}
-	var aoeName template.HTML
-	var aoeURL string
+	var aoeTitle template.HTML
+	var aoeID, aoeURL string
 	if as := s.cfg.AoE.Find(v.SessionLabel); as != nil {
-		aoeName, aoeURL = approval.InlineHTML(as.Name()), as.URL
+		aoeID, aoeURL = as.ID, as.URL
+		if as.Title != "" {
+			aoeTitle = approval.InlineHTML(as.Title)
+		}
 	}
 	render(w, "approval", map[string]any{
-		"AoEName": aoeName, "AoEURL": aoeURL,
+		"AoETitle": aoeTitle, "AoEID": aoeID, "AoEURL": aoeURL,
 		"Title": "Approve action", "Tool": approval.InlineHTML(v.Desc.Tool), "ID": v.ID,
 		"Session": approval.InlineHTML(v.SessionID), "Label": approval.InlineHTML(v.SessionLabel),
 		"Tier": v.Tier, "Rule": approval.InlineHTML(v.Rule), "Expires": v.ExpiresAt.UTC().Format(time.RFC3339),

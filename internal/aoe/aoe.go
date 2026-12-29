@@ -55,6 +55,13 @@ func (s *Sessions) Find(name string) *Session {
 	return out
 }
 
+func (s *Sessions) TitleAndID(label string) (title, id string) {
+	if as := s.Find(label); as != nil {
+		return as.Title, as.ID
+	}
+	return "", ""
+}
+
 func CleanTitle(title string) string {
 	var b strings.Builder
 	n := 0

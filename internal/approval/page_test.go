@@ -1214,7 +1214,7 @@ func TestLongKeyToolAndSessionAreChunked(t *testing.T) {
 	key := strings.Repeat("x", n)
 	tool := strings.Repeat("t", 5000)
 	sess := strings.Repeat("s", 5000)
-	body, err := renderView(View{ID: "id1", SessionID: sess, Desc: Desc{Tool: tool, Facts: map[string]string{key: "valuetail"}}, ExpiresAt: time.Now()})
+	body, err := renderView(View{ID: "id1", SessionID: sess, Desc: Desc{Tool: tool, Facts: map[string]string{key: "valuetail"}}, ExpiresAt: time.Now()}, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1271,7 +1271,7 @@ func TestInvisibleRunesAreMarked(t *testing.T) {
 }
 
 func TestFactsAreRenderedInSortedKeyOrder(t *testing.T) {
-	body, err := renderView(View{ID: "i", SessionID: "s", Desc: Desc{Tool: "t", Facts: map[string]string{"b": "2", "c": "3", "a": "1", "A": "0"}}, ExpiresAt: time.Now()})
+	body, err := renderView(View{ID: "i", SessionID: "s", Desc: Desc{Tool: "t", Facts: map[string]string{"b": "2", "c": "3", "a": "1", "A": "0"}}, ExpiresAt: time.Now()}, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1288,7 +1288,7 @@ func TestFactsAreRenderedInSortedKeyOrder(t *testing.T) {
 
 func TestLengthDisplayCountsRunesNotBytes(t *testing.T) {
 	v := strings.Repeat("日", 3) // 3 runes, 9 bytes
-	body, err := renderView(View{ID: "i", SessionID: "s", Desc: Desc{Tool: "t", Facts: map[string]string{"k": v}}, ExpiresAt: time.Now()})
+	body, err := renderView(View{ID: "i", SessionID: "s", Desc: Desc{Tool: "t", Facts: map[string]string{"k": v}}, ExpiresAt: time.Now()}, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1299,7 +1299,7 @@ func TestLengthDisplayCountsRunesNotBytes(t *testing.T) {
 
 func TestIdentifiersAreSanitized(t *testing.T) {
 	rlo := string(rune(0x202e))
-	body, err := renderView(View{ID: "ab" + rlo + "cd", SessionID: "se" + rlo + "ss", Desc: Desc{Tool: "to" + rlo + "ol"}, ExpiresAt: time.Now()})
+	body, err := renderView(View{ID: "ab" + rlo + "cd", SessionID: "se" + rlo + "ss", Desc: Desc{Tool: "to" + rlo + "ol"}, ExpiresAt: time.Now()}, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}

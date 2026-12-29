@@ -117,6 +117,8 @@ func (s *Service) servePINGet(w http.ResponseWriter, r *http.Request, d session.
 	name := v.Session
 	if v.SSH != nil {
 		name = v.SSH.Caller
+	} else if v.Terminal != nil {
+		name = v.Terminal.Caller
 	}
 	s.writeSigned(w, r, http.StatusOK, PINView{View: v, AoESession: s.o.AoE.Find(name), CardName: s.cardNames()[v.Serial]})
 }

@@ -7,7 +7,7 @@ import java.net.URISyntaxException
 
 data class AoeSession(val id: String, val title: String, val url: String?) {
     val name: String get() = title.ifEmpty { id }
-    val label: String get() = if (title.isEmpty()) id else "$title ($id)"
+    val label: String get() = if (title.isEmpty()) id else "\u2068$title\u2069 ($id)"
 
     companion object {
         private val ID = Regex("^[0-9a-f]{16}$")

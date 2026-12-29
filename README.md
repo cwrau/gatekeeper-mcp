@@ -405,7 +405,7 @@ approval:
 
 ### Agent of Empires sessions
 
-A request that comes from an [Agent of Empires](https://github.com/agent-of-empires/agent-of-empires) (aoe) session is shown with the session's title and a link to it, in the app and on the approval page:
+A request that comes from an [Agent of Empires](https://github.com/agent-of-empires/agent-of-empires) (aoe) session is shown with the session's title and id and a link to it, in the app and on the approval page; the page behind a notification link shows title and id without a link:
 
 ```yaml
 aoe:
