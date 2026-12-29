@@ -68,7 +68,7 @@ func (px *proxy) server(sess session.Session, ref upstreamRef, reqCtx context.Co
 		Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{ListChanged: true}},
 	})
 	defer s.AddReceivingMiddleware(heartbeat.Middleware(px.beat))
-	px.notify.watch(reqCtx, sess.ID, ref, s)
+	px.notify.watch(reqCtx, sess.ID, upstreamRef{name: ref.name, def: px.pool.Resolve(sess.ID, ref.name, ref.def)}, s)
 	l, err := px.listing(reqCtx, sess.ID, ref)
 	if err != nil {
 		slog.Warn("upstream tools unavailable", "session_id", sess.ID, "upstream", ref.name, "error", err)

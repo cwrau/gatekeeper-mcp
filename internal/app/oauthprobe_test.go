@@ -97,14 +97,14 @@ func TestLoginTargetsComeFromTheStoredDefinitions(t *testing.T) {
 		"stdio":     {Command: "x"},
 	})
 	set(other.ID, map[string]upstream.Def{"new": {Type: "http", URL: u, Auth: "oauth", OAuth: &upstream.OAuthDef{ClientID: "c", Scope: "a"}}})
-	got := loginTargets(a.sessions, u, func(string, string) bool { return true })
+	got := loginTargets(a.sessions, nil, u, func(string, string) bool { return true })
 	if len(got) != 2 || got[0].Name != "new" || got[0].ClientID != "c" || got[0].Scope != "a" || got[1].Name != "old" {
 		t.Fatalf("targets %+v", got)
 	}
 	if _, err := a.sessions.Revoke(other.ID); err != nil {
 		t.Fatal(err)
 	}
-	if got := loginTargets(a.sessions, u, func(string, string) bool { return true }); len(got) != 1 || got[0].Name != "old" {
+	if got := loginTargets(a.sessions, nil, u, func(string, string) bool { return true }); len(got) != 1 || got[0].Name != "old" {
 		t.Fatalf("targets after the revoke %+v", got)
 	}
 }

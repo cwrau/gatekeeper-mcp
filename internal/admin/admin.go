@@ -3,6 +3,7 @@
 package admin
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -128,6 +129,7 @@ type API struct {
 	Devices          DeviceAdmin
 	OAuth            OAuthAdmin
 	Rules            RulesAdmin
+	AoETools         func(ctx context.Context, name, kind, url string) ([]AoETool, error)
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -548,6 +550,7 @@ func (a *API) Handler() http.Handler {
 		{"PUT", "/hosts/{name}/upstreams", a.setHostUpstreams},
 		{"GET", "/hosts/{name}/upstreams", a.listHostUpstreams},
 		{"PUT", "/aoe/titles", a.setAoETitles},
+		{"POST", "/aoe/tools", a.aoeTools},
 		{"GET", "/pending", a.pending},
 		{"GET", "/pending/events", a.events},
 		{"GET", "/actions", a.actions},

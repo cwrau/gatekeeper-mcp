@@ -53,7 +53,7 @@ func TestARefusedNameIsNoLoginTarget(t *testing.T) {
 	if err := a.sessions.SetUpstreams(sess.ID, map[string]session.StoredUpstream{"cf": def, "pr-watch": def}); err != nil {
 		t.Fatal(err)
 	}
-	got := loginTargets(a.sessions, u, func(_, name string) bool { return name == "cf" })
+	got := loginTargets(a.sessions, nil, u, func(_, name string) bool { return name == "cf" })
 	if len(got) != 1 || got[0].Name != "cf" {
 		t.Fatalf("targets %+v", got)
 	}

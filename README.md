@@ -748,6 +748,13 @@ upstream_names:
   https://api.githubcopilot.com/mcp/x/all: github
 ```
 
+- `upstream_urls` in the config file: the real URL of an upstream whose URL is itself a secret (for example a webhook path), by upstream name. The definition carries the placeholder `https://<name>.gatekeeper.invalid/mcp` (`.invalid` never resolves, so without gatekeeper it just fails); gatekeeper connects to the real URL only for exactly that name and exactly that placeholder, and only for sessions of this machine, not of remote hosts. The URL is also pinned to that name as with `upstream_names`. Copy it exactly as it was registered before, or the stored login is not found (a warning at start says so). Lists of logins and `oauth list|revoke` show the placeholder. One exception: when a new login is needed, the browser is sent to the login server with the real URL as the `resource` parameter, which OAuth requires. A change needs a restart, and a gatekeeper older than this key refuses to start with it.
+
+```yaml
+upstream_urls:
+  home-assistant: https://home.example.com/api/webhook/<secret>
+```
+
 - `oauth_clients` in the config file: the same client, kept with gatekeeper instead of in the definition, for tools whose definitions only carry a URL and headers. The key is the upstream URL (a trailing `/` does not matter); it wins over an `oauth` block in a definition. The secret stays in the config file (keep it mode 0600: everything running as your user can read it) and is only sent to the token endpoint, in the request body unless the login server's metadata names another method. A change needs a restart. GitHub's MCP server needs this, since GitHub has no client registration: register an OAuth App with `<web.origin>/oauth/callback` as its callback URL, then register the upstream `https://api.githubcopilot.com/mcp/x/all` (all toolsets) without headers and add
 
 ```yaml
@@ -783,6 +790,10 @@ token_commands:
 - While a login is pending, the upstream lists its last tool list (kept per URL in `state_db`), so the agent still sees the tools.
 - `gatekeeper oauth list` shows the stored logins (resource, issuer, client, granted and requested scope, refreshable, expiry), never a token. `gatekeeper oauth revoke URL` (terminal only) revokes the refresh and the access token at the login server, if it has a revocation endpoint, and forgets the login either way; `revoked_at_server` says whether the server confirmed. Every finished or failed login writes an audit record (`phase: oauth_login`, `tool: mcp:<name>`, the issuer, client ID, granted and requested scope, `decision: done|failed`) without tokens, codes or state.
 - Not supported: the device authorization grant, and a login whose browser cannot reach `web.origin`.
+
+### Tool lists for Agent of Empires
+
+`POST /aoe/tools {name, type, url}` on the admin socket answers `{tools: [{name, read_only}]}` for an `http` or `sse` server without a session, so that aoe's per-tool switches need no login of their own. It uses the same name pins, `upstream_urls` and stored logins as a session, starts no command, leaves out tools the policy hides, and returns neither descriptions nor URLs. It is not offered to agents, sandboxes or remote hosts.
 
 ### Policy for proxied tools
 

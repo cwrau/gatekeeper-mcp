@@ -78,7 +78,7 @@ func (m *Manager) targetFor(t session.OAuthToken) (Upstream, bool) {
 	}
 	name := m.boundName(t.Resource)
 	if name == "" {
-		name = actions.NameFor(displayURL(t.Resource), "upstream")
+		name = actions.NameFor(m.display(t.Resource), "upstream")
 	}
 	return Upstream{Name: name, URL: t.Resource}, false
 }
@@ -92,7 +92,7 @@ func (m *Manager) Logins() ([]Login, error) {
 	for _, t := range ts {
 		up, _ := m.targetFor(t)
 		out = append(out, Login{
-			ID: loginID(t.Resource), Name: up.Name, Server: displayURL(t.Resource), Issuer: t.Issuer, Scope: t.Scope, RequestedScope: t.RequestedScope,
+			ID: loginID(t.Resource), Name: up.Name, Server: m.display(t.Resource), Issuer: t.Issuer, Scope: t.Scope, RequestedScope: t.RequestedScope,
 			Refreshable: t.RefreshToken != "", ExpiresAt: t.ExpiresAt, UpdatedAt: t.UpdatedAt,
 		})
 	}

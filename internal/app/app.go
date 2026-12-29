@@ -228,7 +228,7 @@ func RunWith(ctx context.Context, o Options) (err error) {
 	// Created after the audit log opened, so every return from here on closes
 	// it (an earlier return has no pool to leak).
 	a.toolNotify = mcpserver.NewToolNotifier()
-	a.oauth = newOAuth(cfg.Web.Origin, a.sessions, a.actions, al, a.toolNotify.UpstreamURLChanged, oauthClients(cfg), mayUse(cfg, a.sessions))
+	a.oauth = newOAuth(cfg.Web.Origin, a.sessions, a.actions, al, a.toolNotify.UpstreamURLChanged, oauthClients(cfg), mayUse(cfg, a.sessions), cfg.UpstreamURLs)
 	warnUnusableLogins(cfg, a.sessions)
 	a.pool = upstream.NewPool(a.poolOptions(cfg))
 	// Runs on every return. The pool closes after the background closers it
@@ -488,6 +488,7 @@ func (a *app) poolOptions(cfg *policy.Config) upstream.Options {
 		ExtraEnv:      browserEnv(cfg),
 		TokenCommands: cfg.TokenCommands,
 		MayUse:        mayUse(cfg, a.sessions),
+		URLs:          cfg.UpstreamURLs,
 		OnFailing: func(name, class string, done func(bool)) {
 			a.alertThen(approval.Notification{Kind: "alert", Summary: fmt.Sprintf("upstream %.64q keeps failing: %s", name, class)}, done)
 		},
@@ -501,7 +502,7 @@ func (a *app) poolOptions(cfg *policy.Config) upstream.Options {
 	return o
 }
 
-func loginTargets(store *session.Store, resource string, may func(url, name string) bool) []oauth.Upstream {
+func loginTargets(store *session.Store, urls map[string]string, resource string, may func(url, name string) bool) []oauth.Upstream {
 	defs, err := store.UpstreamDefinitions()
 	if err != nil {
 		slog.Warn("reading the upstream definitions for a login failed", "error", err)
@@ -510,6 +511,9 @@ func loginTargets(store *session.Store, resource string, may func(url, name stri
 	var out []oauth.Upstream
 	for _, s := range defs {
 		d, err := upstream.ParseDef(s.Definition)
+		if err == nil {
+			d = upstream.ResolveURL(urls, s.Name, d)
+		}
 		if err != nil || d.URL != resource || d.AuthMode() == upstream.AuthNone || !may(resource, s.Name) {
 			continue
 		}
@@ -518,11 +522,11 @@ func loginTargets(store *session.Store, resource string, may func(url, name stri
 	return out
 }
 
-func newOAuth(origin string, store *session.Store, acts *actions.Registry, al *audit.Log, onLogin func(string), clients func(string) (oauth.Client, bool), may func(url, name string) bool) *oauth.Manager {
+func newOAuth(origin string, store *session.Store, acts *actions.Registry, al *audit.Log, onLogin func(string), clients func(string) (oauth.Client, bool), may func(url, name string) bool, urls map[string]string) *oauth.Manager {
 	if origin == "" {
 		return nil
 	}
-	m, err := oauth.New(oauth.Config{Origin: origin, Store: store, Actions: acts, Audit: al, OnLogin: onLogin, Clients: clients, MayUse: may, Targets: func(resource string) []oauth.Upstream { return loginTargets(store, resource, may) }})
+	m, err := oauth.New(oauth.Config{Origin: origin, Store: store, Actions: acts, Audit: al, OnLogin: onLogin, Clients: clients, MayUse: may, Targets: func(resource string) []oauth.Upstream { return loginTargets(store, urls, resource, may) }, Aliases: aliases(urls)})
 	if err != nil {
 		slog.Warn("OAuth logins of upstreams are off", "error", err)
 		return nil
@@ -549,6 +553,9 @@ func (a *app) adminAPI(roots, trees []string) *admin.API {
 		DynamicForbidden: a.dynamicForbidden, OnRevoke: a.onRevoke, OnUpstreamsSet: a.onUpstreamsSet,
 		PruneHostScratch: a.pruneHostScratch, ApprovalURL: a.approvalURL, ActionURL: a.actionURL, Web: a.web,
 		Devices: a.devices, Rules: a.rules,
+		AoETools: func(ctx context.Context, name, kind, url string) ([]admin.AoETool, error) {
+			return a.listAoETools(ctx, a.policy(), name, kind, url)
+		},
 	}
 	if a.oauth != nil {
 		api.OAuth = a.oauth
@@ -772,6 +779,7 @@ func restartOnly(prev, next *policy.Config) []string {
 		{"upstreams.path", prev.Upstreams.Path != next.Upstreams.Path},
 		{"oauth_clients", !maps.Equal(prev.OAuthClients, next.OAuthClients)},
 		{"upstream_names", !maps.Equal(prev.UpstreamNames, next.UpstreamNames)},
+		{"upstream_urls", !maps.Equal(prev.UpstreamURLs, next.UpstreamURLs)},
 		{"token_commands", !maps.EqualFunc(prev.TokenCommands, next.TokenCommands, slices.Equal)},
 		{"notify_command", !slices.Equal(prev.NotifyCommand, next.NotifyCommand)},
 		{"approval.timeout", prev.Approval.Timeout != next.Approval.Timeout},

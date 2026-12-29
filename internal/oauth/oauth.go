@@ -104,6 +104,7 @@ type Config struct {
 	Targets    func(resource string) []Upstream
 	Clients    func(resource string) (Client, bool)
 	MayUse     func(url, name string) bool
+	Aliases    map[string]string
 }
 
 type Manager struct {
@@ -624,7 +625,7 @@ func (m *Manager) List() ([]Grant, error) {
 	out := make([]Grant, 0, len(ts))
 	for _, t := range ts {
 		out = append(out, Grant{
-			Resource: t.Resource, Issuer: t.Issuer, ClientID: t.ClientID, Scope: t.Scope, RequestedScope: t.RequestedScope,
+			Resource: m.shown(t.Resource), Issuer: t.Issuer, ClientID: t.ClientID, Scope: t.Scope, RequestedScope: t.RequestedScope,
 			Refreshable: t.RefreshToken != "", ExpiresAt: t.ExpiresAt, UpdatedAt: t.UpdatedAt,
 		})
 	}
@@ -632,6 +633,7 @@ func (m *Manager) List() ([]Grant, error) {
 }
 
 func (m *Manager) Revoke(ctx context.Context, resource string) (atServer bool, err error) {
+	resource = m.actual(resource)
 	l := m.lockFor(resource)
 	l.Lock()
 	defer l.Unlock()

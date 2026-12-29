@@ -118,6 +118,7 @@ type Config struct {
 	OAuthClients      map[string]OAuthClient `yaml:"oauth_clients"`
 	TokenCommands     map[string][]string    `yaml:"token_commands"`
 	UpstreamNames     map[string]string      `yaml:"upstream_names"`
+	UpstreamURLs      map[string]string      `yaml:"upstream_urls"`
 	BrowserRelay      BrowserRelaySettings   `yaml:"browser_relay"`
 	Signing           SigningSettings        `yaml:"signing"`
 	Version           Int                    `yaml:"version"`
@@ -529,6 +530,9 @@ func (c *Config) validate() error {
 		return err
 	}
 	if err := c.validateUpstreamNames(); err != nil {
+		return err
+	}
+	if err := c.validateUpstreamURLs(); err != nil {
 		return err
 	}
 	for name, v := range map[string]string{

@@ -76,6 +76,7 @@ type Options struct {
 	OnFailing     func(name, class string, done func(delivered bool))
 	TokenCommands map[string][]string
 	MayUse        func(url, name string) bool
+	URLs          map[string]string
 }
 
 type key struct{ session, name, hash string }
@@ -144,13 +145,14 @@ type entry struct {
 	inflight int
 	// dead is set once the entry left the pool map; a caller that still holds it
 	// must not redial, or the new connection would never be closed.
-	dead    bool
-	last    time.Time
-	fails   int
-	nextTry time.Time
-	auth    authState
-	fault   fault
-	why     error
+	dead        bool
+	last        time.Time
+	fails       int
+	nextTry     time.Time
+	auth        authState
+	fault       fault
+	why         error
+	sessionless bool
 }
 
 func (p *Pool) get(session, name string, d Def) (*entry, error) {
@@ -158,7 +160,8 @@ func (p *Pool) get(session, name string, d Def) (*entry, error) {
 	if !p.active(session) {
 		return nil, ErrUnavailable
 	}
-	if err := p.checkLoginName(name, d); err != nil {
+	resolved := p.Resolve(session, name, d)
+	if err := p.checkLoginName(name, resolved); err != nil {
 		return nil, err
 	}
 	p.mu.Lock()
@@ -179,7 +182,7 @@ func (p *Pool) get(session, name string, d Def) (*entry, error) {
 				delete(p.entries, ok)
 			}
 		}
-		e = &entry{p: p, k: k, def: d}
+		e = &entry{p: p, k: k, def: resolved}
 		p.entries[k] = e
 	}
 	p.mu.Unlock()
@@ -423,7 +426,7 @@ func (e *entry) ensure(ctx context.Context) (cs *mcp.ClientSession, g *sizeGuard
 			return nil, nil, nil, cmp.Or(e.why, ErrUnavailable)
 		}
 		// Re-checked right before dialing: a revoke may have run since get.
-		if !e.p.active(e.k.session) {
+		if !e.sessionless && !e.p.active(e.k.session) {
 			return nil, nil, nil, ErrUnavailable
 		}
 		stdio := e.def.Kind() == KindStdio
@@ -572,6 +575,11 @@ func (p *Pool) Tools(ctx context.Context, sessionID, name string, d Def) ([]*mcp
 	if err != nil {
 		return nil, err
 	}
+	return e.listTools(ctx)
+}
+
+func (e *entry) listTools(ctx context.Context) ([]*mcp.Tool, error) {
+	p, d := e.p, e.def
 	cs, g, done, err := e.ensure(ctx)
 	if err != nil {
 		return p.toolsOnAuthError(d, err)
